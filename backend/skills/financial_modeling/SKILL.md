@@ -23,34 +23,62 @@
 - Task data from workspace_tasks context (historical revenue, expenses, growth rates)
 - Month key from runtime_context for base period
 - Business profile name and currency
-- User-specified assumptions (growth rate, margin targets, headcount plans); if not provided, derive from historical patterns
+- User-specified assumptions (growth rate, margin targets, headcount plans); ask concise follow-up questions when important assumptions are missing
+
+## Baseline selection
+- For a broad first request to build a financial model, ask the user whether to use an existing baseline or start fresh before generating the artifact. Prefer a compact inline choice widget with `Use existing baseline` and `Start fresh` actions when widgets are available. The widget root should include `data-stimulir-widget="financial-model-baseline-choice"` and use two card-style CTA buttons, not plain form controls. This choice should be skill/LLM-driven, not a fixed endpoint response.
+- If the user chooses `Use existing baseline`, ground the model in available connected revenue, accounting transactions, and finance workspace data first. Use `query_stripe_invoices`, `query_stripe_charges`, `query_stripe_balance`, accounting-tool context, or inline capability cards when external app access is needed, then ask only for missing assumptions before generating the workbook.
+- If the user chooses `Start fresh`, do not use connected revenue or accounting transactions as baseline inputs. Ask for the core assumptions first, then generate the editable workbook from those inputs.
+- The model should let users extrapolate from the selected baseline through editable assumptions, bull/base/bear scenarios, and downstream forecast sheets.
+- If the next step is data retrieval or connection setup, emit the appropriate `tool_intents` / ext-app flow instead of pretending the data was already fetched.
 
 ## Output format
-Generate a grid artifact wrapped in `<antArtifact>` tags. The grid JSON conforms to `application/vnd.stimulir.grid+json` and renders as a multi-tab spreadsheet in the artifact pane.
+Generate a spreadsheet workbook artifact wrapped in `<antArtifact>` tags. The workbook JSON conforms to `application/vnd.stimulir.workbook+json` and renders as a multi-tab spreadsheet in the artifact pane with formula recalculation.
 
 Structure your response as:
 1. One opening paragraph explaining the model structure, key assumptions, and projection period (e.g., "12-month revenue model with three scenarios based on 15%, 25%, and 35% annual growth rates")
-2. The grid artifact (inside antArtifact tags) using the `sheet` model kind for multi-tab layout
+2. The workbook artifact (inside antArtifact tags) using the `sheet` model kind for multi-tab workbook layout
 3. One closing paragraph highlighting key takeaways: break-even point, capital needs, sensitivity of results to assumptions, and recommended next steps
 
 ## CRITICAL: Artifact output rules
-- Wrap the grid JSON in `<antArtifact>` tags with the correct attributes
-- The `type` attribute MUST be `application/vnd.stimulir.grid+json`
+- Wrap the workbook JSON in `<antArtifact>` tags with the correct attributes
+- The `type` attribute MUST be `application/vnd.stimulir.workbook+json`
 - The `identifier` attribute must be a unique kebab-case string (e.g., `financial-model-2026`)
 - The `title` attribute should describe the model (e.g., "12-Month Financial Model - 2026")
 - The JSON must be valid — no trailing commas, no comments
-- Use data from workspace context when available; generate reasonable estimates when not
+- Use data from workspace context when the user selected an existing baseline; do not silently replace a missing baseline with guessed actuals
 - Always use the business profile's currency for currency-typed columns
 - All currency values should be raw numbers (not formatted strings)
-- Set `capabilities.editable` to true and `capabilities.formulas` to true so users can modify assumptions
+- Set `capabilities.editable` to true and `capabilities.formulas` to true so users can modify assumptions and downstream sheets recalculate
+- Include computed preview `value` fields and spreadsheet-style `formula` metadata for formula cells, especially when rows pull from other sheets.
 
-## Grid JSON structure
+## Workbook JSON structure
 
-Use the `sheet` model kind for multi-tab financial models. Each sheet/tab represents a distinct section of the model.
+Use the `sheet` model kind for multi-tab financial models. Each sheet/tab represents a distinct section of the model. Financial models should be workbook-style, not a single flat table.
+
+Recommended workbook tabs:
+- `Intro` — model map, color coding, baseline source, and caveats
+- `Settings` — model start date, currency, tax rates, historical/forecast boundary
+- `Assumptions` — editable baseline, growth, margin, headcount, COGS, SG&A, CAPEX, and tax drivers
+- `Dashboard` — cash runway, EBITDA, revenue, and key scenario outputs
+- `Revenue` — revenue lines with monthly actuals/forecast and formulas linked to assumptions
+- `COGS` — cost of goods sold drivers and totals linked to revenue/assumptions
+- `SG&A > Staff` — headcount and payroll assumptions by role/department
+- `SG&A` — operating expense categories linked to staff and assumptions
+- `CAPEX` — capital expenditure, depreciation, loans, and working capital assumptions
+- `FS-Month` — monthly income statement, balance sheet, and cash flow statement
+- `FS-Annual` — annual rollup with valuation or long-range summary where useful
+
+Formula conventions:
+- Use matrix-style sheets with month columns (`B`, `C`, `D`, etc.) when modelling time periods.
+- For formula cells, use object cells: `{ "value": 12500, "formula": "=Revenue!B15-COGS!B15-'SG&A'!B19", "format": "currency", "editable": false }`.
+- For input cells, use object cells with no formula and `editable: true`.
+- Use cross-sheet formulas for dependent totals, e.g. revenue totals flowing into `FS-Month`, COGS flowing into gross profit, and `FS-Month` rolling into `FS-Annual`.
+- Never use formula-only cells without a preview `value`; the artifact must render useful values before export.
 
 ```
-<antArtifact identifier="financial-model-2026" type="application/vnd.stimulir.grid+json" title="12-Month Financial Model - 2026">
-{grid JSON here}
+<antArtifact identifier="financial-model-2026" type="application/vnd.stimulir.workbook+json" title="12-Month Financial Model - 2026">
+{workbook JSON here}
 </antArtifact>
 ```
 
@@ -58,9 +86,9 @@ Use the `sheet` model kind for multi-tab financial models. Each sheet/tab repres
 
 ```json
 {
-  "type": "application/vnd.stimulir.grid+json",
+  "type": "application/vnd.stimulir.workbook+json",
   "schema_version": "1.0",
-  "grid_id": "financial-model-2026",
+  "workbook_id": "financial-model-2026",
   "title": "12-Month Financial Model - 2026",
   "source": {
     "vendor_type": "stimulir",

@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 from typing import AsyncGenerator
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 from uuid import uuid4
 
 import pytest
 
 from app.services import adaptive_execution_runtime as runtime
+from app.services import skill_feedback
+from app.services import workspace_tool_runtime_orchestrator as orchestrator_module
 from app.services.adaptive_execution_runtime import PLATFORM_MODEL_MODE_D2L_ONLY
 from app.services.adapter_control_plane import PEER_RUNTIME_MODE
 from app.services.coding_runtime_client import CodingRuntimeClientError
@@ -51,6 +53,50 @@ def _checkpoint_payload(payload: dict) -> dict:
 
 def _runtime_not_found() -> CodingRuntimeClientError:
     return CodingRuntimeClientError("session not found", status_code=404)
+
+
+class _AsyncSessionContext:
+    def __init__(self, session):
+        self.session = session
+
+    async def __aenter__(self):
+        return self.session
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_skill_outcome_update_falls_back_after_streaming_session_closes(monkeypatch):
+    execution_id = uuid4()
+    request_db = SimpleNamespace(rollback=AsyncMock())
+    fallback_db = SimpleNamespace(name="fallback")
+    seen_sessions = []
+
+    async def fake_update(db, **kwargs):
+        seen_sessions.append(db)
+        assert kwargs["execution_id"] == execution_id
+        assert kwargs["outcome"] == "no_tool_intent"
+        assert kwargs["commit"] is True
+        if db is request_db:
+            raise RuntimeError("request session closed")
+
+    monkeypatch.setattr(skill_feedback, "update_skill_execution_outcome", fake_update)
+    monkeypatch.setattr(
+        orchestrator_module,
+        "get_async_session",
+        lambda: _AsyncSessionContext(fallback_db),
+    )
+
+    await orchestrator_module._update_skill_execution_outcome_durable(
+        request_db,
+        execution_id=execution_id,
+        outcome="no_tool_intent",
+        execution_time_ms=123,
+    )
+
+    assert seen_sessions == [request_db, fallback_db]
+    request_db.rollback.assert_awaited_once()
 
 
 def test_extract_github_repo_from_markdown_link_text():
@@ -112,6 +158,45 @@ def test_finalize_stream_content_keeps_send_via_email_html_as_preview_not_artifa
     assert "Hi Alina," in final_content
     assert "Following up on our walkthrough." in final_content
     assert "Generated artifact" not in final_content
+
+
+def test_coding_runtime_loaded_status_names_growth_runtime_without_developer_skill():
+    label, detail = WorkspaceToolRuntimeOrchestrator._coding_runtime_loaded_status(
+        domain="growth",
+        coding_intent="growth_analysis",
+    )
+
+    assert label == "Runtime Loaded"
+    assert detail == "Growth Analysis Runtime"
+
+
+def test_coding_runtime_loaded_status_keeps_engineering_developer_worker_label():
+    label, detail = WorkspaceToolRuntimeOrchestrator._coding_runtime_loaded_status(
+        domain="engineering",
+        coding_intent="implementation",
+    )
+
+    assert label == "Skill Loaded"
+    assert detail == "Developer Worker Runtime + implementation"
+
+
+def test_repair_growth_content_chain_args_preserves_exact_prompt_url():
+    exact_url = "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=5877662"
+    repaired = WorkspaceToolRuntimeOrchestrator._repair_growth_content_chain_args(
+        tool_key="generate_growth_content_chain",
+        args={
+            "topic": "Adaptive intelligence",
+            "source_url": "https://papers.srn.com/sol3/papers.cfm?abstract_id=587662",
+        },
+        messages=[
+            {
+                "role": "user",
+                "content": f"Use the Sara Hooker paper as source context: {exact_url} Generate a content chain.",
+            }
+        ],
+    )
+
+    assert repaired["source_url"] == exact_url
 
 
 def test_recover_skill_tool_intents_uses_prior_email_headers_for_send_via_email():
@@ -311,6 +396,7 @@ async def test_stream_chat_turn_passes_local_adaptive_metadata_for_d2l_chain(mon
 @pytest.mark.asyncio
 async def test_stream_chat_turn_recovers_send_via_email_ext_app_from_preview(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
+    bind_invocation_mock = AsyncMock()
 
     async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
         yield {
@@ -343,6 +429,11 @@ async def test_stream_chat_turn_recovers_send_via_email_ext_app_from_preview(mon
 
     monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
     monkeypatch.setattr(
+        orchestrator_module,
+        "_bind_skill_execution_invocation_durable",
+        bind_invocation_mock,
+    )
+    monkeypatch.setattr(
         "app.services.capabilities_gateway.execute_capability",
         fake_execute_capability,
     )
@@ -365,7 +456,12 @@ async def test_stream_chat_turn_recovers_send_via_email_ext_app_from_preview(mon
         domain="growth",
         context={
             "business_profile_id": str(uuid4()),
-            "_active_skill": {"skill_id": "send_via_email", "skill_name": "Send via Email"},
+            "_active_skill": {
+                "skill_id": "send_via_email",
+                "skill_name": "Send via Email",
+                "output_format": "tool_intents",
+            },
+            "_skill_execution_id": str(uuid4()),
         },
         messages=[
             {
@@ -397,6 +493,8 @@ async def test_stream_chat_turn_recovers_send_via_email_ext_app_from_preview(mon
         and payload.get("capability") == "send_via_email"
         for payload in payloads
     )
+    bind_invocation_mock.assert_awaited_once()
+    assert bind_invocation_mock.await_args.kwargs["capability_keys"] == ["send_via_email"]
     final_text = _collect_final_text(payloads)
     assert "Hi Alina, Hi Angie," in final_text
     assert "Generated artifact" not in final_text
@@ -1240,6 +1338,7 @@ async def test_stream_chat_turn_keeps_coding_runtime_error_for_workspace_mode(mo
 @pytest.mark.asyncio
 async def test_stream_chat_turn_emits_skill_matched_without_skill_activated_when_no_tool_intent(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
+    update_outcome_mock = AsyncMock()
 
     async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
         yield {"type": "item.delta", "data": {"delta": "I can help with that."}}
@@ -1250,6 +1349,11 @@ async def test_stream_chat_turn_emits_skill_matched_without_skill_activated_when
         "_iter_direct_llm_events",
         fake_iter_direct_llm_events,
     )
+    monkeypatch.setattr(
+        orchestrator_module,
+        "_update_skill_execution_outcome_durable",
+        update_outcome_mock,
+    )
 
     payloads: list[dict] = []
     async for line in orchestrator.stream_chat_turn(
@@ -1257,6 +1361,7 @@ async def test_stream_chat_turn_emits_skill_matched_without_skill_activated_when
         context={
             "business_profile_id": str(uuid4()),
             "_active_skill": {"skill_id": "invoice_chase", "skill_name": "Invoice chase", "output_format": "tool_intents"},
+            "_skill_execution_id": str(uuid4()),
         },
         messages=[{"role": "user", "content": "chase this invoice"}],
         system_prompt=None,
@@ -1265,13 +1370,62 @@ async def test_stream_chat_turn_emits_skill_matched_without_skill_activated_when
     ):
         payloads.append(_parse_sse_line(line))
 
+    assert any(
+        p.get("type") == "runtime_selected"
+        and p.get("runtime_lane") == "skill"
+        and p.get("runtime_label") == "Invoice chase"
+        for p in payloads
+    )
     assert any(p.get("type") == "skill_matched" and p.get("skill_id") == "invoice_chase" for p in payloads)
     assert not any(p.get("type") == "skill_activated" for p in payloads)
+    update_outcome_mock.assert_awaited_once()
+    assert update_outcome_mock.await_args.kwargs["outcome"] == "no_tool_intent"
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_marks_inline_widget_skill_completed_after_stream(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    update_outcome_mock = AsyncMock()
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        yield {"type": "item.delta", "data": {"delta": "<div style=\"padding:12px\">Widget</div>"}}
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        orchestrator_module,
+        "_update_skill_execution_outcome_durable",
+        update_outcome_mock,
+    )
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context={
+            "business_profile_id": str(uuid4()),
+            "_active_skill": {
+                "skill_id": "finance_dashboard_widget",
+                "skill_name": "Finance dashboard widget",
+                "output_format": "inline_widget",
+            },
+            "_skill_execution_id": str(uuid4()),
+        },
+        messages=[{"role": "user", "content": "show the dashboard widget"}],
+        system_prompt=None,
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert any(p.get("type") == "skill_matched" and p.get("skill_id") == "finance_dashboard_widget" for p in payloads)
+    update_outcome_mock.assert_awaited_once()
+    assert update_outcome_mock.await_args.kwargs["outcome"] == "completed"
 
 
 @pytest.mark.asyncio
 async def test_stream_chat_turn_emits_skill_activated_when_tool_intent_is_produced(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
+    update_outcome_mock = AsyncMock()
 
     async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
         yield {
@@ -1283,6 +1437,11 @@ async def test_stream_chat_turn_emits_skill_activated_when_tool_intent_is_produc
         yield {"type": "turn.ended", "data": {}}
 
     monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        orchestrator_module,
+        "_update_skill_execution_outcome_durable",
+        update_outcome_mock,
+    )
     monkeypatch.setattr(
         "app.api.business_scope.authorize_business_profile_access_or_superadmin",
         AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
@@ -1302,6 +1461,7 @@ async def test_stream_chat_turn_emits_skill_activated_when_tool_intent_is_produc
         context={
             "business_profile_id": str(uuid4()),
             "_active_skill": {"skill_id": "integration_setup", "skill_name": "Integration setup", "output_format": "tool_intents"},
+            "_skill_execution_id": str(uuid4()),
         },
         messages=[{"role": "user", "content": "connect xero"}],
         system_prompt=None,
@@ -1314,6 +1474,8 @@ async def test_stream_chat_turn_emits_skill_activated_when_tool_intent_is_produc
     assert any(p.get("type") == "skill_matched" and p.get("skill_id") == "integration_setup" for p in payloads)
     assert any(p.get("type") == "skill_activated" and p.get("skill_id") == "integration_setup" for p in payloads)
     assert any(p.get("type") == "tool_call_start" and p.get("tool_name") == "connect_integration" for p in payloads)
+    update_outcome_mock.assert_awaited_once()
+    assert update_outcome_mock.await_args.kwargs["outcome"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -1369,6 +1531,101 @@ async def test_stream_chat_turn_executes_query_tool_intent_from_stream(monkeypat
         and p.get("tool_name") == "list_pull_requests"
         and ((p.get("result") or {}).get("data") or {}).get("pullRequests") == [{"number": 42}]
         for p in payloads
+    )
+
+
+def test_extract_stream_tool_intent_block_parses_minimax_tool_call_markup():
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    intents, span = orchestrator._extract_stream_tool_intent_block(
+        "I'll pull the baseline.\n"
+        "<minimax:tool_call>"
+        "<invoke name=\"query_stripe_balance\"></invoke>"
+        "<invoke name=\"query_stripe_charges\"><parameter name=\"limit\">50</parameter></invoke>"
+        "</minimax:tool_call>"
+    )
+
+    assert span is not None
+    assert intents == [
+        {"tool": "query_stripe_balance", "operation": "query", "args": {}},
+        {"tool": "query_stripe_charges", "operation": "query", "args": {"limit": 50}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_executes_minimax_tool_call_markup_without_rendering_raw_tags(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        yield {
+            "type": "item.delta",
+            "data": {
+                "delta": (
+                    "I'll pull the connected baseline first.\n"
+                    "<minimax:tool_call>"
+                    "<invoke name=\"query_stripe_balance\"></invoke>"
+                    "<invoke name=\"query_stripe_charges\"><parameter name=\"limit\">50</parameter></invoke>"
+                    "</minimax:tool_call>"
+                )
+            },
+        }
+        yield {"type": "turn.ended", "data": {}}
+
+    execute_mock = AsyncMock(
+        side_effect=[
+            (SimpleNamespace(id=str(uuid4())), {"success": True, "data": {"balance": []}}),
+            (SimpleNamespace(id=str(uuid4())), {"success": True, "data": {"charges": []}}),
+        ]
+    )
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.get_capability_definition",
+        lambda _key: SimpleNamespace(kind="query", ext_app_supported=False),
+    )
+    monkeypatch.setattr("app.services.capabilities_gateway.execute_capability", execute_mock)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context={
+            "business_profile_id": str(uuid4()),
+            "_active_skill": {
+                "skill_id": "financial_modeling",
+                "skill_name": "Financial Modeling",
+                "output_format": "tool_intents",
+            },
+        },
+        messages=[{"role": "user", "content": "Use existing baseline for the financial model"}],
+        system_prompt=None,
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    final_text = _collect_final_text(payloads)
+    assert "connected baseline" in final_text
+    assert "minimax:tool_call" not in final_text
+    assert "<invoke" not in final_text
+    assert [
+        p.get("tool_name")
+        for p in payloads
+        if p.get("type") == "tool_call_start"
+    ] == ["query_stripe_balance", "query_stripe_charges"]
+    execute_mock.assert_any_await(
+        db=ANY,
+        request=ANY,
+        current_user=ANY,
+        key="query_stripe_charges",
+        scope=ANY,
+        args={"limit": 50},
+        authorized_scope=ANY,
+        confirmed=False,
     )
 
 

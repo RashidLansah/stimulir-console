@@ -132,6 +132,16 @@ def render_capability_manifest(
             "prefer `ingest_bank_statement` using the pinned attachment's `document_id` when present, and include the pinned attachment's `file_url` as the fileUrl fallback. "
             "Do not refuse just because the statement arrived as a chat attachment; the capability is the supported path."
         )
+    if any(str(row.get("key") or "") == "generate_growth_content_chain" for row in rows):
+        lines.append(
+            "When the user asks the growth workspace to use the content engine, Content Skill Graph, Substack/newsletter, or multi-platform content chain, "
+            "prefer `generate_growth_content_chain`. Treat Substack as the `newsletter` platform and include all requested platforms in `platforms`."
+        )
+    if any(str(row.get("key") or "") == "run_growth_research" for row in rows):
+        lines.append(
+            "When the user asks the growth workspace to research companies, prospects, accounts, ICP fit, or target-company lists, "
+            "prefer `run_growth_research`. Put discovery criteria in `query`, fit criteria in `icpContext`, specific names in `companies`, and URLs in `targetUrls`."
+        )
     for row in rows:
         flags: list[str] = [str(row.get("kind") or "query")]
         if bool(row.get("mutates")):

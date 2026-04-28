@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import inspect
+import json
 import logging
 import os
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Header, Request
@@ -63,8 +63,10 @@ from app.services.response_quality_gate import (
 )
 from app.services.context_studio_artifacts import (
     GRID_ARTIFACT_TYPE,
+    WORKBOOK_ARTIFACT_TYPE,
     artifact_is_valid,
     build_grid_artifact_authoring_contract,
+    build_workbook_artifact_authoring_contract,
     extract_artifacts_from_text as shared_extract_artifacts_from_text,
     extract_pinned_tasks_from_messages,
     hydrate_pinned_tasks_from_db,
@@ -1891,6 +1893,34 @@ GRID_ARTIFACT_TRIGGER_PATTERNS = [
     ),
 ]
 
+FINANCIAL_MODELING_BASELINE_CHOICE_PATTERNS = [
+    re.compile(r"\bfinancial\s+model(?:l?ing)?\b", re.IGNORECASE),
+    re.compile(
+        r"\b(build|create|draft|prepare|make|work\s+on)\b.{0,60}\b(financial\s+)?(model|forecast|projection|pro\s+forma|scenario)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(revenue|expense|headcount|unit\s+economics|growth|budget|sales)\b.{0,60}\b(forecast|projection|model)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(three[-\s]?statement|pro\s+forma|scenario\s+analysis|sensitivity\s+analysis|growth\s+model|unit\s+economics\s+model)\b",
+        re.IGNORECASE,
+    ),
+]
+
+FINANCIAL_MODELING_BASELINE_DECISION_PATTERNS = [
+    re.compile(
+        r"\b(use|using|with|ground(?:ed)?\s+(?:in|on)?)\b.{0,50}\b(existing|current|workspace|live|actual|historical)\b.{0,50}\b(baseline|data|revenue|transactions?|accounting|stripe|ledger)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(existing\s+baseline|baseline\s+from\s+existing|ground(?:ed)?\s+(?:the\s+)?model\s+(?:in|on)\s+(?:actual|existing|workspace|live)\s+data)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(start\s+fresh|fresh\s+model|from\s+scratch|blank\s+model|without\s+existing|do\s+not\s+use\s+existing|don't\s+use\s+existing)\b", re.IGNORECASE),
+]
+
 SUPPORTED_ARTIFACT_TYPES = {
     "text/markdown",
     "text/html",
@@ -1899,6 +1929,7 @@ SUPPORTED_ARTIFACT_TYPES = {
     "application/vnd.ant.mermaid",
     "application/vnd.stimulir.finance+json",
     GRID_ARTIFACT_TYPE,
+    WORKBOOK_ARTIFACT_TYPE,
 }
 
 FINANCE_TYPED_ARTIFACT_TYPE = "application/vnd.stimulir.finance+json"
@@ -2408,6 +2439,12 @@ def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
     return prompt[-MAX_CONTEXT_PROMPT_CHARS:] if len(prompt) > MAX_CONTEXT_PROMPT_CHARS else prompt
 
 
+def _build_user_prompt_context_from_messages(messages: List[ChatMessage]) -> str:
+    return _build_prompt_from_messages(
+        [message for message in messages if (message.role or "").lower().strip() == "user"]
+    )
+
+
 def _finance_request_profile(user_prompt: str, context: Optional[Dict[str, Any]]) -> Dict[str, bool]:
     ctx = context or {}
     normalized = re.sub(
@@ -2478,6 +2515,116 @@ def _finance_request_profile(user_prompt: str, context: Optional[Dict[str, Any]]
         "reporting_heavy": reporting_heavy,
         "multi_step": multi_step,
     }
+
+
+def _financial_modeling_requested(user_prompt: str) -> bool:
+    text = " ".join(str(user_prompt or "").strip().split())
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in FINANCIAL_MODELING_BASELINE_CHOICE_PATTERNS)
+
+
+def _financial_modeling_baseline_selected(user_prompt: str) -> bool:
+    text = " ".join(str(user_prompt or "").strip().split())
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in FINANCIAL_MODELING_BASELINE_DECISION_PATTERNS)
+
+
+def _should_offer_financial_model_baseline_choice(user_prompt: str) -> bool:
+    return _financial_modeling_requested(user_prompt) and not _financial_modeling_baseline_selected(user_prompt)
+
+
+def _user_sections_from_prompt_context(conversation_context: str) -> str:
+    text = str(conversation_context or "")
+    if not text or "User:\n" not in text:
+        return text
+
+    sections: List[str] = []
+    pattern = re.compile(
+        r"(?ms)^(User|Assistant|System):\n(.*?)(?=^(?:User|Assistant|System):\n|\Z)"
+    )
+    for match in pattern.finditer(text):
+        if match.group(1) == "User":
+            body = match.group(2).strip()
+            if body:
+                sections.append(body)
+    return "\n\n".join(sections) if sections else text
+
+
+def _financial_modeling_context_active(user_prompt: str, conversation_context: str = "") -> bool:
+    if _financial_modeling_requested(user_prompt):
+        return True
+    user_context = _user_sections_from_prompt_context(conversation_context)
+    return bool(user_context) and _financial_modeling_requested(user_context)
+
+
+def _financial_modeling_baseline_selected_for_turn(user_prompt: str, conversation_context: str = "") -> bool:
+    if _financial_modeling_baseline_selected(user_prompt):
+        return True
+    user_context = _user_sections_from_prompt_context(conversation_context)
+    return bool(user_context) and _financial_modeling_baseline_selected(user_context)
+
+
+def _should_offer_financial_model_baseline_choice_for_turn(user_prompt: str, conversation_context: str = "") -> bool:
+    return _financial_modeling_requested(user_prompt) and not _financial_modeling_baseline_selected_for_turn(
+        user_prompt,
+        conversation_context,
+    )
+
+
+def _looks_like_financial_model_input_payload(user_prompt: str) -> bool:
+    text = re.sub(r"\s+", " ", str(user_prompt or "").strip().lower())
+    if len(text) < 80:
+        return False
+    signals = (
+        "revenue",
+        "growth",
+        "margin",
+        "headcount",
+        "cash",
+        "runway",
+        "opex",
+        "cost",
+        "salary",
+        "fundraise",
+        "scenario",
+        "projection",
+        "month",
+    )
+    return sum(1 for signal in signals if signal in text) >= 3
+
+
+def _financial_modeling_setup_contract(user_prompt: str, conversation_context: str = "") -> str:
+    if not _financial_modeling_context_active(user_prompt, conversation_context):
+        return ""
+
+    if _should_offer_financial_model_baseline_choice_for_turn(user_prompt, conversation_context):
+        return (
+            "<financial_modeling_setup_contract>\n"
+            "The financial_modeling skill matched this turn. Do not answer from a fixed template.\n"
+            "The user has not selected the model baseline yet, so do not generate a workbook artifact in this turn.\n"
+            "Use the financial_modeling skill to decide what information is needed next.\n"
+            "Ask whether to ground the model in existing revenue/accounting data or start fresh. "
+            "Prefer presenting that as a compact inline HTML choice widget using `sendPrompt(...)` buttons when the chat surface supports widgets. "
+            "When you emit that widget, include `data-stimulir-widget=\"financial-model-baseline-choice\"` on the root element and use two card-style CTA buttons, not plain form controls, "
+            "but generate the wording and follow-up context for this user and workspace instead of using a fixed template.\n"
+            "The `Use existing baseline` follow-up should tell the assistant to inspect available connected revenue, "
+            "accounting transactions, and workspace finance context first, then ask only for missing assumptions. "
+            "The `Start fresh` follow-up should ask for assumptions without using connected revenue/accounting data.\n"
+            "</financial_modeling_setup_contract>"
+        )
+
+    return (
+        "<financial_modeling_setup_contract>\n"
+        "The financial_modeling skill matched this turn and the user has selected a baseline direction.\n"
+        "Let the skill and available capabilities drive the next step: use connected data/tools when an existing baseline was selected, "
+        "or ask concise assumption questions when the user chose to start fresh.\n"
+        "Only generate the workbook artifact once the baseline and material assumptions are sufficient. "
+        "If the current user message supplies the requested assumptions or model data, generate the workbook now instead of saying it is done without an artifact. "
+        "If data is missing or access is needed, emit the appropriate tool_intents/ext-app flow or ask the smallest useful question instead of fabricating inputs.\n"
+        "</financial_modeling_setup_contract>"
+    )
 
 
 def _build_finance_orchestrator_contract(*, user_prompt: str, context: Optional[Dict[str, Any]]) -> str:
@@ -2646,14 +2793,63 @@ def _artifact_is_valid(artifact_type: str, content: str) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _iter_grid_cell_objects(value: Any) -> Iterable[Dict[str, Any]]:
+    if isinstance(value, dict):
+        if any(key in value for key in ("value", "display", "formula", "format", "data_type", "dataType")):
+            yield value
+        for child in value.values():
+            yield from _iter_grid_cell_objects(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _iter_grid_cell_objects(child)
+
+
+def _financial_model_grid_workbook_issue(content: str) -> Optional[str]:
+    try:
+        payload = json.loads(str(content or ""))
+    except Exception:
+        return "invalid_json"
+    if not isinstance(payload, dict):
+        return "json_not_object"
+
+    model = payload.get("model")
+    if not isinstance(model, dict):
+        return "missing_fields:model"
+
+    kind = str(model.get("kind") or "").strip()
+    if kind == "workbook":
+        kind = "sheet"
+    if kind != "sheet":
+        return "invalid_kind:financial_model_workbook"
+
+    sheets = model.get("sheets")
+    tabs = model.get("tabs")
+    workbook_sheets = sheets if isinstance(sheets, list) and sheets else tabs
+    if not isinstance(workbook_sheets, list) or len([sheet for sheet in workbook_sheets if isinstance(sheet, dict)]) < 2:
+        return "missing_fields:workbook_sheets"
+
+    has_cross_sheet_formula = any(
+        isinstance(cell.get("formula"), str) and "!" in cell.get("formula", "")
+        for cell in _iter_grid_cell_objects(workbook_sheets)
+    )
+    if not has_cross_sheet_formula:
+        return "missing_fields:cross_sheet_formulas"
+
+    return None
+
+
 def _artifact_generation_validity(
-    artifact_type: str, content: str, *, preferred_artifact_type: str
+    artifact_type: str,
+    content: str,
+    *,
+    preferred_artifact_type: str,
+    require_financial_workbook: bool = False,
 ) -> tuple[bool, str]:
     ok, reason = _artifact_is_valid(artifact_type, content)
     if not ok:
         return ok, reason
 
-    if preferred_artifact_type == GRID_ARTIFACT_TYPE and artifact_type == GRID_ARTIFACT_TYPE:
+    if preferred_artifact_type in {GRID_ARTIFACT_TYPE, WORKBOOK_ARTIFACT_TYPE} and artifact_type == preferred_artifact_type:
         try:
             payload = json.loads(str(content or ""))
         except Exception:
@@ -2661,22 +2857,51 @@ def _artifact_generation_validity(
         capabilities = payload.get("capabilities") if isinstance(payload, dict) else None
         if isinstance(capabilities, dict) and capabilities.get("editable") is False:
             return False, "editable_false"
+        if preferred_artifact_type == WORKBOOK_ARTIFACT_TYPE and isinstance(capabilities, dict) and capabilities.get("formulas") is False:
+            return False, "formulas_false"
+        if require_financial_workbook:
+            workbook_issue = _financial_model_grid_workbook_issue(content)
+            if workbook_issue:
+                return False, workbook_issue
 
     return True, "ok"
 
 
 def _should_retry_grid_artifact_generation(reason: str, preferred_artifact_type: str) -> bool:
-    return preferred_artifact_type == GRID_ARTIFACT_TYPE and reason in {
+    return preferred_artifact_type in {GRID_ARTIFACT_TYPE, WORKBOOK_ARTIFACT_TYPE} and reason in {
         "invalid_json",
+        "wrong_artifact_type",
+        "invalid_workbook_type",
         "invalid_columns_shape",
         "editable_false",
+        "formulas_false",
         "placeholder_rows",
         "missing_fields:section_column",
         "missing_fields:columns",
+        "invalid_kind:workbook",
+        "missing_fields:workbook_id",
+        "invalid_kind:financial_model_workbook",
+        "missing_fields:workbook_sheets",
+        "missing_fields:cross_sheet_formulas",
     }
 
 
-def _build_grid_artifact_retry_suffix(reason: str) -> str:
+def _build_grid_artifact_retry_suffix(reason: str, preferred_artifact_type: str = GRID_ARTIFACT_TYPE) -> str:
+    if preferred_artifact_type == WORKBOOK_ARTIFACT_TYPE:
+        return "\n".join(
+            [
+                "<workbook_retry_contract>",
+                "Your previous workbook artifact was rejected.",
+                f"Validation failure: {reason}.",
+                "Retry now with exactly one corrected spreadsheet workbook artifact.",
+                f"{build_workbook_artifact_authoring_contract('financial model')}",
+                "If this is a financial model, forecast, projection, pro forma, scenario model, or three-statement model, do not flatten it into a record grid.",
+                "Financial models MUST use model.kind=\"sheet\" with model.sheets containing multiple workbook sheets such as Intro, Settings, Assumptions, Dashboard, Revenue, COGS, SG&A, CAPEX, FS-Month, and FS-Annual.",
+                "Financial model sheets MUST include spreadsheet-style formula cells with computed preview values and cross-sheet references such as =Revenue!B12-COGS!B12-'SG&A'!B19.",
+                "</workbook_retry_contract>",
+            ]
+        )
+
     return "\n".join(
         [
             "<grid_retry_contract>",
@@ -2689,6 +2914,9 @@ def _build_grid_artifact_retry_suffix(reason: str) -> str:
             "Do not emit spacer rows, separator rows, or pseudo-header rows.",
             "If summary and detail rows are mixed, include a section column.",
             "capabilities.editable must be true for interactive spreadsheet output.",
+            "If this is a financial model, forecast, projection, pro forma, scenario model, or three-statement model, do not flatten it into a record grid.",
+            "Financial models MUST use model.kind=\"sheet\" with model.sheets containing multiple workbook sheets such as Intro, Assumptions, Revenue, COGS, SG&A, CAPEX, FS-Month, and FS-Annual.",
+            "Financial model sheets MUST include spreadsheet-style formula cells with computed preview values and cross-sheet references such as =Revenue!B12-COGS!B12-'SG&A'!B19.",
             "</grid_retry_contract>",
         ]
     )
@@ -2697,7 +2925,7 @@ def _build_grid_artifact_retry_suffix(reason: str) -> str:
 def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, model_content: str = "") -> bool:
     ctx = context or {}
 
-    if str(ctx.get("artifact_type") or "").strip() in {FINANCE_TYPED_ARTIFACT_TYPE, GRID_ARTIFACT_TYPE}:
+    if str(ctx.get("artifact_type") or "").strip() in {FINANCE_TYPED_ARTIFACT_TYPE, GRID_ARTIFACT_TYPE, WORKBOOK_ARTIFACT_TYPE}:
         return True
 
     # Explicit override from the caller (UI or other service).
@@ -2714,6 +2942,27 @@ def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, mode
         return False
     if re.search(r"\bartifact\b", text, flags=re.IGNORECASE):
         return True
+
+    conversation_context = str(model_content or "")
+    if _should_offer_financial_model_baseline_choice_for_turn(text, conversation_context):
+        return False
+
+    if _financial_modeling_context_active(text, conversation_context) and _financial_modeling_baseline_selected_for_turn(
+        text,
+        conversation_context,
+    ):
+        if re.search(
+            r"\b(ask me|missing assumptions?|retrieve available|tool_intents?|before generating|first using)\b",
+            text,
+            flags=re.IGNORECASE,
+        ):
+            return False
+        if re.search(
+            r"\b(generate|create|build|produce|prepare|model|workbook|spreadsheet|grid|forecast|projection)\b",
+            text,
+            flags=re.IGNORECASE,
+        ) or _looks_like_financial_model_input_payload(text):
+            return True
 
     # Default: let the model decide via its output_router prompt.
     # Only force require_artifact=true for explicit visualization/dashboard requests
@@ -2834,6 +3083,12 @@ def _preferred_artifact_type(
     if _detect_finance_fixture_intent(user_prompt):
         return FINANCE_TYPED_ARTIFACT_TYPE
 
+    if _financial_modeling_context_active(user_prompt, model_content) and _financial_modeling_baseline_selected_for_turn(
+        user_prompt,
+        model_content,
+    ):
+        return WORKBOOK_ARTIFACT_TYPE
+
     if any(pattern.search(user_prompt) for pattern in GRID_ARTIFACT_TRIGGER_PATTERNS):
         return GRID_ARTIFACT_TYPE
 
@@ -2866,7 +3121,7 @@ def _should_suppress_skill_for_preferred_artifact(
     *,
     forced_skill_id: Optional[str] = None,
 ) -> bool:
-    """Suppress heuristic widget skills when the request explicitly needs a grid artifact.
+    """Suppress heuristic widget skills when the request explicitly needs spreadsheet artifact output.
 
     A pinned/forced skill intent remains authoritative, but auto-matched inline widgets
     should not override spreadsheet/grid export requests.
@@ -2874,7 +3129,7 @@ def _should_suppress_skill_for_preferred_artifact(
 
     if forced_skill_id:
         return False
-    if preferred_artifact_type != GRID_ARTIFACT_TYPE:
+    if preferred_artifact_type not in {GRID_ARTIFACT_TYPE, WORKBOOK_ARTIFACT_TYPE}:
         return False
     if not active_skill_meta:
         return False
@@ -3066,6 +3321,14 @@ def _finance_artifact_augmentation(
             f"{build_grid_artifact_authoring_contract('Stripe, Attio, and finance operational')}\n"
             "- Ground every row and metric in `live_finance_snapshot` when it is provided.\n"
             "- Do not claim Stripe or Attio are unavailable when `connected_finance_providers` lists them as connected.\n"
+        )
+    elif preferred_artifact_type == WORKBOOK_ARTIFACT_TYPE:
+        artifact_wrapper = (
+            f"For this request, artifact type MUST be {preferred_artifact_type}\n"
+            f"{build_workbook_artifact_authoring_contract('financial modelling, forecasts, and scenario workbooks')}\n"
+            "- Ground baseline sheets in `live_finance_snapshot`, connected revenue, accounting transactions, and workspace finance context when the user selected an existing baseline.\n"
+            "- If the user selected start fresh, do not use connected revenue or accounting transactions as baseline inputs; ask for or use only user-provided assumptions.\n"
+            "- Do not claim Stripe, accounting, or workspace data are unavailable when connected providers or evidence list them as available.\n"
         )
     else:
         artifact_wrapper = (
@@ -3965,11 +4228,12 @@ async def finance_chat_completion(
         ctx.get("domain"),
     )
     prompt = _build_prompt_from_messages(request.messages)
+    user_prompt_context = _build_user_prompt_context_from_messages(request.messages)
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
     pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain=domain_tag)
     ctx_for_policy = _context_with_task_ids_from_pins(ctx, pinned_tasks)
-    require_artifact = _artifact_required(ctx_for_policy, last_user_message)
-    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
+    require_artifact = _artifact_required(ctx_for_policy, last_user_message, user_prompt_context)
+    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message, user_prompt_context)
     finance_fixture_intent = (
         _detect_finance_fixture_intent(last_user_message)
         if preferred_artifact_type == FINANCE_TYPED_ARTIFACT_TYPE
@@ -4102,6 +4366,9 @@ async def finance_chat_completion(
         user_prompt=last_user_message,
         current_user=current_user,
     )
+    financial_modeling_contract = _financial_modeling_setup_contract(last_user_message, user_prompt_context)
+    if financial_modeling_contract:
+        system_prompt = f"{system_prompt}\n\n{financial_modeling_contract}"
 
     try:
         platform_model_mode = resolve_platform_model_mode(adaptive_context, adaptive_selection)
@@ -4156,10 +4423,24 @@ async def finance_chat_completion(
                         model=result.get("model"),
                         trace_id=trace_id,
                     )
-                if candidate.get("type") != preferred_artifact_type:
+                if candidate.get("type") != preferred_artifact_type and _should_retry_grid_artifact_generation("wrong_artifact_type", preferred_artifact_type):
+                    retried_grid_artifact = True
+                    retry_result = await llm.generate(
+                        prompt=prompt or last_user_message,
+                        system_prompt=f"{system_prompt}\n\n{_build_grid_artifact_retry_suffix('wrong_artifact_type', preferred_artifact_type)}",
+                        temperature=0.1,
+                        max_tokens=MAX_OUTPUT_TOKENS,
+                    )
+                    if retry_result.get("success"):
+                        result = retry_result
+                        content = str(retry_result.get("content") or "")
+                        raw_artifacts = _parse_artifacts_from_text(content)
+                        candidate = raw_artifacts[0] if raw_artifacts else None
+
+                if not candidate or candidate.get("type") != preferred_artifact_type:
                     error_msg = (
                         f"Artifact generation failed: expected {preferred_artifact_type}, "
-                        f"got {candidate.get('type') or 'unknown'}."
+                        f"got {candidate.get('type') if candidate else 'unknown'}."
                     )
                     await trace.complete(success=False, error=error_msg)
                     return _build_chat_error(
@@ -4172,12 +4453,13 @@ async def finance_chat_completion(
                     candidate.get("type") or "",
                     candidate.get("content") or "",
                     preferred_artifact_type=preferred_artifact_type,
+                    require_financial_workbook=_financial_modeling_context_active(last_user_message, user_prompt_context),
                 )
                 if not ok and _should_retry_grid_artifact_generation(reason, preferred_artifact_type):
                     retried_grid_artifact = True
                     retry_result = await llm.generate(
                         prompt=prompt or last_user_message,
-                        system_prompt=f"{system_prompt}\n\n{_build_grid_artifact_retry_suffix(reason)}",
+                        system_prompt=f"{system_prompt}\n\n{_build_grid_artifact_retry_suffix(reason, preferred_artifact_type)}",
                         temperature=0.1,
                         max_tokens=MAX_OUTPUT_TOKENS,
                     )
@@ -4191,6 +4473,7 @@ async def finance_chat_completion(
                                 candidate.get("type") or "",
                                 candidate.get("content") or "",
                                 preferred_artifact_type=preferred_artifact_type,
+                                require_financial_workbook=_financial_modeling_context_active(last_user_message, user_prompt_context),
                             )
                 if not ok:
                     retry_note = " after retry" if retried_grid_artifact else ""
@@ -4376,11 +4659,12 @@ async def finance_chat_stream(
     ctx["domain"] = domain_tag
 
     last_user_message = user_messages[-1].content
+    user_prompt_context = _build_user_prompt_context_from_messages(request.messages)
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
     pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain=domain_tag)
     ctx_for_policy = _context_with_task_ids_from_pins(ctx, pinned_tasks)
-    require_artifact = _artifact_required(ctx_for_policy, last_user_message)
-    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
+    require_artifact = _artifact_required(ctx_for_policy, last_user_message, user_prompt_context)
+    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message, user_prompt_context)
     visualization_required = bool(ctx_for_policy.get("visualization_required"))
     ctx_for_prompt = await _augment_finance_prompt_context(
         db=db,
@@ -4532,7 +4816,7 @@ async def finance_chat_stream(
             forced_skill_id=_forced_skill_id,
         ):
             logger.info(
-                "[skill] Suppressing inline-widget skill %s because request requires grid artifact output",
+                    "[skill] Suppressing inline-widget skill %s because request requires spreadsheet artifact output",
                 _active_skill_meta.get("skill_id"),
             )
             _skill_block = None
@@ -4593,10 +4877,18 @@ async def finance_chat_stream(
                     chat_session_id=str(request.context.get("sessionId", "") if request.context else ""),
                 )
                 _stream_context["_skill_execution_id"] = str(_skill_exec.id)
+                # Streaming responses can outlive the request-scoped DB dependency.
+                # Persist the activation before returning the stream so the
+                # feedback dispatcher can later observe the outcome update.
+                await db.commit()
             except Exception as _rec_exc:
                 logger.debug("Skill execution recording failed: %s", _rec_exc)
     except Exception as _skill_exc:
         logger.debug("Skill matching failed: %s", _skill_exc)
+
+    financial_modeling_contract = _financial_modeling_setup_contract(last_user_message, user_prompt_context)
+    if financial_modeling_contract:
+        chat_system_prompt = f"{chat_system_prompt}\n\n{financial_modeling_contract}"
 
     # Skip the artifact contract when a matched skill uses inline_widget output —
     # the skill's own output format takes priority over the generic artifact contract.
@@ -4756,6 +5048,7 @@ async def finance_chat_stream_vercel_debug(
 
     last_user_message = user_messages[-1].content
     prompt = _build_prompt_from_messages(request.messages)
+    user_prompt_context = _build_user_prompt_context_from_messages(request.messages)
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
     scope = await resolve_authorized_business_scope(
         db=db,
@@ -4772,8 +5065,8 @@ async def finance_chat_stream_vercel_debug(
         domain=domain_tag,
     )
     ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
-    require_artifact = _artifact_required(ctx_for_policy, last_user_message)
-    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
+    require_artifact = _artifact_required(ctx_for_policy, last_user_message, user_prompt_context)
+    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message, user_prompt_context)
     visualization_required = bool(ctx_for_policy.get("visualization_required"))
     persona_selection = select_persona(
         domain_tag,
@@ -4922,12 +5215,13 @@ async def finance_chat_prompt_debug(
     if not user_messages:
         raise HTTPException(status_code=400, detail="No user message provided")
     last_user_message = user_messages[-1].content
+    user_prompt_context = _build_user_prompt_context_from_messages(request.messages)
     domain_tag = _normalize_ops_domain_tag((request.context or {}).get("domain"))
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
     pinned_tasks = await hydrate_pinned_tasks_from_db(db, pinned_tasks, scope.business_profile_id, domain=domain_tag)
     ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
-    require_artifact = _artifact_required(ctx_for_policy, last_user_message)
-    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
+    require_artifact = _artifact_required(ctx_for_policy, last_user_message, user_prompt_context)
+    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message, user_prompt_context)
     visualization_required = bool(ctx_for_policy.get("visualization_required"))
     ctx_for_prompt = await _augment_finance_prompt_context(
         db=db,

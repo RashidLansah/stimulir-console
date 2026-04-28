@@ -24,6 +24,9 @@
 This skill uses **tool_intents** to trigger capabilities that return ext-app cards.
 Do NOT generate HTML widgets. The capabilities return interactive cards that render
 inline in the chat with action buttons (qualify, dismiss, stage-change).
+When a list/search returns multiple signals, the capability also returns a grid artifact
+(`application/vnd.stimulir.grid+json`) so the user can inspect, sort, filter, and export
+the signal table from the artifact pane.
 
 ## Available capabilities
 

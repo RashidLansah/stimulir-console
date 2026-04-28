@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { buildEditedGridArtifactContent, buildGridDisplayModel, parseGridArtifactContent } from './grid-artifacts';
+import {
+  buildEditedGridArtifactContent,
+  buildGridDisplayModel,
+  getGridArtifactWorkbookIssue,
+  parseGridArtifactContent,
+} from './grid-artifacts';
 
 describe('grid artifacts', () => {
   it('parses a record-mode grid artifact envelope', () => {
@@ -193,8 +198,104 @@ describe('grid artifacts', () => {
     const display = parsed ? buildGridDisplayModel(parsed) : null;
 
     expect(display?.activeSheetName).toBe('Invoice Detail');
+    expect(display?.activeSheetId).toBe('Invoice Detail');
+    expect(display?.sheets?.map((sheet) => sheet.name)).toEqual(['Monthly Summary', 'Invoice Detail']);
     expect(display?.columns[0]?.field).toBe('invoice_id');
     expect(display?.rows[0]?.cells[1]?.value).toBe(208.23);
+  });
+
+  it('flags financial model payloads that are flat grids instead of workbook sheets', () => {
+    const parsed = parseGridArtifactContent(
+      JSON.stringify({
+        type: 'application/vnd.stimulir.grid+json',
+        schema_version: '1.0.0',
+        grid_id: 'financial-model-grid',
+        title: '12-Month Financial Model',
+        model: {
+          kind: 'record',
+          columns: [
+            { id: 'metric', label: 'Metric', type: 'string' },
+            { id: 'base_case', label: 'Base Case', type: 'number' },
+          ],
+          rows: [{ row_id: 'row-1', metric: 'Monthly Revenue Growth', base_case: 0.08 }],
+        },
+      })
+    );
+
+    expect(getGridArtifactWorkbookIssue(parsed)).toBe('Financial models need workbook sheets, not a flat grid.');
+  });
+
+  it('flags financial model workbooks without cross-sheet formulas', () => {
+    const parsed = parseGridArtifactContent(
+      JSON.stringify({
+        type: 'application/vnd.stimulir.grid+json',
+        schema_version: '1.0.0',
+        grid_id: 'financial-model-workbook',
+        title: 'Financial Model',
+        model: {
+          kind: 'sheet',
+          sheets: [
+            {
+              id: 'assumptions',
+              name: 'Assumptions',
+              columns: [{ key: 'A', header: 'Driver' }],
+              rows: [{ cells: { A: { value: 'Monthly growth' } } }],
+            },
+            {
+              id: 'fs_month',
+              name: 'FS-Month',
+              columns: [{ key: 'A', header: 'Metric' }],
+              rows: [{ cells: { A: { value: 'Revenue' } } }],
+            },
+          ],
+        },
+      })
+    );
+
+    expect(getGridArtifactWorkbookIssue(parsed)).toBe('Financial models need cross-sheet formulas.');
+  });
+
+  it('accepts financial model workbooks with sub-sheets and cross-sheet formulas', () => {
+    const parsed = parseGridArtifactContent(
+      JSON.stringify({
+        type: 'application/vnd.stimulir.grid+json',
+        schema_version: '1.0.0',
+        grid_id: 'financial-model-workbook',
+        title: 'Financial Model',
+        model: {
+          kind: 'sheet',
+          sheets: [
+            {
+              id: 'assumptions',
+              name: 'Assumptions',
+              columns: [
+                { key: 'A', header: 'Driver' },
+                { key: 'B', header: 'Value', type: 'number' },
+              ],
+              rows: [{ cells: { A: { value: 'Monthly growth' }, B: { value: 0.08 } } }],
+            },
+            {
+              id: 'fs_month',
+              name: 'FS-Month',
+              columns: [
+                { key: 'A', header: 'Metric' },
+                { key: 'B', header: 'Apr 2026', type: 'currency' },
+              ],
+              rows: [
+                {
+                  cells: {
+                    A: { value: 'Revenue' },
+                    B: { value: 10800, formula: '=Revenue!B12*(1+Assumptions!B2)', format: 'currency' },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      })
+    );
+
+    expect(getGridArtifactWorkbookIssue(parsed)).toBeNull();
   });
 
   it('serializes edited record-grid values back into artifact JSON', () => {
@@ -356,9 +457,11 @@ describe('grid artifacts', () => {
     const display = parsed ? buildGridDisplayModel(parsed) : null;
 
     expect(display?.title).toBe('Stripe Revenue Summary');
+    expect(display?.sheets?.map((sheet) => sheet.name)).toEqual(['Stripe Revenue Summary', 'Open Invoices Detail']);
     expect(display?.columns[1]?.label).toBe('January');
     expect(display?.rows[0]?.cells[3]?.value).toBe(29542.21);
     expect(display?.rows[0]?.cells[4]?.dataType).toBe('currency');
+    expect(display?.rows[0]?.cells[4]?.formula).toBe('=SUM(B2:D2)');
   });
 
   it('normalizes sheet aliases into a canonical sheets model', () => {

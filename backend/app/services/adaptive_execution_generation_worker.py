@@ -6,18 +6,20 @@ import json
 import logging
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select, update
 
 from app.core.config import settings
 from app.core.database import get_async_session
 from app.models.adaptive_execution import AdapterGenerationJob, InternalizationPack
 from app.services.adapter_control_plane import (
+    JOB_STATUS_CANCELLED,
     JOB_STATUS_FAILED,
     JOB_STATUS_QUEUED,
+    JOB_STATUS_RUNNING,
     PACK_STATUS_APPROVED,
     PACK_STATUS_COMPILED,
     PACK_STATUS_COMPILING,
@@ -151,7 +153,9 @@ async def process_adapter_generation_job(
         await mark_generation_job_running(db, job_id=job.id)
         pack.status = PACK_STATUS_COMPILING
         await db.commit()
-        execution_mode = "local" if direct_peer_base_url else str(job.runtime_policy.get("execution_mode") or "local")
+        # D2L internalization is a local-only HybrIE route. Peer routing is
+        # determined by the resolved base URL and/or preferred peer header.
+        execution_mode = "local"
         preferred_peer_id = (
             peer_execution_plan.peer_id if peer_execution_plan is not None and not direct_peer_base_url else None
         )
@@ -356,6 +360,8 @@ async def process_adapter_generation_job(
 
 async def dispatch_pending_adapter_generation_jobs(batch_size: int | None = None) -> int:
     limit = int(batch_size or getattr(settings, "ADAPTIVE_EXECUTION_GENERATION_BATCH_SIZE", 5) or 5)
+    await expire_stale_running_adapter_generation_jobs()
+    await expire_stale_failed_adapter_generation_jobs()
     async with get_async_session() as db:
         result = await db.execute(
             select(AdapterGenerationJob.id)
@@ -374,6 +380,56 @@ async def dispatch_pending_adapter_generation_jobs(batch_size: int | None = None
         if result.get("processed"):
             processed += 1
     return processed
+
+
+async def expire_stale_running_adapter_generation_jobs() -> int:
+    timeout_seconds = max(
+        60,
+        int(getattr(settings, "ADAPTIVE_EXECUTION_GENERATION_TIMEOUT_SECONDS", 1200) or 1200),
+    )
+    cutoff = datetime.utcnow() - timedelta(seconds=timeout_seconds)
+    async with get_async_session() as db:
+        result = await db.execute(
+            update(AdapterGenerationJob)
+            .where(
+                AdapterGenerationJob.status == JOB_STATUS_RUNNING,
+                or_(
+                    AdapterGenerationJob.started_at <= cutoff,
+                    and_(AdapterGenerationJob.started_at.is_(None), AdapterGenerationJob.created_at <= cutoff),
+                ),
+            )
+            .values(
+                status=JOB_STATUS_CANCELLED,
+                completed_at=datetime.utcnow(),
+            )
+        )
+        await db.commit()
+        expired = int(getattr(result, "rowcount", 0) or 0)
+    if expired:
+        logger.info("Adaptive execution generation dispatcher cancelled %s stale running job(s)", expired)
+    return expired
+
+
+async def expire_stale_failed_adapter_generation_jobs() -> int:
+    ttl_hours = int(getattr(settings, "ADAPTIVE_EXECUTION_FAILED_RETRY_TTL_HOURS", 24) or 24)
+    cutoff = datetime.utcnow() - timedelta(hours=max(1, ttl_hours))
+    async with get_async_session() as db:
+        result = await db.execute(
+            update(AdapterGenerationJob)
+            .where(
+                AdapterGenerationJob.status == JOB_STATUS_FAILED,
+                AdapterGenerationJob.created_at <= cutoff,
+            )
+            .values(
+                status=JOB_STATUS_CANCELLED,
+                completed_at=datetime.utcnow(),
+            )
+        )
+        await db.commit()
+        expired = int(getattr(result, "rowcount", 0) or 0)
+    if expired:
+        logger.info("Adaptive execution generation dispatcher cancelled %s stale failed job(s)", expired)
+    return expired
 
 
 @choreo.function(

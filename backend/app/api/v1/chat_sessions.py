@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime
+import re
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
@@ -15,6 +16,12 @@ from app.core.database import get_db
 from app.models.agent_trace import AgentChat, AgentMessage
 from app.models.business_operation import BusinessOperation
 from app.models.user import ProfileMember
+from app.services.context_studio_artifacts import (
+    extract_artifacts_from_text,
+    serialize_artifact_block,
+    slugify,
+    strip_artifact_markup_for_stream,
+)
 from app.services.context_studio_run_store import (
     build_internal_chat_session_key,
     externalize_chat_session_key,
@@ -42,6 +49,7 @@ GROWTH_CONTEXT_TYPES = {
 LEGAL_CONTEXT_TYPES = {
     "legal_ops_chat",
 }
+RUNNING_CHAT_RESTORE_GRACE = timedelta(minutes=2)
 
 
 class ChatSessionMessageOut(BaseModel):
@@ -102,6 +110,19 @@ class FrontendChatSessionOut(BaseModel):
     lastMessageAt: Optional[datetime] = None
 
 
+class PersistArtifactRequest(BaseModel):
+    messageId: UUID
+    artifactId: str
+    title: str
+    type: str
+    content: str
+
+
+class PersistArtifactResponse(BaseModel):
+    success: bool
+    message: FrontendChatMessageOut
+
+
 def _normalize_domain(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
@@ -117,6 +138,8 @@ def _clip_text(value: str, limit: int) -> str:
 
 def _role_value(message: AgentMessage) -> str:
     role = getattr(message, "role", "") or ""
+    if hasattr(role, "value"):
+        role = role.value
     return str(role).strip().lower() or "assistant"
 
 
@@ -276,18 +299,118 @@ def _frontend_tool_calls(message: AgentMessage) -> List[Dict[str, Any]]:
     return []
 
 
+_PROVIDER_TOOL_CALL_MARKUP_PATTERNS = [
+    re.compile(r"&lt;minimax:tool_call\b[\s\S]*?&lt;/minimax:tool_call&gt;", re.IGNORECASE),
+    re.compile(r"&lt;tool_call\b[\s\S]*?&lt;/tool_call&gt;", re.IGNORECASE),
+    re.compile(r"(?:\s*&lt;invoke\b[\s\S]*?&lt;/invoke&gt;\s*)+", re.IGNORECASE),
+    re.compile(r"<minimax:tool_call\b[^>]*>[\s\S]*?</minimax:tool_call>", re.IGNORECASE),
+    re.compile(r"<tool_call\b[^>]*>[\s\S]*?</tool_call>", re.IGNORECASE),
+    re.compile(r"(?:\s*<invoke\b[^>]*>[\s\S]*?</invoke>\s*)+", re.IGNORECASE),
+    re.compile(r"\bminimax:tool_call\b\s*(?:<invoke\b[^>]*>[\s\S]*?</invoke>\s*)+(?:</minimax:tool_call>)?", re.IGNORECASE),
+    re.compile(r"\btool_call\b\s*(?:<invoke\b[^>]*>[\s\S]*?</invoke>\s*)+(?:</tool_call>)?", re.IGNORECASE),
+    re.compile(r"&lt;/?(?:minimax:tool_call|tool_call|invoke|parameter)[\s\S]*?&gt;", re.IGNORECASE),
+    re.compile(r"</?minimax:tool_call[^>]*>", re.IGNORECASE),
+    re.compile(r"</?tool_call[^>]*>", re.IGNORECASE),
+    re.compile(r"</?invoke[^>]*>", re.IGNORECASE),
+    re.compile(r"</?parameter[^>]*>", re.IGNORECASE),
+    re.compile(r"\bminimax:tool_call\b", re.IGNORECASE),
+]
+
+
+def _strip_provider_tool_call_markup(value: Any) -> str:
+    cleaned = str(value or "")
+    for pattern in _PROVIDER_TOOL_CALL_MARKUP_PATTERNS:
+        cleaned = pattern.sub("", cleaned)
+    return re.sub(r"\n{3,}", "\n\n", cleaned)
+
+
+def _sanitize_frontend_content_parts(parts: Any) -> Optional[List[Dict[str, Any]]]:
+    if not isinstance(parts, list):
+        return None
+
+    sanitized: List[Dict[str, Any]] = []
+    for raw_part in parts:
+        if not isinstance(raw_part, dict):
+            continue
+        part = dict(raw_part)
+        part_type = str(part.get("type") or "").strip()
+        if part_type in {"text", "reasoning", "analysis"}:
+            text = _strip_provider_tool_call_markup(part.get("text"))
+            if not text.strip():
+                continue
+            part["text"] = text
+        sanitized.append(part)
+
+    return sanitized
+
+
+def _content_parts_have_visible_body(parts: Optional[List[Dict[str, Any]]]) -> bool:
+    if not parts:
+        return False
+    return any(
+        str(part.get("type") or "").strip() in {"text", "widget"}
+        and str(part.get("text") or part.get("html") or "").strip()
+        for part in parts
+        if isinstance(part, dict)
+    )
+
+
+def _sanitize_frontend_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    sanitized = dict(payload)
+    content_parts = _sanitize_frontend_content_parts(sanitized.get("contentParts"))
+    if content_parts is not None:
+        sanitized["contentParts"] = content_parts
+    for key in ("reasoning", "thinking"):
+        if key in sanitized:
+            value = _strip_provider_tool_call_markup(sanitized.get(key))
+            if value.strip():
+                sanitized[key] = value
+            else:
+                sanitized.pop(key, None)
+    return sanitized
+
+
+def _message_has_visible_content(message: AgentMessage) -> bool:
+    if _strip_provider_tool_call_markup(getattr(message, "content", "")).strip():
+        return True
+    payload = message.json_response if isinstance(message.json_response, dict) else {}
+    content_parts = _sanitize_frontend_content_parts(payload.get("contentParts"))
+    if not content_parts:
+        return False
+    return _content_parts_have_visible_body(content_parts)
+
+
 def _frontend_message_status(chat: AgentChat, message: AgentMessage) -> str:
     payload = message.json_response if isinstance(message.json_response, dict) else {}
     error_code = str(payload.get("errorCode") or "").strip()
     if error_code:
         return "error"
     if chat.status == "running":
+        if _is_stale_running_chat(chat):
+            return "error" if _role_value(message) == "assistant" and not _message_has_visible_content(message) else "complete"
         return "streaming"
     return "complete"
 
 
-def _frontend_message_reasoning(message: AgentMessage) -> Optional[str]:
-    payload = message.json_response if isinstance(message.json_response, dict) else {}
+def _is_stale_running_chat(chat: AgentChat) -> bool:
+    if str(chat.status or "").strip().lower() != "running":
+        return False
+
+    timestamps = [
+        getattr(chat, "started_at", None),
+        getattr(chat, "created_at", None),
+    ]
+    for message in list(getattr(chat, "messages", None) or []):
+        timestamps.append(getattr(message, "created_at", None))
+
+    latest = max((ts for ts in timestamps if ts is not None), default=None)
+    if latest is None:
+        return True
+    return datetime.utcnow() - latest > RUNNING_CHAT_RESTORE_GRACE
+
+
+def _frontend_message_reasoning(message: AgentMessage, payload: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    payload = payload if isinstance(payload, dict) else message.json_response if isinstance(message.json_response, dict) else {}
     direct = str(payload.get("reasoning") or "").strip()
     if direct:
         return direct
@@ -305,18 +428,30 @@ def _frontend_message_reasoning(message: AgentMessage) -> Optional[str]:
 
 
 def _to_frontend_message(chat: AgentChat, message: AgentMessage, *, session_key: str) -> FrontendChatMessageOut:
-    payload = message.json_response if isinstance(message.json_response, dict) else {}
+    raw_payload = message.json_response if isinstance(message.json_response, dict) else {}
+    payload = _sanitize_frontend_payload(raw_payload)
     content_parts = payload.get("contentParts") if isinstance(payload.get("contentParts"), list) else None
+    status = _frontend_message_status(chat, message)
+    content = _strip_provider_tool_call_markup(message.content)
+    if status == "error" and not content.strip():
+        content = str(chat.error_message or "").strip() or "Previous response was interrupted. Please retry."
+    if content_parts and status != "streaming":
+        content_parts = [
+            {**part, "streaming": False} if isinstance(part, dict) and "streaming" in part else part
+            for part in content_parts
+        ]
+    if status == "error" and not _content_parts_have_visible_body(content_parts):
+        content_parts = None
     return FrontendChatMessageOut(
         id=str(message.id),
         sessionId=session_key,
         role=_role_value(message),
-        content=str(message.content or ""),
-        status=_frontend_message_status(chat, message),
+        content=content,
+        status=status,
         metadata=payload or None,
         attachments=None,
         toolCalls=_frontend_tool_calls(message) or None,
-        reasoning=_frontend_message_reasoning(message),
+        reasoning=_frontend_message_reasoning(message, payload),
         model=str(chat.model_name or "") or None,
         createdAt=getattr(message, "created_at", None) or chat.created_at or datetime.utcnow(),
         completedAt=chat.completed_at if _role_value(message) == "assistant" else None,
@@ -346,7 +481,7 @@ def _to_frontend_session(chat: AgentChat, *, session_key: str) -> FrontendChatSe
         id=session_key,
         title=_title_for_chat(chat, ordered_messages),
         mode="chat",
-        status="active" if chat.status == "running" else "closed",
+        status="active" if chat.status == "running" and not _is_stale_running_chat(chat) else "closed",
         messages=[_to_frontend_message(chat, message, session_key=session_key) for message in ordered_messages],
         context={"metadata": cleaned_metadata},
         createdAt=chat.created_at or datetime.utcnow(),
@@ -387,6 +522,113 @@ def _frontend_session_owner_ids(chat: AgentChat) -> set[str]:
                 owners.add(owner_value)
 
     return owners
+
+
+def _coerce_payload_dict(value: Any) -> Dict[str, Any]:
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _artifact_matches_request(
+    artifact: Dict[str, Any],
+    *,
+    artifact_id: str,
+    title: str,
+    artifact_type: str,
+) -> bool:
+    artifact_identifier = str(artifact.get("identifier") or artifact.get("id") or "").strip()
+    artifact_title = str(artifact.get("title") or "").strip()
+    artifact_mime = str(artifact.get("type") or "").strip()
+    if artifact_id and artifact_identifier and artifact_identifier == artifact_id:
+        return True
+    requested_slug = slugify(str(artifact_id).rsplit(":", 1)[-1]) if artifact_id else ""
+    artifact_slugs = {
+        slugify(artifact_identifier),
+        slugify(artifact_title),
+    }
+    if requested_slug and requested_slug in artifact_slugs:
+        return not artifact_type or artifact_mime == artifact_type
+    if title and artifact_title == title:
+        return not artifact_type or artifact_mime == artifact_type
+    return False
+
+
+def _rebuild_message_content(visible_text: str, artifacts: List[Dict[str, Any]]) -> str:
+    blocks = [
+        serialize_artifact_block(artifact)
+        for artifact in artifacts
+        if isinstance(artifact, dict) and str(artifact.get("content") or "").strip()
+    ]
+    rendered_blocks = [block for block in blocks if block and block.strip()]
+    trimmed_visible = visible_text.strip()
+    if not rendered_blocks:
+        return trimmed_visible
+    joined_blocks = "\n\n".join(rendered_blocks)
+    return f"{trimmed_visible}\n\n{joined_blocks}".strip() if trimmed_visible else joined_blocks
+
+
+def _persist_artifact_edit_on_message(
+    *,
+    message: AgentMessage,
+    artifact_id: str,
+    title: str,
+    artifact_type: str,
+    content: str,
+) -> bool:
+    payload = _coerce_payload_dict(message.json_response)
+    raw_artifacts = payload.get("artifacts")
+    artifacts = [dict(item) for item in raw_artifacts if isinstance(item, dict)] if isinstance(raw_artifacts, list) else []
+    if not artifacts:
+        artifacts = extract_artifacts_from_text(str(message.content or ""))
+
+    target_index: Optional[int] = None
+    for index, artifact in enumerate(artifacts):
+        if _artifact_matches_request(
+            artifact,
+            artifact_id=artifact_id,
+            title=title,
+            artifact_type=artifact_type,
+        ):
+            target_index = index
+            break
+
+    if target_index is None and len(artifacts) == 1:
+        target_index = 0
+    if target_index is None:
+        return False
+
+    existing = dict(artifacts[target_index] or {})
+    artifacts[target_index] = {
+        **existing,
+        "title": title or str(existing.get("title") or "").strip() or "Generated artifact",
+        "type": artifact_type or str(existing.get("type") or "").strip() or "text/markdown",
+        "content": content,
+    }
+
+    payload["artifacts"] = artifacts
+    next_content = _rebuild_message_content(
+        strip_artifact_markup_for_stream(str(message.content or "")),
+        artifacts,
+    )
+
+    content_parts = payload.get("contentParts")
+    if isinstance(content_parts, list):
+        next_parts: List[Dict[str, Any]] = []
+        for raw_part in content_parts:
+            if not isinstance(raw_part, dict):
+                next_parts.append(raw_part)
+                continue
+            if (
+                str(raw_part.get("type") or "").strip() == "text"
+                and "<antArtifact" in str(raw_part.get("text") or "")
+            ):
+                next_parts.append({**raw_part, "text": next_content})
+            else:
+                next_parts.append(dict(raw_part))
+        payload["contentParts"] = next_parts
+
+    message.json_response = payload
+    message.content = next_content
+    return True
 
 
 def _frontend_session_belongs_to_user(chat: AgentChat, user_id: UUID) -> bool:
@@ -434,6 +676,67 @@ async def get_chat_session_by_key(
 
     external_key = externalize_chat_session_key(user_id=raw_user_id, internal_key=str(chat.communication_session_key or session_key))
     return _to_frontend_session(chat, session_key=external_key)
+
+
+@router.post("/by-key/{session_key:path}/artifacts", response_model=PersistArtifactResponse)
+async def persist_chat_artifact_by_key(
+    session_key: str,
+    request: PersistArtifactRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid authenticated user") from exc
+
+    internal_key = build_internal_chat_session_key(user_id=raw_user_id, session_key=session_key)
+    stmt = (
+        select(AgentChat)
+        .where(AgentChat.communication_session_key == internal_key)
+        .options(
+            selectinload(AgentChat.messages).selectinload(AgentMessage.tool_calls),
+            selectinload(AgentChat.business_operation),
+        )
+    )
+    chat = (await db.execute(stmt)).scalar_one_or_none()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    if chat.business_profile_id:
+        is_superadmin = bool(getattr(db_user, "is_superadmin", False))
+        if not is_superadmin:
+            memberships = await _member_profile_ids(db, user_id)
+            if chat.business_profile_id not in memberships:
+                raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    message = next((item for item in list(chat.messages or []) if item.id == request.messageId), None)
+    if message is None:
+        raise HTTPException(status_code=404, detail="Chat message not found")
+    if _role_value(message) != "assistant":
+        raise HTTPException(status_code=400, detail="Only assistant messages can persist artifacts")
+
+    updated = _persist_artifact_edit_on_message(
+        message=message,
+        artifact_id=str(request.artifactId or "").strip(),
+        title=str(request.title or "").strip(),
+        artifact_type=str(request.type or "").strip(),
+        content=str(request.content or ""),
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Artifact not found in message")
+
+    await db.commit()
+    external_key = externalize_chat_session_key(
+        user_id=raw_user_id,
+        internal_key=str(chat.communication_session_key or session_key),
+    )
+    return PersistArtifactResponse(
+        success=True,
+        message=_to_frontend_message(chat, message, session_key=external_key),
+    )
 
 
 @router.get("/", response_model=List[ChatSessionSummaryOut])
@@ -579,6 +882,59 @@ async def get_frontend_chat_session_by_id(
             raise HTTPException(status_code=403, detail="Not allowed to restore this chat session")
 
     return _to_frontend_session(chat, session_key=str(chat.id))
+
+
+@router.post("/frontend/{session_id}/artifacts", response_model=PersistArtifactResponse)
+async def persist_chat_artifact_by_id(
+    session_id: UUID,
+    request: PersistArtifactRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    stmt = (
+        select(AgentChat)
+        .where(AgentChat.id == session_id)
+        .options(
+            selectinload(AgentChat.messages).selectinload(AgentMessage.tool_calls),
+            selectinload(AgentChat.business_operation),
+        )
+    )
+    chat = (await db.execute(stmt)).scalar_one_or_none()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    user_id = UUID(current_user["id"])
+    is_superadmin = bool(getattr(db_user, "is_superadmin", False))
+    if not is_superadmin:
+        if chat.business_profile_id:
+            memberships = await _member_profile_ids(db, user_id)
+            if chat.business_profile_id not in memberships:
+                raise HTTPException(status_code=403, detail="Not a member of this business profile")
+        if not _frontend_session_belongs_to_user(chat, user_id):
+            raise HTTPException(status_code=403, detail="Not allowed to restore this chat session")
+
+    message = next((item for item in list(chat.messages or []) if item.id == request.messageId), None)
+    if message is None:
+        raise HTTPException(status_code=404, detail="Chat message not found")
+    if _role_value(message) != "assistant":
+        raise HTTPException(status_code=400, detail="Only assistant messages can persist artifacts")
+
+    updated = _persist_artifact_edit_on_message(
+        message=message,
+        artifact_id=str(request.artifactId or "").strip(),
+        title=str(request.title or "").strip(),
+        artifact_type=str(request.type or "").strip(),
+        content=str(request.content or ""),
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Artifact not found in message")
+
+    await db.commit()
+    return PersistArtifactResponse(
+        success=True,
+        message=_to_frontend_message(chat, message, session_key=str(chat.id)),
+    )
 
 
 @router.get("/{session_id}", response_model=ChatSessionDetailOut)

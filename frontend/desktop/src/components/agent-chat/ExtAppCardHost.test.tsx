@@ -24,6 +24,7 @@ describe('ExtAppCardHost business profile onboarding card', () => {
   });
 
   it('submits edited business profile values through update_business_profile', async () => {
+    const onCardsChange = vi.fn();
     executeSpy.mockResolvedValue({
       invocationId: 'inv-2',
       result: {
@@ -63,6 +64,7 @@ describe('ExtAppCardHost business profile onboarding card', () => {
           businessProfileId: 'bp-1',
           opsDomain: 'finance_ops',
           mode: 'chat',
+          sessionId: 'chat-123',
         },
         cardId: 'business-profile:bp-1',
         type: 'business_profile_confirm',
@@ -104,7 +106,7 @@ describe('ExtAppCardHost business profile onboarding card', () => {
     const { rerender } = render(
       <MemoryRouter>
         <ToastProvider>
-          <ExtAppCardHost cards={cards} />
+          <ExtAppCardHost cards={cards} onCardsChange={onCardsChange} />
         </ToastProvider>
       </MemoryRouter>
     );
@@ -117,6 +119,9 @@ describe('ExtAppCardHost business profile onboarding card', () => {
       expect(executeSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           key: 'update_business_profile',
+          scope: expect.objectContaining({
+            sessionId: 'chat-123',
+          }),
           args: expect.objectContaining({
             profileId: 'bp-1',
             name: 'Better Company',
@@ -125,6 +130,20 @@ describe('ExtAppCardHost business profile onboarding card', () => {
             returnCardInvocationId: 'inv-1',
           }),
         })
+      );
+    });
+
+    await waitFor(() => {
+      expect(onCardsChange).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({
+            invocationId: 'inv-2',
+            scope: expect.objectContaining({
+              sessionId: 'chat-123',
+            }),
+            status: 'complete',
+          }),
+        ])
       );
     });
 
@@ -258,6 +277,177 @@ describe('ExtAppCardHost capability-backed submit actions', () => {
         })
       );
     });
+  });
+});
+
+describe('ExtAppCardHost growth content chain card', () => {
+  it('renders completed Content Skill Graph artifacts', () => {
+    const onOpenArtifact = vi.fn();
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-content-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'growth_ops',
+          mode: 'chat',
+        },
+        cardId: 'growth-worker-progress:task-content-1',
+        type: 'growth_content_chain',
+        status: 'complete',
+        title: 'Content chain ready',
+        description: 'Generated platform-native drafts.',
+        payload: {
+          topic: 'Adaptive intelligence is anti scaling law',
+          artifactName: 'Adaptive intelligence - Content Chain',
+          artifactId: 'artifact-123',
+          markdownArtifact: {
+            identifier: 'growth-content-chain-artifact-123',
+            title: 'Adaptive intelligence - Content Chain',
+            type: 'text/markdown',
+            content: '# Adaptive intelligence - Content Chain\n',
+          },
+          summary: 'Generated platform-native drafts.',
+          platforms: ['x', 'linkedin', 'newsletter'],
+          platformOutputs: [
+            { platform: 'x', title: 'Scale is not enough', format: 'Thread' },
+            { platform: 'newsletter', title: 'Why adaptability beats scale', format: 'Newsletter' },
+          ],
+        },
+        actions: [],
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} onOpenArtifact={onOpenArtifact} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('Content chain ready')).toBeTruthy();
+    expect(screen.getByText('text/markdown')).toBeTruthy();
+    fireEvent.click(screen.getByText('Open artifact'));
+    expect(onOpenArtifact).toHaveBeenCalledWith(
+      expect.objectContaining({
+        identifier: 'growth-content-chain-artifact-123',
+        type: 'text/markdown',
+      })
+    );
+    expect(screen.getByText('Adaptive intelligence is anti scaling law')).toBeTruthy();
+    expect(screen.getAllByText('Adaptive intelligence - Content Chain').length).toBeGreaterThan(0);
+    expect(screen.getByText('Markdown artifact ready: Adaptive intelligence - Content Chain')).toBeTruthy();
+    expect(screen.getByText('artifact-123')).toBeTruthy();
+    expect(screen.getByText('Scale is not enough')).toBeTruthy();
+    expect(screen.getByText('Why adaptability beats scale')).toBeTruthy();
+  });
+
+  it('renders queued Content Skill Graph work as an artifact placeholder', () => {
+    const onOpenArtifact = vi.fn();
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-content-2',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'growth_ops',
+          mode: 'chat',
+        },
+        cardId: 'growth-worker-progress:task-content-2',
+        type: 'worker_dispatch_progress',
+        status: 'in_progress',
+        title: 'Content chain generation dispatched',
+        description: 'Generating platform-native content chain.',
+        payload: {
+          workerType: 'Content Skill Graph',
+          taskId: 'task-content-2',
+          phase: 'generating_content',
+          statusText: 'Generating x draft',
+          keywords: ['Adaptive intelligence'],
+        },
+        actions: [],
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} onOpenArtifact={onOpenArtifact} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('Adaptive intelligence - Content Chain')).toBeTruthy();
+    expect(screen.getByText('Artifact queued')).toBeTruthy();
+    expect(screen.queryByText('text/markdown')).toBeNull();
+    fireEvent.click(screen.getByText('Artifact queued'));
+    expect(onOpenArtifact).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: 'Adaptive intelligence - Content Chain',
+        content: '',
+      })
+    );
+  });
+
+  it('renders queued Growth Research work as grid and HTML artifact placeholders', () => {
+    const onOpenArtifact = vi.fn();
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-research-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'growth_ops',
+          mode: 'chat',
+        },
+        cardId: 'growth-worker-progress:task-research-1',
+        type: 'worker_dispatch_progress',
+        status: 'in_progress',
+        title: 'Research dispatched',
+        description: 'Researching target companies.',
+        payload: {
+          workerType: 'Research',
+          taskId: 'task-research-1',
+          phase: 'researching',
+          statusText: 'Researching target companies',
+          keywords: ['AI finance operations companies'],
+          gridArtifact: {
+            identifier: 'growth-company-research-grid-task-research-1',
+            title: 'AI Finance Research - Grid',
+            type: 'application/vnd.stimulir.grid+json',
+            content: '',
+          },
+          artifactPayload: {
+            identifier: 'growth-company-research-html-task-research-1',
+            title: 'AI Finance Research',
+            type: 'text/html',
+            content: '',
+          },
+        },
+        actions: [],
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} onOpenArtifact={onOpenArtifact} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('AI Finance Research - Grid')).toBeTruthy();
+    expect(screen.getByText('AI Finance Research')).toBeTruthy();
+    expect(screen.getAllByText('Artifact queued')).toHaveLength(2);
+    expect(screen.queryByText('application/vnd.stimulir.grid+json')).toBeNull();
+    expect(screen.queryByText('text/html')).toBeNull();
+
+    fireEvent.click(screen.getByText('AI Finance Research - Grid'));
+    expect(onOpenArtifact).toHaveBeenCalledWith(
+      expect.objectContaining({
+        identifier: 'growth-company-research-grid-task-research-1',
+        type: 'application/vnd.stimulir.grid+json',
+        content: '',
+      })
+    );
   });
 });
 

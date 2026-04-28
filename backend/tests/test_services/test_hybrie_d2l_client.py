@@ -13,6 +13,7 @@ from app.services.hybrie_d2l_client import (
     HybrieD2LError,
     resolve_peer_hybrie_base_url,
 )
+from app.services.hybrie_endpoints import resolve_hybrie_base_urls
 
 
 @pytest.mark.asyncio
@@ -20,7 +21,7 @@ async def test_internalize_and_get_adapter_round_trip():
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/v1/d2l/internalize":
             assert request.headers["X-Hybrie-Preferred-Peer-Id"] == "peer-123"
-            assert json.loads(request.content.decode("utf-8"))["execution_mode"] == "dispatch"
+            assert json.loads(request.content.decode("utf-8"))["execution_mode"] == "local"
             payload = {
                 "adapter_id": "adapter-123",
                 "adapter_version": "1775106428",
@@ -208,3 +209,11 @@ async def test_resolve_peer_hybrie_base_url_matches_node_id():
     )
 
     assert base_url == "http://direct.test"
+
+
+def test_resolve_hybrie_base_urls_includes_desktop_native_runtime_candidates():
+    resolved = resolve_hybrie_base_urls()
+
+    assert "http://host.docker.internal:8019" in resolved
+    assert "http://hybrie:8019" in resolved
+    assert "http://127.0.0.1:8019" in resolved

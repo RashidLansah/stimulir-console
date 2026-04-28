@@ -15,6 +15,7 @@ a reliable task queue pattern for Growth Engine operations:
 Task Types:
 - RADAR_SCAN: Search a platform for demand signals
 - ADHOC_RADAR_SEARCH: Run a rich ad hoc market search brief
+- COMPANY_RESEARCH: Research target companies and create Research artifacts
 - LEAD_ENRICHMENT: Enrich a lead with browser research
 - SIGNAL_ANALYSIS: Analyze a signal with LLM
 - ARTIFACT_GENERATION: Generate GTM artifacts
@@ -41,6 +42,7 @@ from app.models.growth import (
     GrowthTopic,
     GrowthExperiment,
     GrowthLead,
+    GrowthArtifact,
 )
 from app.services.trace_logger import ChatTraceLogger
 from app.services import durable_sessions as ds
@@ -82,6 +84,14 @@ POLL_INTERVAL_SECONDS = int(
 )
 LEASE_DURATION_SECONDS = int(getattr(settings, "GROWTH_CHOREO_LEASE_TTL_SECONDS", 600))  # browser tasks can take a while
 RUNNING_TIMEOUT_SECONDS = 600  # 10 minutes - max time a task can be in RUNNING state
+CONTENT_CHAIN_RUNNING_TIMEOUT_SECONDS = max(
+    RUNNING_TIMEOUT_SECONDS,
+    int(getattr(settings, "GROWTH_CONTENT_CHAIN_TIMEOUT_SECONDS", 1800) or 1800),
+)
+COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS = max(
+    RUNNING_TIMEOUT_SECONDS,
+    int(getattr(settings, "GROWTH_RESEARCH_TIMEOUT_SECONDS", 900) or 900),
+)
 LEASED_START_TIMEOUT_SECONDS = 90  # If task never transitions to RUNNING, requeue quickly
 MAX_CONSECUTIVE_ERRORS = 5  # Stop worker after this many consecutive errors
 LEASE_BATCH_SIZE = max(
@@ -99,6 +109,7 @@ GROWTH_LEAD_CONTEXT = "growth_lead"
 GROWTH_SIGNAL_CONTEXT = "growth_signal"
 GROWTH_ARTIFACT_CONTEXT = "growth_artifact"
 GROWTH_EXPERIMENT_CONTEXT = "growth_experiment"
+GROWTH_RESEARCH_CONTEXT = "growth_company_research"
 
 _ACCESS_BLOCK_INDICATORS = (
     "blocked by network security",
@@ -112,6 +123,21 @@ _ACCESS_BLOCK_INDICATORS = (
     "cloudflare",
     "rate limit",
 )
+
+
+def _is_content_chain_worker_task(task: GrowthWorkerTask) -> bool:
+    from app.services.growth_content_skill_graph import CONTENT_CHAIN_SKILL_ID
+
+    config = dict(task.config or {})
+    skill_id = str(config.get("skill_id") or config.get("worker_skill") or "").strip()
+    return (
+        task.task_type == GrowthTaskType.ARTIFACT_GENERATION.value
+        and skill_id == CONTENT_CHAIN_SKILL_ID
+    )
+
+
+def _is_company_research_worker_task(task: GrowthWorkerTask) -> bool:
+    return task.task_type == GrowthTaskType.COMPANY_RESEARCH.value
 
 
 def _looks_like_signal_row(row: Any) -> bool:
@@ -379,35 +405,52 @@ class GrowthWorkerExecutor:
             )
 
         # Fail stuck RUNNING tasks that exceeded timeout.
-        running_timeout = now - timedelta(seconds=RUNNING_TIMEOUT_SECONDS)
-        stuck_result = await db.execute(
-            update(GrowthWorkerTask)
+        # Do not mark tasks that are actively running in this process as stale;
+        # their owning coroutine enforces the timeout and can release for retry.
+        active_task_ids = set(self._current_task_ids)
+        candidate_timeout = now - timedelta(seconds=min(RUNNING_TIMEOUT_SECONDS, CONTENT_CHAIN_RUNNING_TIMEOUT_SECONDS))
+        stuck_candidates = await db.execute(
+            select(GrowthWorkerTask)
             .where(
                 and_(
                     GrowthWorkerTask.status == GrowthTaskStatus.RUNNING,
                     or_(
                         GrowthWorkerTask.started_at.is_(None),
-                        GrowthWorkerTask.started_at < running_timeout,
+                        GrowthWorkerTask.started_at < candidate_timeout,
                     )
                 )
             )
-            .values(
-                status=GrowthTaskStatus.FAILED,
-                last_error=f"Task timed out after {RUNNING_TIMEOUT_SECONDS}s in RUNNING state",
-                completed_at=now,
-                lease_id=None,
-                leased_by=None,
-                lease_expires_at=None,
-                updated_at=now,
-            )
         )
-        if stuck_result.rowcount > 0:
+        stuck_count = 0
+        for running_task in stuck_candidates.scalars().all():
+            if running_task.id in active_task_ids:
+                continue
+            timeout_seconds = self._task_running_timeout_seconds(running_task)
+            if running_task.started_at and running_task.started_at >= now - timedelta(seconds=timeout_seconds):
+                continue
+            running_task.status = GrowthTaskStatus.FAILED.value
+            running_task.last_error = f"Task timed out after {timeout_seconds}s in RUNNING state"
+            running_task.completed_at = now
+            running_task.lease_id = None
+            running_task.leased_by = None
+            running_task.lease_expires_at = None
+            running_task.updated_at = now
+            stuck_count += 1
+        if stuck_count > 0:
             logger.warning(
                 "Marked %s stuck RUNNING tasks as FAILED (timeout)",
-                stuck_result.rowcount,
+                stuck_count,
             )
 
         await db.commit()
+
+    @staticmethod
+    def _task_running_timeout_seconds(task: GrowthWorkerTask) -> int:
+        if _is_content_chain_worker_task(task):
+            return CONTENT_CHAIN_RUNNING_TIMEOUT_SECONDS
+        if _is_company_research_worker_task(task):
+            return COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS
+        return RUNNING_TIMEOUT_SECONDS
 
     async def _lease_multiple_tasks(self, db: AsyncSession, max_tasks: int) -> List[GrowthWorkerTask]:
         """Lease multiple pending tasks atomically."""
@@ -543,14 +586,15 @@ class GrowthWorkerExecutor:
                     )
 
                     # Execute based on task type
+                    timeout_seconds = self._task_running_timeout_seconds(task)
                     try:
                         result = await asyncio.wait_for(
                             self._execute_task(db, task, trace, fork=None),
-                            timeout=RUNNING_TIMEOUT_SECONDS,
+                            timeout=timeout_seconds,
                         )
                     except asyncio.TimeoutError:
                         timeout_error = (
-                            f"Task timed out after {RUNNING_TIMEOUT_SECONDS}s in RUNNING state"
+                            f"Task timed out after {timeout_seconds}s in RUNNING state"
                         )
                         await self._release_task(
                             db,
@@ -655,6 +699,7 @@ class GrowthWorkerExecutor:
         mapping = {
             GrowthTaskType.RADAR_SCAN.value: GROWTH_RADAR_CONTEXT,
             GrowthTaskType.ADHOC_RADAR_SEARCH.value: GROWTH_RADAR_CONTEXT,
+            GrowthTaskType.COMPANY_RESEARCH.value: GROWTH_RESEARCH_CONTEXT,
             GrowthTaskType.LEAD_ENRICHMENT.value: GROWTH_LEAD_CONTEXT,
             GrowthTaskType.SIGNAL_ANALYSIS.value: GROWTH_SIGNAL_CONTEXT,
             GrowthTaskType.ARTIFACT_GENERATION.value: GROWTH_ARTIFACT_CONTEXT,
@@ -772,6 +817,9 @@ class GrowthWorkerExecutor:
 
         elif task.task_type == GrowthTaskType.ADHOC_RADAR_SEARCH.value:
             return await self._execute_adhoc_radar_search(db, task, trace, fork)
+
+        elif task.task_type == GrowthTaskType.COMPANY_RESEARCH.value:
+            return await self._execute_company_research(db, task, trace, fork)
 
         elif task.task_type == GrowthTaskType.LEAD_ENRICHMENT.value:
             return await self._execute_lead_enrichment(db, task, trace, fork)
@@ -1323,6 +1371,150 @@ class GrowthWorkerExecutor:
             "result": search_result,
         }
 
+    async def _execute_company_research(
+        self,
+        db: AsyncSession,
+        task: GrowthWorkerTask,
+        trace: ChatTraceLogger,
+        fork: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Execute a Growth Research task and persist grid + HTML artifacts."""
+        from app.services.growth_company_research import (
+            COMPANY_RESEARCH_ARTIFACT_TYPE,
+            COMPANY_RESEARCH_SKILL_ID,
+            build_company_research_html_artifact,
+            generate_company_research_artifact,
+        )
+        from app.services.growth_grid_artifacts import build_growth_company_research_grid_artifact
+
+        config = dict(task.config or {})
+        query = str(config.get("query") or "").strip()
+        companies = config.get("companies") or []
+        target_urls = config.get("target_urls") or config.get("targetUrls") or []
+        icp_context = str(config.get("icp_context") or config.get("icpContext") or "").strip()
+        max_results = int(config.get("max_results") or config.get("maxResults") or 50)
+        artifact_name = str(config.get("artifact_name") or config.get("artifactName") or "").strip()
+        use_browser = bool(config.get("use_browser", config.get("useBrowser", True)))
+
+        def _bounded_number(
+            snake_key: str,
+            camel_key: str,
+            default: float,
+            lower: float,
+            upper: float,
+        ) -> float:
+            raw_value = config.get(snake_key) if snake_key in config else config.get(camel_key)
+            try:
+                return max(lower, min(float(raw_value if raw_value is not None else default), upper))
+            except (TypeError, ValueError):
+                return default
+
+        browser_enrichment_limit = int(_bounded_number("browser_enrichment_limit", "browserEnrichmentLimit", 5, 0, 10))
+        browser_timeout_seconds = _bounded_number("browser_timeout_seconds", "browserTimeoutSeconds", 90, 15, 300)
+
+        if not query and not companies and not target_urls:
+            return {"success": False, "error": "Research query, companies, or target URLs are required"}
+
+        async def _set_progress(phase: str, status_text: str, **extra: Any) -> None:
+            task.result = {
+                **(dict(task.result or {})),
+                "progress": {
+                    "phase": phase,
+                    "status_text": status_text,
+                    "updated_at": datetime.utcnow().isoformat(),
+                    **extra,
+                },
+            }
+            task.updated_at = datetime.utcnow()
+            await trace.log_info(status_text, {"phase": phase, **extra})
+            await db.commit()
+
+        async def _research_progress_update(payload: dict[str, Any]) -> None:
+            await _set_progress(
+                str(payload.get("phase") or "researching").strip() or "researching",
+                str(payload.get("status_text") or "Researching target companies").strip(),
+                query=query,
+                result_count=int(payload.get("result_count") or 0),
+                total_count=int(payload.get("total_count") or max_results),
+                current_company=str(payload.get("current_company") or "").strip() or None,
+            )
+
+        await _set_progress("loading_skill", "Loading Growth Research skill", query=query, max_results=max_results)
+        try:
+            content = await generate_company_research_artifact(
+                query=query,
+                companies=companies,
+                target_urls=target_urls,
+                icp_context=icp_context,
+                max_results=max_results,
+                artifact_name=artifact_name or None,
+                business_profile_id=task.business_profile_id,
+                use_browser=use_browser,
+                browser_enrichment_limit=browser_enrichment_limit,
+                browser_timeout_seconds=browser_timeout_seconds,
+                progress_callback=_research_progress_update,
+            )
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "recoverable": False}
+
+        await _set_progress(
+            "storing_artifact",
+            "Storing Growth Research artifacts",
+            query=query,
+            result_count=int(content.get("row_count") or 0),
+        )
+        artifact_title = artifact_name or f"{query or 'Company Research'} - Research"
+        artifact = GrowthArtifact(
+            business_profile_id=task.business_profile_id,
+            name=artifact_title,
+            artifact_type=COMPANY_RESEARCH_ARTIFACT_TYPE,
+            description=str(content.get("summary") or "").strip() or "Company research generated by Growth Research",
+            content=content,
+            created_by=str(config.get("created_by") or "").strip() or None,
+        )
+        db.add(artifact)
+        await db.flush()
+        task.artifact_id = artifact.id
+        html_artifact = build_company_research_html_artifact(
+            content,
+            title=artifact_title,
+            identifier=f"growth-company-research-html-{task.id}",
+        )
+        grid_artifact = build_growth_company_research_grid_artifact(
+            [row for row in (content.get("companies") or []) if isinstance(row, dict)],
+            title=f"{artifact_title} - Grid",
+            identifier=f"growth-company-research-grid-{task.id}",
+        )
+        content = {
+            **content,
+            **({"grid_artifact": grid_artifact} if isinstance(grid_artifact, dict) else {}),
+            "artifact_payload": html_artifact,
+            "html_artifact": html_artifact,
+        }
+        artifact.content = content
+
+        return {
+            "success": True,
+            "message": f"Researched {int(content.get('row_count') or 0)} companies",
+            "skill_id": COMPANY_RESEARCH_SKILL_ID,
+            "artifact_id": str(artifact.id),
+            "artifact_name": artifact.name,
+            "artifact_type": COMPANY_RESEARCH_ARTIFACT_TYPE,
+            "query": query,
+            "row_count": int(content.get("row_count") or 0),
+            "summary": str(content.get("summary") or "").strip(),
+            "grid_artifact": {
+                "identifier": grid_artifact.get("identifier"),
+                "title": grid_artifact.get("title"),
+                "type": grid_artifact.get("type"),
+            } if isinstance(grid_artifact, dict) else None,
+            "artifact_payload": {
+                "identifier": html_artifact["identifier"],
+                "title": html_artifact["title"],
+                "type": html_artifact["type"],
+            },
+        }
+
     async def _execute_lead_enrichment(
         self,
         db: AsyncSession,
@@ -1470,9 +1662,159 @@ class GrowthWorkerExecutor:
         fork: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Execute artifact generation."""
-        await trace.log_info("Artifact generation task started (not yet implemented)")
-        # TODO: Implement artifact generation
-        return {"success": True, "message": "Artifact generation not yet implemented"}
+        from app.services.growth_content_skill_graph import (
+            CONTENT_CHAIN_ARTIFACT_TYPE,
+            CONTENT_CHAIN_SKILL_ID,
+            build_content_chain_markdown_artifact,
+            generate_content_chain_artifact,
+            normalize_content_platforms,
+        )
+
+        config = dict(task.config or {})
+        skill_id = str(config.get("skill_id") or config.get("worker_skill") or "").strip()
+        if skill_id != CONTENT_CHAIN_SKILL_ID:
+            await trace.log_info("Artifact generation task started (not yet implemented)")
+            return {"success": True, "message": "Artifact generation not yet implemented"}
+
+        async def _set_progress(phase: str, status_text: str, **extra: Any) -> None:
+            existing_result = dict(task.result or {})
+            existing_result["progress"] = {
+                "phase": phase,
+                "status_text": status_text,
+                "updated_at": datetime.utcnow().isoformat(),
+                **extra,
+            }
+            task.result = existing_result
+            task.updated_at = datetime.utcnow()
+            await trace.log_info(status_text, {"phase": phase, **extra})
+            await db.commit()
+
+        async def _content_progress_update(payload: dict[str, Any]) -> None:
+            completed_platforms = [
+                str(item).strip()
+                for item in (payload.get("completed_platforms") or [])
+                if str(item).strip()
+            ]
+            failed_platforms = [
+                str(item).strip()
+                for item in (payload.get("failed_platforms") or [])
+                if str(item).strip()
+            ]
+            await _set_progress(
+                str(payload.get("phase") or "generating_content").strip() or "generating_content",
+                str(payload.get("status_text") or "Generating platform-native content chain").strip(),
+                topic=topic,
+                platform_count=int(payload.get("platform_count") or len(platforms)),
+                current_platform=str(payload.get("current_platform") or "").strip() or None,
+                completed_platforms=completed_platforms,
+                completed_platform_count=len(completed_platforms),
+                failed_platforms=failed_platforms,
+            )
+
+        topic = str(config.get("topic") or "").strip()
+        if not topic:
+            return {"success": False, "error": "Content chain topic is required"}
+
+        platforms = normalize_content_platforms(config.get("platforms"))
+        await _set_progress(
+            "loading_skill_graph",
+            "Loading Content Skill Graph",
+            topic=topic,
+            platforms=platforms,
+        )
+
+        await _set_progress(
+            "generating_content",
+            "Generating platform-native content chain",
+            topic=topic,
+            platform_count=len(platforms),
+        )
+        content = await generate_content_chain_artifact(
+            topic=topic,
+            platforms=platforms,
+            angle=str(config.get("angle") or "").strip() or None,
+            audience=str(config.get("audience") or "").strip() or None,
+            anchor=str(config.get("anchor") or "").strip() or None,
+            source_title=str(config.get("source_title") or "").strip() or None,
+            source_url=str(config.get("source_url") or "").strip() or None,
+            source_material=str(config.get("source_material") or "").strip() or None,
+            additional_context=str(config.get("additional_context") or "").strip() or None,
+            simulate=bool(config.get("simulate", True)),
+            progress_callback=_content_progress_update,
+        )
+
+        await _set_progress(
+            "storing_artifact",
+            "Storing content chain artifact",
+            topic=topic,
+            platform_count=len(platforms),
+        )
+        artifact_name = str(config.get("artifact_name") or "").strip() or f"{topic} - Content Chain"
+        markdown_artifact = build_content_chain_markdown_artifact(
+            content,
+            title=artifact_name,
+        )
+        content = {
+            **content,
+            "markdown": markdown_artifact["content"],
+            "markdown_artifact": markdown_artifact,
+        }
+        description = str(content.get("summary") or "").strip() or (
+            f"Multi-platform content chain generated by {CONTENT_CHAIN_SKILL_ID}"
+        )
+        artifact = GrowthArtifact(
+            business_profile_id=task.business_profile_id,
+            name=artifact_name,
+            artifact_type=CONTENT_CHAIN_ARTIFACT_TYPE,
+            description=description,
+            content=content,
+            created_by=str(config.get("created_by") or "").strip() or None,
+        )
+        db.add(artifact)
+        await db.flush()
+        task.artifact_id = artifact.id
+        markdown_artifact = build_content_chain_markdown_artifact(
+            content,
+            title=artifact_name,
+            identifier=f"growth-content-chain-{artifact.id}",
+        )
+        content = {
+            **content,
+            "markdown": markdown_artifact["content"],
+            "markdown_artifact": markdown_artifact,
+        }
+        artifact.content = content
+
+        platform_outputs = [
+            output
+            for output in (content.get("platform_outputs") or [])
+            if isinstance(output, dict)
+        ]
+        return {
+            "success": True,
+            "message": f"Generated content chain for {len(platforms)} platform(s)",
+            "skill_id": CONTENT_CHAIN_SKILL_ID,
+            "artifact_id": str(artifact.id),
+            "artifact_name": artifact.name,
+            "artifact_type": CONTENT_CHAIN_ARTIFACT_TYPE,
+            "topic": topic,
+            "platforms": platforms,
+            "platform_count": len(platforms),
+            "summary": str(content.get("summary") or "").strip(),
+            "markdown_artifact": {
+                "identifier": markdown_artifact["identifier"],
+                "title": markdown_artifact["title"],
+                "type": markdown_artifact["type"],
+            },
+            "platform_outputs": [
+                {
+                    "platform": str(output.get("platform") or "").strip(),
+                    "title": str(output.get("title") or "").strip(),
+                    "format": str(output.get("format") or "").strip(),
+                }
+                for output in platform_outputs
+            ],
+        }
 
     async def _execute_experiment(
         self,
@@ -1556,6 +1898,15 @@ class GrowthWorkerExecutor:
         task.status = GrowthTaskStatus.COMPLETED.value
         task.completed_at = datetime.utcnow()
         task.last_error = None
+        raw_artifact_id = result.get("artifact_id") if isinstance(result, dict) else None
+        if raw_artifact_id:
+            try:
+                task.artifact_id = UUID(str(raw_artifact_id))
+            except Exception:
+                logger.warning(
+                    "Ignoring invalid artifact_id in growth task result",
+                    extra={"task_id": str(task.id), "artifact_id": raw_artifact_id},
+                )
         existing_result = dict(task.result or {})
         merged_result = dict(existing_result)
         incoming = dict(result or {})
@@ -2347,6 +2698,192 @@ async def create_adhoc_radar_search_task(
             "task_id": task.id,
             "platform": platform,
             "keywords": keywords,
+        }
+
+
+async def create_content_chain_task(
+    *,
+    request: Any,
+    business_profile_id: UUID,
+    created_by: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create a durable queued Content Skill Graph task."""
+    from app.services.growth_content_skill_graph import (
+        CONTENT_CHAIN_SKILL_ID,
+        normalize_content_platforms,
+    )
+
+    topic = str(getattr(request, "topic", "") or "").strip()
+    if not topic:
+        raise ValueError("topic is required")
+
+    platforms = normalize_content_platforms(getattr(request, "platforms", None))
+    async with get_async_session() as db:
+        config = {
+            "business_profile_id": str(business_profile_id),
+            "skill_id": CONTENT_CHAIN_SKILL_ID,
+            "topic": topic,
+            "angle": str(getattr(request, "angle", "") or "").strip() or None,
+            "audience": str(getattr(request, "audience", "") or "").strip() or None,
+            "anchor": str(getattr(request, "anchor", "") or "").strip() or None,
+            "platforms": platforms,
+            "source_title": str(getattr(request, "source_title", "") or "").strip() or None,
+            "source_url": str(getattr(request, "source_url", "") or "").strip() or None,
+            "source_material": str(getattr(request, "source_material", "") or "").strip() or None,
+            "additional_context": str(getattr(request, "additional_context", "") or "").strip() or None,
+            "artifact_name": str(getattr(request, "artifact_name", "") or "").strip() or None,
+            "simulate": bool(getattr(request, "simulate", True)),
+            "created_by": str(created_by or "").strip() or None,
+        }
+        task = GrowthWorkerTask(
+            business_profile_id=business_profile_id,
+            task_type=GrowthTaskType.ARTIFACT_GENERATION.value,
+            platform="multi_platform",
+            prompt_name="content_skill_graph_chain",
+            config=config,
+            priority=1,
+            max_attempts=2,
+        )
+        db.add(task)
+        await db.flush()
+
+        try:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=business_profile_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                platform=task.platform,
+                prompt_name=task.prompt_name,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+        except Exception:
+            pass
+
+        await db.commit()
+
+        return {
+            "task_id": task.id,
+            "task_ids": [task.id],
+            "topic": topic,
+            "platforms": platforms,
+            "platform_count": len(platforms),
+            "skill_id": CONTENT_CHAIN_SKILL_ID,
+        }
+
+
+async def create_company_research_task(
+    *,
+    request: Any,
+    business_profile_id: UUID,
+    created_by: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create a durable queued Growth Research task."""
+    from app.services.growth_company_research import COMPANY_RESEARCH_SKILL_ID
+
+    query = str(getattr(request, "query", "") or "").strip()
+    companies = [str(item).strip() for item in (getattr(request, "companies", None) or []) if str(item).strip()]
+    target_urls = [
+        str(item).strip()
+        for item in (
+            getattr(request, "target_urls", None)
+            or getattr(request, "targetUrls", None)
+            or []
+        )
+        if str(item).strip()
+    ]
+    if not query and not companies and not target_urls:
+        raise ValueError("Research query, companies, or target URLs are required")
+
+    max_results = max(1, min(int(getattr(request, "max_results", None) or getattr(request, "maxResults", None) or 50), 50))
+    async with get_async_session() as db:
+        config = {
+            "business_profile_id": str(business_profile_id),
+            "skill_id": COMPANY_RESEARCH_SKILL_ID,
+            "query": query,
+            "companies": companies,
+            "target_urls": target_urls,
+            "icp_context": str(
+                getattr(request, "icp_context", None)
+                or getattr(request, "icpContext", None)
+                or ""
+            ).strip() or None,
+            "max_results": max_results,
+            "artifact_name": str(
+                getattr(request, "artifact_name", None)
+                or getattr(request, "artifactName", None)
+                or ""
+            ).strip() or None,
+            "use_browser": bool(getattr(request, "use_browser", getattr(request, "useBrowser", True))),
+            "browser_enrichment_limit": max(
+                0,
+                min(
+                    int(
+                        getattr(request, "browser_enrichment_limit", None)
+                        or getattr(request, "browserEnrichmentLimit", None)
+                        or 5
+                    ),
+                    10,
+                ),
+            ),
+            "browser_timeout_seconds": max(
+                15,
+                min(
+                    int(
+                        getattr(request, "browser_timeout_seconds", None)
+                        or getattr(request, "browserTimeoutSeconds", None)
+                        or 90
+                    ),
+                    300,
+                ),
+            ),
+            "created_by": str(created_by or "").strip() or None,
+        }
+        task = GrowthWorkerTask(
+            business_profile_id=business_profile_id,
+            task_type=GrowthTaskType.COMPANY_RESEARCH.value,
+            platform="signal",
+            prompt_name="growth_research",
+            config=config,
+            priority=1,
+            max_attempts=2,
+        )
+        db.add(task)
+        await db.flush()
+
+        try:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=business_profile_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                platform=task.platform,
+                prompt_name=task.prompt_name,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+        except Exception:
+            pass
+
+        await db.commit()
+
+        return {
+            "task_id": task.id,
+            "task_ids": [task.id],
+            "query": query,
+            "companies": companies,
+            "target_urls": target_urls,
+            "max_results": max_results,
+            "skill_id": COMPANY_RESEARCH_SKILL_ID,
         }
 
 

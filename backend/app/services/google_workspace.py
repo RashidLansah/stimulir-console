@@ -1088,11 +1088,11 @@ def _escape_sheet_title(value: str) -> str:
 def _grid_artifact_to_sheet_payloads(artifact_content: str, artifact_title: str) -> list[dict[str, Any]]:
     raw = parse_grid_artifact_payload(artifact_content)
     if not isinstance(raw, dict):
-        raise GoogleWorkspaceError("Grid artifact JSON is invalid.", status_code=422)
+        raise GoogleWorkspaceError("Spreadsheet artifact JSON is invalid.", status_code=422)
 
     model = raw.get("model") if isinstance(raw, dict) and isinstance(raw.get("model"), dict) else raw
     if not isinstance(model, dict):
-        raise GoogleWorkspaceError("Grid artifact payload is missing a valid model.", status_code=422)
+        raise GoogleWorkspaceError("Spreadsheet artifact payload is missing a valid model.", status_code=422)
 
     kind = str(model.get("kind") or "record").strip().lower()
     if kind == "sheet":
@@ -1179,4 +1179,5 @@ def _strip_html(value: str) -> str:
     text = re.sub(r"<\s*br\s*/?>", "\n", value, flags=re.IGNORECASE)
     text = re.sub(r"</\s*(p|div|section|article|li|tr|h[1-6]|pre|blockquote)\s*>", "\n", text, flags=re.IGNORECASE)
     text = re.sub(r"<[^>]+>", "", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    collapsed = re.sub(r"\n{3,}", "\n\n", text)
+    return collapsed.strip()

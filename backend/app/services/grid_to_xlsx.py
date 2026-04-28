@@ -12,6 +12,9 @@ from openpyxl.styles import Alignment, Font
 
 logger = logging.getLogger(__name__)
 
+GRID_ARTIFACT_MIME = "application/vnd.stimulir.grid+json"
+WORKBOOK_ARTIFACT_MIME = "application/vnd.stimulir.workbook+json"
+
 # Column data-type → openpyxl number format
 _NUMBER_FORMATS: dict[str, str] = {
     "currency": '#,##0.00',
@@ -200,11 +203,58 @@ def _parse_loose_grid_artifact_payload(raw: str) -> dict[str, Any] | None:
             capabilities = None
 
     return {
-        "type": "application/vnd.stimulir.grid+json",
+        "type": GRID_ARTIFACT_MIME,
         "schema_version": _extract_string_value(normalized, "schema_version") or "1.0.0",
         "grid_id": _extract_string_value(normalized, "grid_id") or _extract_string_value(normalized, "id") or "grid-artifact",
         "title": _extract_string_value(normalized, "title") or _extract_string_value(normalized, "name"),
         "capabilities": capabilities or {"editable": True},
+        "model": model,
+    }
+
+
+def _parse_loose_workbook_artifact_payload(raw: str) -> dict[str, Any] | None:
+    normalized = re.sub(r",\s*([}\]])", r"\1", _sanitize_json_like(raw))
+    if not re.search(r'"type"\s*:\s*"application\/vnd\.stimulir\.workbook\+json"', normalized, flags=re.IGNORECASE):
+        return None
+
+    model_raw = _extract_balanced_value_for_key(normalized, "model")
+    if not model_raw:
+        return None
+    model = _parse_json_object(re.sub(r",\s*([}\]])", r"\1", _sanitize_json_like(model_raw)))
+    if not isinstance(model, dict):
+        return None
+
+    kind = str(model.get("kind") or "").strip().lower()
+    if kind == "workbook":
+        model = {**model, "kind": "sheet"}
+        kind = "sheet"
+    if kind != "sheet":
+        return None
+    if not any(key in model for key in ("sheets", "tabs", "columns", "rows", "values")):
+        return None
+
+    capabilities: dict[str, Any] = {"editable": True, "formulas": True}
+    capabilities_raw = _extract_balanced_value_for_key(normalized, "capabilities")
+    if capabilities_raw:
+        parsed_capabilities = _parse_json_object(
+            re.sub(r",\s*([}\]])", r"\1", _sanitize_json_like(capabilities_raw))
+        )
+        if isinstance(parsed_capabilities, dict):
+            capabilities.update(parsed_capabilities)
+
+    workbook_id = (
+        _extract_string_value(normalized, "workbook_id")
+        or _extract_string_value(normalized, "grid_id")
+        or _extract_string_value(normalized, "id")
+        or "workbook-artifact"
+    )
+    return {
+        "type": WORKBOOK_ARTIFACT_MIME,
+        "schema_version": _extract_string_value(normalized, "schema_version") or "1.0.0",
+        "workbook_id": workbook_id,
+        "grid_id": workbook_id,
+        "title": _extract_string_value(normalized, "title") or _extract_string_value(normalized, "name"),
+        "capabilities": capabilities,
         "model": model,
     }
 
@@ -227,7 +277,7 @@ def parse_grid_artifact_payload(artifact_content: str) -> dict[str, Any] | None:
         if parsed_candidate:
             return parsed_candidate
 
-    return _parse_loose_grid_artifact_payload(trimmed)
+    return _parse_loose_grid_artifact_payload(trimmed) or _parse_loose_workbook_artifact_payload(trimmed)
 
 
 def _coerce_cell_value(value: Any, data_type: str) -> Any:
@@ -327,6 +377,30 @@ def _extract_record_rows(
     return result
 
 
+def _column_letter(index: int) -> str:
+    current = index + 1
+    result = ""
+    while current > 0:
+        current, remainder = divmod(current - 1, 26)
+        result = f"{chr(65 + remainder)}{result}"
+    return result
+
+
+def _extract_formula_or_value(raw_cell: Any, data_type: str) -> Any:
+    if isinstance(raw_cell, dict):
+        formula = raw_cell.get("formula")
+        if isinstance(formula, str) and formula.strip():
+            formula_text = formula.strip()
+            return formula_text if formula_text.startswith("=") else f"={formula_text}"
+        if "value" in raw_cell:
+            raw_cell = raw_cell.get("value")
+        elif "v" in raw_cell:
+            raw_cell = raw_cell.get("v")
+        else:
+            raw_cell = None
+    return _coerce_cell_value(raw_cell, data_type)
+
+
 def _extract_sheet_rows(
     sheet: dict[str, Any], columns: list[dict[str, str]]
 ) -> list[list[Any]]:
@@ -341,16 +415,24 @@ def _extract_sheet_rows(
             cells = []
             for i, val in enumerate(cells_raw):
                 dt = columns[i]["data_type"] if i < len(columns) else "text"
-                if isinstance(val, dict):
-                    val = val.get("value") or val.get("v")
-                cells.append(_coerce_cell_value(val, dt))
+                cells.append(_extract_formula_or_value(val, dt))
+            result.append(cells)
+        elif isinstance(cells_raw, dict):
+            cells = []
+            for i, col in enumerate(columns):
+                val = None
+                for key in (col["id"], col["label"], _column_letter(i)):
+                    if key in cells_raw:
+                        val = cells_raw.get(key)
+                        break
+                cells.append(_extract_formula_or_value(val, col["data_type"]))
             result.append(cells)
         elif isinstance(row, dict):
             # Object-keyed rows (like record model)
             cells = []
             for col in columns:
                 val = row.get(col["id"])
-                cells.append(_coerce_cell_value(val, col["data_type"]))
+                cells.append(_extract_formula_or_value(val, col["data_type"]))
             result.append(cells)
     return result
 
@@ -405,6 +487,8 @@ def grid_artifact_to_xlsx(
         raise ValueError("Grid artifact JSON is invalid.")
     model = data.get("model") or data
     kind = str(model.get("kind") or "record").strip()
+    if kind == "workbook":
+        kind = "sheet"
 
     wb = Workbook()
     # Remove the default empty sheet
@@ -461,6 +545,8 @@ def grid_artifact_to_csv(
     columns = _extract_columns(model)
 
     kind = str(model.get("kind") or "record").strip()
+    if kind == "workbook":
+        kind = "sheet"
     if kind == "sheet":
         rows = _extract_sheet_rows(model.get("sheets", [{}])[0] if model.get("sheets") else model, columns)
     else:

@@ -47,7 +47,7 @@ class GoogleWorkspaceArtifactIn(BaseModel):
     domain: Domain
     artifact_title: str = Field(default="Generated artifact", min_length=1, max_length=2000)
     artifact_type: str = Field(default="text/markdown", max_length=120)
-    artifact_content: str = Field(default="", max_length=250000)
+    artifact_content: str = Field(default="", max_length=1000000)
     artifact_rendered_html: Optional[str] = Field(default=None, max_length=400000)
     artifact_rendered_text: Optional[str] = Field(default=None, max_length=250000)
 

@@ -13,6 +13,15 @@ data "aws_availability_zones" "available" {
 
 data "aws_caller_identity" "current" {}
 
+data "aws_secretsmanager_secret" "backend_growth" {
+  name = "stimulir-${var.environment}/backend/growth"
+}
+
+data "aws_secretsmanager_secret_version" "backend_growth_current" {
+  secret_id     = data.aws_secretsmanager_secret.backend_growth.id
+  version_stage = "AWSCURRENT"
+}
+
 locals {
   name_prefix = "stimulir-${var.environment}"
   tags = {
@@ -20,6 +29,18 @@ locals {
     environment = var.environment
     managed_by  = "terraform"
   }
+
+  growth_secret_current_value = try(
+    jsondecode(nonsensitive(data.aws_secretsmanager_secret_version.backend_growth_current.secret_string)),
+    {}
+  )
+  growth_secret_bootstrap_value = merge(
+    local.growth_secret_current_value,
+    {
+      EXA_API_KEY    = tostring(lookup(local.growth_secret_current_value, "EXA_API_KEY", "REPLACE_ME"))
+      SERPER_API_KEY = tostring(lookup(local.growth_secret_current_value, "SERPER_API_KEY", "REPLACE_ME"))
+    }
+  )
 
   app_domain                      = "console.${var.root_domain}"
   api_domain                      = "api.${var.root_domain}"
@@ -160,6 +181,7 @@ locals {
       })
       secrets = {
         EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        SERPER_API_KEY    = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:SERPER_API_KEY::"
         AUTUMN_SECRET_KEY = "${try(module.secrets_manager.secret_arns["backend/billing"], "")}:AUTUMN_SECRET_KEY::"
         # Compatibility bridge: notification secret still stores the old key name.
         CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
@@ -208,7 +230,8 @@ locals {
         APP_ROLE = "worker-growth"
       })
       secrets = {
-        EXA_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        EXA_API_KEY    = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        SERPER_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:SERPER_API_KEY::"
       }
     }
     "stimulir-scheduler" = {
@@ -261,6 +284,7 @@ locals {
             BOOKKEEPER_AGENT_1_MODEL                        = "MiniMaxAI/MiniMax-M2.5"
             BOOKKEEPER_AGENT_2_MODEL                        = "MiniMaxAI/MiniMax-M2.5"
             RUST_LOG                                        = "info"
+            AGENT_PING_ENABLED                              = var.enable_agent_ping ? "true" : "false"
             AGENT_PING_TOKEN                                = var.agent_ping_token
             AGENT_PING_BACKEND_WEBHOOK_URL                  = "${local.api_internal_url}/api/v1/agent-ping/inbound"
             AGENT_PING_BACKEND_MEDIA_UPLOAD_URL             = "${local.api_internal_url}/api/v1/agent-ping/media/upload"
@@ -283,6 +307,13 @@ locals {
             { containerPort = 8091, protocol = "tcp" },
             { containerPort = 8092, protocol = "tcp" },
           ]
+          health_check = {
+            command     = ["CMD-SHELL", "curl -fsS http://localhost:8888/health >/dev/null && curl -fsS http://localhost:8091/v1/health >/dev/null || exit 1"]
+            interval    = 30
+            timeout     = 10
+            retries     = 3
+            startPeriod = 90
+          }
         },
         {
           name    = "mailcli"
@@ -967,9 +998,7 @@ module "secrets_manager" {
       STRIPE_CONNECT_CLIENT_SECRET = "REPLACE_ME"
       STRIPE_CONNECT_SCOPES        = "read_write"
     }
-    "backend/growth" = {
-      EXA_API_KEY = "REPLACE_ME"
-    }
+    "backend/growth" = local.growth_secret_bootstrap_value
     "backend/truelayer" = {
       INTEGRATION_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"
       TRUELAYER_ENV              = "sandbox"
@@ -1043,6 +1072,9 @@ module "secrets_manager" {
     "backend/doccli" = {
       DOCCLI_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
     }
+  }
+  secret_value_updates = {
+    "backend/growth" = local.growth_secret_bootstrap_value
   }
   tags = local.tags
 }

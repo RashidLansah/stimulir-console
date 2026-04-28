@@ -33,6 +33,15 @@ data "aws_secretsmanager_secret_version" "backend_plaid_current" {
   secret_id = data.aws_secretsmanager_secret.backend_plaid.id
 }
 
+data "aws_secretsmanager_secret" "backend_growth" {
+  name = "stimulir-${var.environment}/backend/growth"
+}
+
+data "aws_secretsmanager_secret_version" "backend_growth_current" {
+  secret_id     = data.aws_secretsmanager_secret.backend_growth.id
+  version_stage = "AWSCURRENT"
+}
+
 locals {
   name_prefix = "stimulir-${var.environment}"
   tags = {
@@ -65,6 +74,18 @@ locals {
       PLAID_PRODUCTS      = "auth transactions"
       PLAID_COUNTRY_CODES = "GB IE"
       PLAID_WEBHOOK_URL   = "https://api.stimulir.com/api/v1/webhooks/plaid"
+    }
+  )
+
+  growth_secret_current_value = try(
+    jsondecode(nonsensitive(data.aws_secretsmanager_secret_version.backend_growth_current.secret_string)),
+    {}
+  )
+  growth_secret_bootstrap_value = merge(
+    local.growth_secret_current_value,
+    {
+      EXA_API_KEY    = tostring(lookup(local.growth_secret_current_value, "EXA_API_KEY", "REPLACE_ME"))
+      SERPER_API_KEY = tostring(lookup(local.growth_secret_current_value, "SERPER_API_KEY", "REPLACE_ME"))
     }
   )
 
@@ -228,6 +249,7 @@ locals {
           })
           secrets = {
             EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+            SERPER_API_KEY    = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:SERPER_API_KEY::"
             AUTUMN_SECRET_KEY = "${try(module.secrets_manager.secret_arns["backend/billing"], "")}:AUTUMN_SECRET_KEY::"
             # Compatibility bridge: notification secret still stores the old key name.
             CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
@@ -328,6 +350,7 @@ locals {
               BOOKKEEPER_AGENT_1_MODEL               = "MiniMaxAI/MiniMax-M2.5"
               BOOKKEEPER_AGENT_2_MODEL               = "MiniMaxAI/MiniMax-M2.5"
               RUST_LOG                               = "info"
+              AGENT_PING_ENABLED                     = var.enable_agent_ping ? "true" : "false"
               AGENT_PING_SQLITE_PATH                 = "/tmp/agent-ping.sqlite"
               AGENT_PING_DATABASE_URL                = "sqlite:///tmp/agent-ping.sqlite"
               AGENT_PING_TOKEN                       = var.agent_ping_token
@@ -429,7 +452,7 @@ locals {
             ] : []
           )
           health_check = {
-            command     = ["CMD-SHELL", var.execution_engine_enable_tool_sidecars ? "curl -fsS http://localhost:8888/health >/dev/null && curl -fsS http://localhost:8001/health >/dev/null && curl -fsS http://localhost:8002/health >/dev/null && curl -fsS http://localhost:8003/health >/dev/null || exit 1" : "curl -fsS http://localhost:8888/health >/dev/null || exit 1"]
+            command     = ["CMD-SHELL", var.execution_engine_enable_tool_sidecars ? "curl -fsS http://localhost:8888/health >/dev/null && curl -fsS http://localhost:8091/v1/health >/dev/null && curl -fsS http://localhost:8001/health >/dev/null && curl -fsS http://localhost:8002/health >/dev/null && curl -fsS http://localhost:8003/health >/dev/null || exit 1" : "curl -fsS http://localhost:8888/health >/dev/null && curl -fsS http://localhost:8091/v1/health >/dev/null || exit 1"]
             interval    = 30
             timeout     = 10
             retries     = 3
@@ -1065,9 +1088,7 @@ module "secrets_manager" {
       STRIPE_CONNECT_CLIENT_SECRET = "REPLACE_ME"
       STRIPE_CONNECT_SCOPES        = "read_write"
     }
-    "backend/growth" = {
-      EXA_API_KEY = "REPLACE_ME"
-    }
+    "backend/growth" = local.growth_secret_bootstrap_value
     "backend/truelayer" = {
       INTEGRATION_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"
       TRUELAYER_ENV              = "live"
@@ -1136,6 +1157,9 @@ module "secrets_manager" {
       DOCCLI_INTERNAL_API_KEY = "REPLACE_ME"
       DOCCLI_VISION_MODEL     = "Qwen/Qwen2.5-VL-72B-Instruct"
     }
+  }
+  secret_value_updates = {
+    "backend/growth" = local.growth_secret_bootstrap_value
   }
   tags = local.tags
 }

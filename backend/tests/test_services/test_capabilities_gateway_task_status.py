@@ -489,6 +489,9 @@ async def test_handle_list_growth_signals_returns_cards():
     assert result["cards"][0]["payload"]["signalId"] == str(signal.id)
     assert result["cards"][0]["actions"][0]["payload"]["capabilityKey"] == "qualify_growth_signal"
     assert result["cards"][0]["actions"][1]["payload"]["capabilityKey"] == "dismiss_growth_signal"
+    assert result["cards"][-1]["type"] == "growth_signal_grid"
+    assert result["cards"][-1]["payload"]["gridArtifact"]["type"] == "application/vnd.stimulir.grid+json"
+    assert "Fintech CFOs complain" in result["cards"][-1]["payload"]["gridArtifact"]["content"]
 
 
 @pytest.mark.asyncio
@@ -821,6 +824,39 @@ async def test_handle_run_growth_radar_search_returns_worker_dispatch_card(monke
     assert result["data"]["result"]["task_count"] == 1
     assert result["cards"][0]["type"] == "worker_dispatch_progress"
     assert result["cards"][0]["payload"]["workerType"] == "Demand Radar"
+    run_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handle_run_growth_research_returns_worker_dispatch_card(monkeypatch):
+    business_profile_id = uuid4()
+    task_id = uuid4()
+    run_mock = AsyncMock(
+        return_value={
+            "success": True,
+            "message": "Queued Research for up to 10 companie(s)",
+            "task_id": str(task_id),
+            "task_ids": [str(task_id)],
+            "query": "AI finance operations companies",
+            "max_results": 10,
+            "skill_id": "company_research",
+        }
+    )
+    monkeypatch.setattr(cg.growth_api, "queue_company_research_request", run_mock)
+
+    result = await cg._handle_run_growth_research(
+        db=AsyncMock(),
+        args={"query": "AI finance operations companies", "icpContext": "Finance ops", "maxResults": 10},
+        current_user={"id": str(uuid4()), "is_superadmin": True},
+        scope={"businessProfileId": str(business_profile_id)},
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=SimpleNamespace(id=uuid4()),
+    )
+
+    assert result["success"] is True
+    assert result["data"]["result"]["task_id"] == str(task_id)
+    assert result["cards"][0]["type"] == "worker_dispatch_progress"
+    assert result["cards"][0]["payload"]["workerType"] == "Research"
     run_mock.assert_awaited_once()
 
 

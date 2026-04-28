@@ -6,6 +6,8 @@ let streamMode: 'immediate' | 'manual' = 'immediate';
 let pendingComplete: (() => Promise<void>) | null = null;
 let streamEvents: Array<Record<string, any>> = [];
 let persistedSessionResponse: any = null;
+let createdChatStreams: any[] = [];
+let streamConnectCount = 0;
 
 vi.mock('../api/agent-chat', async () => {
   const actual = await vi.importActual<any>('../api/agent-chat');
@@ -62,6 +64,15 @@ vi.mock('../api/agent-chat', async () => {
         await onDone();
       }),
     },
+    createChatStream: vi.fn((options: any) => {
+      createdChatStreams.push(options);
+      return {
+        connect: vi.fn(() => {
+          streamConnectCount += 1;
+        }),
+        disconnect: vi.fn(),
+      };
+    }),
   };
 });
 
@@ -91,6 +102,8 @@ describe('useAgentChat pinned attachments', () => {
     pendingComplete = null;
     streamEvents = [];
     persistedSessionResponse = null;
+    createdChatStreams = [];
+    streamConnectCount = 0;
     localStorage.clear();
   });
 
@@ -750,6 +763,59 @@ describe('useAgentChat pinned attachments', () => {
     expect(restored[0].scope?.businessProfileId).toBe('bp-123');
   });
 
+  it('binds streamed ext-app cards to the active chat session scope', async () => {
+    streamEvents = [
+      {
+        type: 'tool_call_result',
+        tool_call_id: 'tool-1',
+        tool_name: 'get_business_profile_confirmation_card',
+        result: {
+          _invocationId: 'inv-1',
+          _extAppCards: [
+            {
+              cardId: 'business-profile:bp-123',
+              type: 'business_profile_confirm',
+              status: 'active',
+              title: 'Confirm business profile',
+              payload: {
+                profileId: 'bp-123',
+              },
+            },
+          ],
+        },
+      },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'engineering',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.createSession('chat', {
+        metadata: {
+          domain: 'engineering_ops',
+          businessProfileId: 'bp-123',
+        },
+      } as any);
+    });
+
+    const activeSessionId = result.current.session?.id;
+    expect(activeSessionId).toBeTruthy();
+
+    await act(async () => {
+      await result.current.sendMessage('Confirm the profile');
+    });
+
+    expect(result.current.extAppCards).toHaveLength(1);
+    expect(result.current.extAppCards[0].invocationId).toBe('inv-1');
+    expect(result.current.extAppCards[0].scope?.sessionId).toBe(activeSessionId);
+    expect(result.current.extAppCards[0].scope?.businessProfileId).toBe('bp-123');
+  });
+
   it('restores latest ext-app cards from persisted session records', () => {
     const restored = extractExtAppCardsFromSessionRecords(
       'local-ext-app-session',
@@ -886,6 +952,45 @@ describe('useAgentChat pinned attachments', () => {
     expect(result.current.messages.at(-1)?.runtimeLane).toBe('code-runtime');
   });
 
+  it('does not reconnect a closed backend-restored session', async () => {
+    const sessionId = 'closed-restore-1';
+    persistedSessionResponse = {
+      id: sessionId,
+      mode: 'chat',
+      status: 'closed',
+      title: 'Closed session',
+      createdAt: '2026-04-03T09:00:00.000Z',
+      updatedAt: '2026-04-03T09:00:05.000Z',
+      lastMessageAt: '2026-04-03T09:00:05.000Z',
+      context: { metadata: { domain: 'finance_ops' } },
+      messages: [
+        {
+          id: 'assistant-1',
+          sessionId,
+          role: 'assistant',
+          content: 'Previous response was interrupted. Please retry.',
+          status: 'error',
+          createdAt: '2026-04-03T09:00:05.000Z',
+        },
+      ],
+    };
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: true,
+        sessionId,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.session?.status).toBe('closed');
+    });
+
+    expect(streamConnectCount).toBe(0);
+    expect(createdChatStreams).toHaveLength(0);
+  });
+
   it('preserves locally cached inline artifacts when backend rehydrate returns a poorer transcript', () => {
     const sessionId = 'local-artifact-restore-1';
     const localArtifactBlock = `<antArtifact identifier="month-close-report" type="text/markdown" title="Acme Corporation - March 2026 Month-End Close Report">\n# Month-End Close Status -- March 2026\n</antArtifact>`;
@@ -1018,6 +1123,97 @@ describe('useAgentChat pinned attachments', () => {
     expect(assistant?.status).toBe('error');
     expect(assistant?.traceId).toBe('trace-123');
     expect(result.current.error).toContain('Artifact generation failed');
+  });
+
+  it('preserves visible prose when a final snapshot contains only artifact markup', async () => {
+    const artifactBlock =
+      '<antArtifact identifier="revenue-dashboard" title="Revenue Dashboard — April 2026" type="application/vnd.stimulir.finance+json">\n' +
+      '{"type":"finance_dashboard","title":"Revenue Dashboard — April 2026"}\n' +
+      '</antArtifact>';
+    streamEvents = [
+      { type: 'content', content: 'Here is the April revenue dashboard. Main driver: March invoices still dominate collections.' },
+      {
+        type: 'artifact_start',
+        artifact: {
+          identifier: 'revenue-dashboard',
+          title: 'Revenue Dashboard — April 2026',
+          type: 'application/vnd.stimulir.finance+json',
+        },
+      },
+      { type: 'item.completed', content: artifactBlock },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'finance',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Build a revenue dashboard for this month.');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    const textPart = assistant?.contentParts?.find((part: any) => part.type === 'text') as any;
+    expect(assistant?.content).toContain('Here is the April revenue dashboard.');
+    expect(assistant?.content).toContain('<antArtifact identifier="revenue-dashboard"');
+    expect((assistant?.content.match(/<antArtifact\b/g) || []).length).toBe(1);
+    expect(textPart?.text).toContain('Here is the April revenue dashboard.');
+    expect(textPart?.text).toContain('<antArtifact identifier="revenue-dashboard"');
+  });
+
+  it('preserves earlier streamed prose when the final artifact snapshot only includes the trailing lead-in', async () => {
+    const artifactBlock =
+      '<antArtifact identifier="revenue-dashboard" title="Revenue Dashboard — April 2026" type="application/vnd.stimulir.finance+json">\n' +
+      '{"type":"finance_dashboard","title":"Revenue Dashboard — April 2026"}\n' +
+      '</antArtifact>';
+    streamEvents = [
+      {
+        type: 'content',
+        content:
+          "Looking at your data, I can see April's Stripe revenue is currently showing £0 billed while March remains the latest active month.",
+      },
+      {
+        type: 'content',
+        content: '\n\nLet me build the dashboard with what the data shows:',
+      },
+      {
+        type: 'artifact_start',
+        artifact: {
+          identifier: 'revenue-dashboard',
+          title: 'Revenue Dashboard — April 2026',
+          type: 'application/vnd.stimulir.finance+json',
+        },
+      },
+      {
+        type: 'item.completed',
+        content: `Let me build the dashboard with what the data shows:\n\n${artifactBlock}`,
+      },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'finance',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Build a revenue dashboard for this month.');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    const textPart = assistant?.contentParts?.find((part: any) => part.type === 'text') as any;
+
+    expect(assistant?.content).toContain("Looking at your data, I can see April's Stripe revenue");
+    expect(assistant?.content).toContain('Let me build the dashboard with what the data shows:');
+    expect(assistant?.content).toContain('<antArtifact identifier="revenue-dashboard"');
+    expect((assistant?.content.match(/Let me build the dashboard with what the data shows:/g) || []).length).toBe(1);
+    expect(textPart?.text).toContain("Looking at your data, I can see April's Stripe revenue");
+    expect(textPart?.text).toContain('<antArtifact identifier="revenue-dashboard"');
   });
 
   it('keeps newline-rich chunk when provider sends equivalent whitespace variants', async () => {

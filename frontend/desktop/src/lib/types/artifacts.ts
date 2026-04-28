@@ -12,7 +12,8 @@ export type ArtifactType =
   | 'application/vnd.stimulir.growth+json;v=1'
   | 'application/vnd.stimulir.engineering+json'
   | 'application/vnd.stimulir.engineering+json;v=1'
-  | 'application/vnd.stimulir.grid+json';
+  | 'application/vnd.stimulir.grid+json'
+  | 'application/vnd.stimulir.workbook+json';
 
 export interface ArtifactVersionSnapshot {
   version: number;

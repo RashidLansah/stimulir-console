@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { capabilitiesApi, type RuntimeExtAppCard } from '@/lib/api/capabilities';
 
-const TERMINAL_STATUSES = new Set(['completed', 'failed', 'dismissed']);
+const TERMINAL_STATUSES = new Set(['completed', 'failed', 'dismissed', 'superseded', 'abandoned']);
 const MAX_POLL_DURATION_MS = 30_000;
 const DEFAULT_INTERVAL_MS = 3_000;
 

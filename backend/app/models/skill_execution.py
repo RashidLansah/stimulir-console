@@ -42,7 +42,7 @@ class SkillExecution(Base):
 
     # Outcome
     outcome = Column(String, nullable=False, default="pending")
-    # pending | completed | failed | corrected | no_tool_intent | dismissed
+    # pending | completed | failed | corrected | no_tool_intent | dismissed | superseded | abandoned | backfill_unresolved
     user_corrected = Column(Boolean, nullable=False, default=False)
     correction_diff = Column(JSONB, nullable=True)  # {field: {before, after}} from draftValues
     execution_time_ms = Column(Integer, nullable=True)

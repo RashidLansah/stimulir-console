@@ -21,7 +21,7 @@ from app.models.durable_session import DurableSessionEvent, DurableSessionFork
 from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
 from app.models.finance_documents import IngestionRun
 from pydantic import BaseModel
-from typing import Optional, Literal, AsyncGenerator
+from typing import Any, Optional, Literal, AsyncGenerator
 from datetime import datetime, timedelta
 from uuid import UUID
 import uuid
@@ -39,6 +39,7 @@ from app.services.audit_mode import (
     normalize_audit_mode,
     resolve_effective_audit_mode,
 )
+from app.services.adaptive_reflection_status import build_adaptive_reflection_status
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -885,6 +886,7 @@ class WorkerStatusResponse(BaseModel):
     browser_service_ok: Optional[bool] = None
     live_view_enabled: bool = False
     novnc_url: Optional[str] = None
+    adaptive_reflection: Optional[dict[str, Any]] = None
 
 
 @router.get("/status", response_model=WorkerStatusResponse)
@@ -1194,6 +1196,23 @@ async def get_worker_status(
     failed_tasks_list = failed_result_list.scalars().all()
     failed_tasks_details = [extract_research_details(t) for t in failed_tasks_list]
 
+    try:
+        adaptive_reflection = await build_adaptive_reflection_status(
+            db,
+            business_profile_id=resolved_business_profile_id,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to build adaptive reflection status for business %s",
+            resolved_business_profile_id,
+            exc_info=True,
+        )
+        adaptive_reflection = {
+            "status": "error",
+            "blocker": "Adaptive reflection status unavailable.",
+            "error": str(exc)[:240],
+        }
+
     response = WorkerStatusResponse(
         tasks_queued=tasks_queued,
         tasks_executing=tasks_executing,
@@ -1213,10 +1232,36 @@ async def get_worker_status(
         browser_service_ok=browser_service_ok,
         live_view_enabled=live_view_enabled,
         novnc_url=novnc_url,
+        adaptive_reflection=adaptive_reflection,
     )
     # 10s TTL — short enough to feel live, collapses repeat polls.
     await cache_set_json(cache_key, response.model_dump(mode="json"), ttl=10)
     return response
+
+
+@router.get("/adaptive-reflection/status", response_model=dict[str, Any])
+async def get_adaptive_reflection_status(
+    request: Request,
+    business_profile_id: UUID = Query(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    """Get the adaptive reflection loop status for the active business."""
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        required=True,
+        context="adaptive reflection status",
+    )
+    if scope is None:
+        raise HTTPException(status_code=500, detail="Missing business scope")
+    return await build_adaptive_reflection_status(
+        db,
+        business_profile_id=scope.business_profile_id,
+    )
 
 
 class ResetTaskRequest(BaseModel):

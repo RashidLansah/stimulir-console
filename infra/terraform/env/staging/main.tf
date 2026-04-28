@@ -154,7 +154,8 @@ locals {
         APP_ROLE = "api"
       })
       secrets = {
-        EXA_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        EXA_API_KEY    = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        SERPER_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:SERPER_API_KEY::"
         # Compatibility bridge: notification secret still stores the old key name.
         CODE_RUNTIME_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
       }
@@ -186,7 +187,8 @@ locals {
         APP_ROLE = "worker-growth"
       })
       secrets = {
-        EXA_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        EXA_API_KEY    = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        SERPER_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:SERPER_API_KEY::"
       }
     }
     "stimulir-scheduler" = {
@@ -239,6 +241,7 @@ locals {
             BOOKKEEPER_AGENT_1_MODEL                        = "MiniMaxAI/MiniMax-M2.5"
             BOOKKEEPER_AGENT_2_MODEL                        = "MiniMaxAI/MiniMax-M2.5"
             RUST_LOG                                        = "info"
+            AGENT_PING_ENABLED                              = var.enable_agent_ping ? "true" : "false"
             AGENT_PING_TOKEN                                = var.agent_ping_token
             AGENT_PING_BACKEND_WEBHOOK_URL                  = "${local.api_internal_url}/api/v1/agent-ping/inbound"
             AGENT_PING_BACKEND_MEDIA_UPLOAD_URL             = "${local.api_internal_url}/api/v1/agent-ping/media/upload"
@@ -261,6 +264,13 @@ locals {
             { containerPort = 8091, protocol = "tcp" },
             { containerPort = 8092, protocol = "tcp" },
           ]
+          health_check = {
+            command     = ["CMD-SHELL", "curl -fsS http://localhost:8888/health >/dev/null && curl -fsS http://localhost:8091/v1/health >/dev/null || exit 1"]
+            interval    = 30
+            timeout     = 10
+            retries     = 3
+            startPeriod = 90
+          }
         },
         {
           name    = "mailcli"
@@ -932,7 +942,8 @@ module "secrets_manager" {
       STRIPE_CONNECT_SCOPES        = "read_write"
     }
     "backend/growth" = {
-      EXA_API_KEY = "REPLACE_ME"
+      EXA_API_KEY    = "REPLACE_ME"
+      SERPER_API_KEY = "REPLACE_ME"
     }
     "backend/truelayer" = {
       INTEGRATION_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"

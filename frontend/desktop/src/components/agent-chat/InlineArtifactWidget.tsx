@@ -21,6 +21,103 @@ function hslToken(name: string, fallback: string): string {
   return `hsl(${value || fallback})`;
 }
 
+function escapeHtml(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeAttribute(value: string): string {
+  return escapeHtml(value).replace(/`/g, '&#96;');
+}
+
+function decodeJsStringLiteral(value: string): string {
+  try {
+    return JSON.parse(`"${value.replace(/"/g, '\\"')}"`);
+  } catch {
+    return value.replace(/\\'/g, "'").replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+}
+
+function parseSendPromptCall(value: string | null | undefined): string {
+  const source = String(value || '');
+  const match = /sendPrompt\(\s*(['"])([\s\S]*?)\1\s*\)/i.exec(source);
+  return match ? decodeJsStringLiteral(match[2]).trim() : '';
+}
+
+function extractPromptForChoice(html: string, label: 'use existing baseline' | 'start fresh'): string {
+  if (typeof DOMParser !== 'undefined') {
+    try {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const candidates = Array.from(doc.querySelectorAll('button,[role="button"],a'));
+      const match = candidates.find((candidate) =>
+        String(candidate.textContent || '').toLowerCase().includes(label)
+      );
+      const prompt = parseSendPromptCall(match?.getAttribute('onclick'));
+      if (prompt) return prompt;
+    } catch {
+      // Fall through to regex-based extraction below.
+    }
+  }
+
+  const labelPattern =
+    label === 'use existing baseline'
+      ? /<button\b[^>]*onclick=(["'])([\s\S]*?)\1[^>]*>[\s\S]*?use\s+existing\s+baseline[\s\S]*?<\/button>/i
+      : /<button\b[^>]*onclick=(["'])([\s\S]*?)\1[^>]*>[\s\S]*?start\s+fresh[\s\S]*?<\/button>/i;
+  const match = labelPattern.exec(html);
+  return parseSendPromptCall(match?.[2]);
+}
+
+function normalizeFinancialModelBaselineChoiceWidget(content: string): string | null {
+  const source = String(content || '').trim();
+  const normalized = source.toLowerCase();
+  const looksLikeFinancialBaselineChoice =
+    normalized.includes('use existing baseline') &&
+    normalized.includes('start fresh') &&
+    (
+      normalized.includes('financial model') ||
+      normalized.includes('stripe') ||
+      normalized.includes('accounting') ||
+      normalized.includes('baseline')
+    );
+
+  if (!looksLikeFinancialBaselineChoice) return null;
+
+  const existingPrompt =
+    extractPromptForChoice(source, 'use existing baseline') ||
+    'Use existing baseline - pull connected revenue and accounting data, ask for missing assumptions, then generate the editable workbook with sheets.';
+  const freshPrompt =
+    extractPromptForChoice(source, 'start fresh') ||
+    'Start fresh financial model. Do not use existing revenue or accounting transactions as the baseline. Ask me for the core assumptions first, then generate the editable workbook with sheets from those inputs.';
+
+  return `
+    <section class="stimulir-choice-widget" data-stimulir-widget="financial-model-baseline-choice" aria-label="Financial model setup">
+      <div class="stimulir-choice-panel">
+        <div class="stimulir-choice-kicker">Financial model setup</div>
+        <h2>How should I seed the model?</h2>
+        <p class="stimulir-choice-copy">Use actual revenue and accounting activity as the starting point, or begin with clean assumptions that you can fill in.</p>
+        <div class="stimulir-choice-grid">
+          <button class="stimulir-choice-card stimulir-choice-card-primary" type="button" onclick="sendPrompt(${escapeAttribute(JSON.stringify(existingPrompt))})">
+            <span class="stimulir-choice-title">Use existing baseline</span>
+            <span class="stimulir-choice-detail">Pull connected revenue and transaction history first, then extrapolate.</span>
+          </button>
+          <button class="stimulir-choice-card" type="button" onclick="sendPrompt(${escapeAttribute(JSON.stringify(freshPrompt))})">
+            <span class="stimulir-choice-title">Start fresh</span>
+            <span class="stimulir-choice-detail">Skip existing data and ask for model assumptions from scratch.</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  `;
+}
+
+function normalizeWidgetContent(content: string): string {
+  return normalizeFinancialModelBaselineChoiceWidget(content) || String(content || '').trim();
+}
+
 export function buildWidgetSrcDoc(content: string, title: string, widgetId: string): string {
   const surface = hslToken('--chat-surface', '0 0% 100%');
   const muted = hslToken('--chat-muted', '30 10% 55%');
@@ -28,7 +125,7 @@ export function buildWidgetSrcDoc(content: string, title: string, widgetId: stri
   const text = hslToken('--chat-foreground', '222 47% 11%');
   const accent = hslToken('--chat-accent', '27 55% 63%');
   const accentSoft = hslToken('--chat-accent-soft', '27 40% 94%');
-  const body = String(content || '').trim();
+  const body = normalizeWidgetContent(content);
 
   return `<!DOCTYPE html>
 <html>
@@ -55,6 +152,89 @@ export function buildWidgetSrcDoc(content: string, title: string, widgetId: stri
       .widget-root { width: 100%; }
       svg:not([width]) { width: 100%; height: auto; display: block; }
       input[type="checkbox"] { margin: 0; }
+      .stimulir-choice-widget { width: 100%; padding: 8px 14px; }
+      .stimulir-choice-panel {
+        border: 1px solid var(--color-border-tertiary);
+        border-radius: 16px;
+        background:
+          linear-gradient(180deg, rgba(255,255,255,0.62), rgba(255,255,255,0.18)),
+          var(--color-background-secondary);
+        padding: 16px;
+      }
+      .stimulir-choice-kicker {
+        margin-bottom: 4px;
+        color: var(--color-accent);
+        font-size: 10px;
+        font-weight: 800;
+        letter-spacing: 0.11em;
+        text-transform: uppercase;
+      }
+      .stimulir-choice-panel h2 {
+        margin: 0;
+        color: var(--color-text-primary);
+        font-size: 17px;
+        font-weight: 800;
+        letter-spacing: 0;
+        line-height: 1.25;
+      }
+      .stimulir-choice-copy {
+        margin: 6px 0 14px;
+        color: var(--color-text-secondary);
+        font-size: 12px;
+        line-height: 1.45;
+      }
+      .stimulir-choice-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 12px;
+      }
+      .stimulir-choice-card {
+        display: flex;
+        min-height: 76px;
+        width: 100%;
+        flex-direction: column;
+        align-items: flex-start;
+        justify-content: center;
+        gap: 5px;
+        border: 1px solid var(--color-border-tertiary);
+        border-radius: 9px;
+        background: var(--color-background-primary);
+        color: var(--color-text-primary);
+        padding: 13px 14px;
+        text-align: left;
+        box-shadow: 0 1px 1px rgba(15, 23, 42, 0.03);
+        transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease, background 140ms ease;
+      }
+      .stimulir-choice-card:hover {
+        transform: translateY(-1px);
+        border-color: var(--color-accent);
+        box-shadow: 0 10px 24px rgba(15, 23, 42, 0.10);
+      }
+      .stimulir-choice-card-primary {
+        border-color: transparent;
+        background: var(--color-accent);
+        color: white;
+        box-shadow: 0 8px 18px rgba(15, 23, 42, 0.08);
+      }
+      .stimulir-choice-card-primary .stimulir-choice-detail {
+        color: rgba(255,255,255,0.86);
+      }
+      .stimulir-choice-title {
+        font-size: 13px;
+        font-weight: 800;
+        line-height: 1.2;
+      }
+      .stimulir-choice-detail {
+        color: var(--color-text-secondary);
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.35;
+      }
+      @media (max-width: 520px) {
+        body { padding: 4px 6px; }
+        .stimulir-choice-widget { padding: 6px; }
+        .stimulir-choice-grid { grid-template-columns: 1fr; }
+      }
       .t { font: 14px var(--font-sans); fill: var(--color-text-primary); }
       .ts { font: 12px var(--font-sans); fill: var(--color-text-secondary); }
       .th { font: 500 14px var(--font-sans); fill: var(--color-text-primary); }

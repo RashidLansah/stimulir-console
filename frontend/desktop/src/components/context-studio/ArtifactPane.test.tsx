@@ -111,6 +111,34 @@ describe('ArtifactPane', () => {
       expect(screen.getByText(/Grid workbook/)).toBeTruthy();
     });
 
+    it('displays human-readable type for workbook artifacts', () => {
+      render(
+        <ArtifactPane
+          artifact={makeArtifact({
+            type: 'application/vnd.stimulir.workbook+json',
+            content: JSON.stringify({
+              type: 'application/vnd.stimulir.workbook+json',
+              schema_version: '1.0.0',
+              workbook_id: 'financial-model',
+              model: {
+                kind: 'sheet',
+                sheets: [
+                  {
+                    id: 'assumptions',
+                    name: 'Assumptions',
+                    columns: [{ key: 'A', header: 'Driver' }],
+                    rows: [{ cells: { A: { value: 'Starting MRR' } } }],
+                  },
+                ],
+              },
+            }),
+          })}
+          {...defaultProps}
+        />
+      );
+      expect(screen.getAllByText(/Spreadsheet workbook/).length).toBeGreaterThan(0);
+    });
+
     it('displays version number', () => {
       render(<ArtifactPane artifact={makeArtifact({ version: 3 })} {...defaultProps} />);
       expect(screen.getByText(/Version 3/)).toBeTruthy();
@@ -165,6 +193,8 @@ describe('ArtifactPane', () => {
       expect(iframe).toBeTruthy();
       const srcdoc = iframe?.getAttribute('srcdoc') || '';
       expect(srcdoc).toContain('Rendered HTML');
+      expect(iframe?.getAttribute('scrolling')).toBe('no');
+      expect(iframe?.style.overflow).toBe('hidden');
     });
 
     it('falls back to markdown rendering for markdown-in-HTML artifacts', () => {
@@ -218,7 +248,130 @@ describe('ArtifactPane', () => {
       );
       expect(screen.getByText('CRM grid')).toBeTruthy();
       expect(screen.getByText('Qualified')).toBeTruthy();
-      expect(screen.getByRole('button', { name: 'Copy TSV' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Copy artifact content' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Download artifact' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Copy TSV' })).toBeNull();
+    });
+
+    it('renders workbook artifacts with recalculated sheet formulas', async () => {
+      render(
+        <ArtifactPane
+          artifact={makeArtifact({
+            type: 'application/vnd.stimulir.workbook+json',
+            content: JSON.stringify({
+              type: 'application/vnd.stimulir.workbook+json',
+              schema_version: '1.0.0',
+              workbook_id: 'financial-model',
+              title: 'Financial model',
+              state: { active_sheet: 'summary' },
+              capabilities: { editable: true, formulas: true },
+              model: {
+                kind: 'sheet',
+                sheets: [
+                  {
+                    id: 'assumptions',
+                    name: 'Assumptions',
+                    columns: [
+                      { key: 'A', header: 'Input', type: 'string' },
+                      { key: 'B', header: 'Value', type: 'number' },
+                    ],
+                    rows: [{ cells: { A: { value: 'Starting MRR' }, B: { value: 100 } } }],
+                  },
+                  {
+                    id: 'summary',
+                    name: 'Summary',
+                    columns: [
+                      { key: 'A', header: 'Metric', type: 'string' },
+                      { key: 'B', header: 'Value', type: 'currency' },
+                    ],
+                    rows: [{ cells: { A: { value: 'Revenue' }, B: { value: 200, formula: '=Assumptions!B1*2', format: 'currency' } } }],
+                  },
+                ],
+              },
+            }),
+          })}
+          {...defaultProps}
+        />
+      );
+
+      expect(screen.getAllByText('Financial model').length).toBeGreaterThan(0);
+      expect(screen.getByRole('tab', { name: 'Summary' })).toBeTruthy();
+      expect(screen.getByText('£200.00')).toBeTruthy();
+      await userEvent.click(screen.getByRole('tab', { name: 'Assumptions' }));
+      expect(screen.getByText('Starting MRR')).toBeTruthy();
+    });
+
+    it('lets users switch workbook sheets inside grid artifacts', async () => {
+      render(
+        <ArtifactPane
+          artifact={makeArtifact({
+            type: 'application/vnd.stimulir.grid+json',
+            content: JSON.stringify({
+              type: 'application/vnd.stimulir.grid+json',
+              schema_version: '1.0.0',
+              grid_id: 'financial-model-grid',
+              title: 'Financial model',
+              state: { active_sheet: 'assumptions' },
+              model: {
+                kind: 'sheet',
+                sheets: [
+                  {
+                    id: 'assumptions',
+                    name: 'Assumptions',
+                    columns: [{ key: 'A', header: 'Input' }],
+                    rows: [{ cells: { A: { value: 'Starting MRR' } } }],
+                  },
+                  {
+                    id: 'fs_month',
+                    name: 'FS-Month',
+                    columns: [{ key: 'A', header: 'Metric' }],
+                    rows: [{ cells: { A: { value: 'EBITDA', formula: '=Revenue!B15-COGS!B15' } } }],
+                  },
+                ],
+              },
+            }),
+          })}
+          {...defaultProps}
+        />
+      );
+
+      expect(screen.getByRole('tab', { name: 'Assumptions' })).toBeTruthy();
+      await userEvent.click(screen.getByRole('tab', { name: 'FS-Month' }));
+      expect(screen.getByText('EBITDA')).toBeTruthy();
+      expect(screen.getByText('=Revenue!B15-COGS!B15')).toBeTruthy();
+    });
+
+    it('prompts repair when a financial model grid is not a workbook with sub-sheets', () => {
+      const onRepairArtifact = vi.fn();
+
+      render(
+        <ArtifactPane
+          artifact={makeArtifact({
+            type: 'application/vnd.stimulir.grid+json',
+            title: '12-Month Financial Model',
+            content: JSON.stringify({
+              type: 'application/vnd.stimulir.grid+json',
+              schema_version: '1.0.0',
+              grid_id: 'financial-model-grid',
+              title: '12-Month Financial Model',
+              model: {
+                kind: 'record',
+                columns: [
+                  { id: 'metric', label: 'Metric', type: 'string' },
+                  { id: 'base_case', label: 'Base Case', type: 'number' },
+                ],
+                rows: [{ row_id: 'row-1', metric: 'Monthly Revenue Growth', base_case: 0.08 }],
+              },
+            }),
+          })}
+          {...defaultProps}
+          onRepairArtifact={onRepairArtifact}
+        />
+      );
+
+      expect(screen.getByText('Financial models need workbook sheets, not a flat grid.')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Fix workbook sheets' }));
+      expect(onRepairArtifact).toHaveBeenCalledTimes(1);
     });
 
     it('does not show source editing controls for grid artifacts', () => {

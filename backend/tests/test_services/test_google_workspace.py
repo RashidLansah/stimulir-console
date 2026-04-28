@@ -299,6 +299,65 @@ def test_grid_artifact_to_sheet_payloads_accepts_wrapped_loose_grid_json():
     ]
 
 
+def test_grid_artifact_to_sheet_payloads_recovers_wrapped_loose_workbook_json():
+    artifact_content = """
+Created the workbook.
+<antArtifact identifier="financial-model" type="application/vnd.stimulir.workbook+json" title="Financial Model">
+{
+  "type": "application/vnd.stimulir.workbook+json",
+  "schema_version": "1.0",
+  "workbook_id": "financial-model",
+  "model": {
+    "kind": "sheet",
+    "sheets": [
+      {
+        "id": "assumptions",
+        "name": "Assumptions",
+        "columns": [
+          {"id": "A", "label": "Driver"},
+          {"id": "B", "label": "Value", "type": "number"}
+        ],
+        "rows": [
+          {"A": "Monthly Growth", "B": 0.08}
+        ]
+      },
+      {
+        "id": "fs_month",
+        "name": "FS-Month",
+        "columns": [
+          {"id": "A", "label": "Metric"},
+          {"id": "B", "label": "Apr 2026", "type": "currency"}
+        ],
+        "rows": [
+          {"cells": {"A": {"value": "Revenue"}, "B": {"formula": "=Assumptions!B2*1000", "value": 80}}}
+        ]
+      }
+    ]
+  },
+  "capabilities": {"editable": true, "formulas": true}
+</antArtifact>
+""".strip()
+
+    payloads = google_workspace._grid_artifact_to_sheet_payloads(artifact_content, "Financial Model")
+
+    assert payloads == [
+        {
+            "title": "Assumptions",
+            "values": [
+                ["Driver", "Value"],
+                ["Monthly Growth", 0.08],
+            ],
+        },
+        {
+            "title": "FS-Month",
+            "values": [
+                ["Metric", "Apr 2026"],
+                ["Revenue", "=Assumptions!B2*1000"],
+            ],
+        },
+    ]
+
+
 def test_artifact_text_for_google_doc_prefers_rendered_text_then_html_strip():
     rendered = google_workspace._artifact_text_for_google_doc(
         artifact_type="text/markdown",

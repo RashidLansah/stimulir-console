@@ -158,6 +158,7 @@ async def execute_growth_browser_task(
     record_session: bool = False,  # Disabled for headless growth workers
     service_url: Optional[str] = None,
     model: Optional[str] = None,  # Model selection key or provider model id
+    timeout_seconds: float = 600.0,
 ) -> Dict[str, Any]:
     """
     Execute a browser task using the growth-browser-service container.
@@ -174,6 +175,7 @@ async def execute_growth_browser_task(
         record_session: Whether to record the session (default False for headless)
         service_url: Override for browser service URL
         model: Model selection key or provider model id for the LLM
+        timeout_seconds: Request timeout for this browser task
 
     The browser-service API expects:
     - task_description: The prompt/instructions
@@ -214,7 +216,7 @@ async def execute_growth_browser_task(
 
     try:
         logger.info(f"Sending task to browser service: {execute_url}, model={model}")
-        async with httpx.AsyncClient(timeout=600.0) as client:  # 10 min timeout for complex tasks
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
             response = await client.post(
                 execute_url,
                 json={

@@ -16,6 +16,9 @@ const VOICE_TRANSCRIBE_MODEL = process.env.STIMULIR_VOICE_MODEL || 'tiny.en';
 const HYBRIE_RUNTIME_STATE_FILE = 'state.json';
 const HYBRIE_RUNTIME_STATE_VERSION = 2;
 const HYBRIE_SERVER_PORT = 9099;
+const HYBRIE_LOCAL_HOST_ALIAS =
+  String(process.env.HYBRIE_LOCAL_HOST_ALIAS || process.env.HYBRIE_LOCAL_MOUNT_ALIAS || 'hybrie').trim() ||
+  'hybrie';
 const HYBRIE_INFERENCE_API_BIND = '127.0.0.1:8019';
 const HYBRIE_LEGACY_SERVER_PORTS = [9090];
 const HYBRIE_LEGACY_INFERENCE_API_PORTS = [8001];
@@ -23,6 +26,7 @@ const HYBRIE_D2L_MODEL_ID = 'Qwen/Qwen3-4B-Instruct-2507';
 const HYBRIE_HEALTH_TIMEOUT_MS = 15_000;
 const HYBRIE_NODE_ID_TIMEOUT_MS = 15_000;
 const HYBRIE_NODE_ID_POLL_MS = 500;
+const HYBRIE_STARTUP_GRACE_MS = 30_000;
 const HYBRIE_CAPACITY_CACHE_MS = 30_000;
 const HYBRIE_D2L_CHECKPOINT_VERSION = 'native-checkpoint-20000';
 const LOCAL_RUNTIME_PREFS_FILE = 'local-runtime.json';
@@ -70,6 +74,7 @@ let stimulirHomeReadyPromise = null;
 let voiceRuntimeMigrationPromise = null;
 let voiceAgentProcess = null;
 let hybrieServerProcess = null;
+let hybrieServerStartedAt = 0;
 let hybrieCapacityProfileCache = { value: null, expiresAt: 0 };
 let hybrieCapacityProfilePromise = null;
 const localDevSessions = new Map();
@@ -307,6 +312,12 @@ function getHybrieMountRoot() {
   return String(process.env.HYBRIE_MOUNT_ROOT || path.join(os.homedir(), 'hybrie-mounts')).trim();
 }
 
+function getHybrieMountSourceRoot() {
+  return String(
+    process.env.HYBRIE_MOUNT_SOURCE_ROOT || path.join(getHybrieRuntimeRoot(), 'mount-source')
+  ).trim();
+}
+
 function getHybrieHfBucket() {
   return String(process.env.HYBRIE_HF_BUCKET || 'tosi-n/hybrie-mount').trim();
 }
@@ -334,6 +345,9 @@ function buildHybrieProcessEnv(extra = {}) {
   return {
     ...process.env,
     PATH: buildDesktopRuntimePath(),
+    HYBRIE_LOCAL_HOST_ALIAS: process.env.HYBRIE_LOCAL_HOST_ALIAS || HYBRIE_LOCAL_HOST_ALIAS,
+    HYBRIE_LOCAL_MOUNT_ALIAS: process.env.HYBRIE_LOCAL_MOUNT_ALIAS || HYBRIE_LOCAL_HOST_ALIAS,
+    HYBRIE_MOUNT_SOURCE_ROOT: process.env.HYBRIE_MOUNT_SOURCE_ROOT || getHybrieMountSourceRoot(),
     HYBRIE_HF_TOKEN_FILE:
       process.env.HYBRIE_HF_TOKEN_FILE || path.join(getHybrieRuntimeRoot(), 'hf-token'),
     ...extra,
@@ -357,10 +371,89 @@ function getHybrieD2LBaseModelDir() {
   return path.join(getHybrieMountRoot(), 'models', 'public', 'qwen3-4b-instruct-2507');
 }
 
+function getHybrieRuntimeCacheRoot() {
+  return path.join(getHybrieRuntimeRoot(), 'cache');
+}
+
+function getHybrieCanonicalD2LModelCacheDir() {
+  return path.join(getHybrieMountRoot(), 'cache', 'doc-to-lora');
+}
+
+function getHybrieLegacyD2LModelCacheDir() {
+  return path.join(getHybrieRuntimeCacheRoot(), 'doc-to-lora');
+}
+
+function isHybrieNativeCheckpointReadySync(checkpointDir) {
+  if (!checkpointDir) {
+    return false;
+  }
+
+  const requiredPaths = [
+    path.join(checkpointDir, 'metadata.json'),
+    path.join(checkpointDir, 'model.safetensors'),
+  ];
+
+  return requiredPaths.every((target) => {
+    try {
+      fs.accessSync(target, fs.constants.R_OK);
+      return true;
+    } catch (_error) {
+      return false;
+    }
+  });
+}
+
+function getHybrieD2LNativeCheckpointDirCandidates() {
+  const explicitModelCacheDir = String(process.env.HYBRIE_D2L_MODEL_CACHE || '').trim();
+  const explicitCheckpointDir = String(process.env.HYBRIE_D2L_NATIVE_CHECKPOINT_DIR || '').trim();
+  const checkpointVersion = HYBRIE_D2L_CHECKPOINT_VERSION;
+  const candidates = [
+    explicitCheckpointDir,
+    explicitModelCacheDir ? path.join(explicitModelCacheDir, 'qwen_4b_d2l', checkpointVersion) : '',
+    path.join(getHybrieCanonicalD2LModelCacheDir(), 'qwen_4b_d2l', checkpointVersion),
+    path.join(getHybrieLegacyD2LModelCacheDir(), 'qwen_4b_d2l', checkpointVersion),
+  ]
+    .map((value) => String(value || '').trim())
+    .filter(Boolean);
+
+  return Array.from(new Set(candidates));
+}
+
 function getHybrieD2LModelCacheDir() {
-  return String(
-    process.env.HYBRIE_D2L_MODEL_CACHE || path.join(getHybrieRuntimeRoot(), 'cache', 'doc-to-lora')
-  ).trim();
+  const explicit = String(process.env.HYBRIE_D2L_MODEL_CACHE || '').trim();
+  if (explicit) {
+    const explicitCheckpointDir = path.join(
+      explicit,
+      'qwen_4b_d2l',
+      HYBRIE_D2L_CHECKPOINT_VERSION,
+    );
+    if (
+      isHybrieNativeCheckpointReadySync(explicitCheckpointDir)
+      || !isHybrieNativeCheckpointReadySync(
+        path.join(getHybrieCanonicalD2LModelCacheDir(), 'qwen_4b_d2l', HYBRIE_D2L_CHECKPOINT_VERSION),
+      )
+    ) {
+      return explicit;
+    }
+  }
+
+  if (
+    isHybrieNativeCheckpointReadySync(
+      path.join(getHybrieCanonicalD2LModelCacheDir(), 'qwen_4b_d2l', HYBRIE_D2L_CHECKPOINT_VERSION),
+    )
+  ) {
+    return getHybrieCanonicalD2LModelCacheDir();
+  }
+
+  if (
+    isHybrieNativeCheckpointReadySync(
+      path.join(getHybrieLegacyD2LModelCacheDir(), 'qwen_4b_d2l', HYBRIE_D2L_CHECKPOINT_VERSION),
+    )
+  ) {
+    return getHybrieLegacyD2LModelCacheDir();
+  }
+
+  return explicit || getHybrieCanonicalD2LModelCacheDir();
 }
 
 function getHybrieD2LArtifactRoot() {
@@ -370,10 +463,24 @@ function getHybrieD2LArtifactRoot() {
 }
 
 function getHybrieD2LNativeCheckpointDir() {
-  return String(
-    process.env.HYBRIE_D2L_NATIVE_CHECKPOINT_DIR
-      || path.join(getHybrieD2LModelCacheDir(), 'qwen_4b_d2l', HYBRIE_D2L_CHECKPOINT_VERSION)
-  ).trim();
+  const candidates = getHybrieD2LNativeCheckpointDirCandidates();
+  const readyCheckpoint = candidates.find((candidate) => isHybrieNativeCheckpointReadySync(candidate));
+  if (readyCheckpoint) {
+    return readyCheckpoint;
+  }
+
+  const existingDir = candidates.find((candidate) => {
+    try {
+      return fs.existsSync(candidate) && fs.statSync(candidate).isDirectory();
+    } catch (_error) {
+      return false;
+    }
+  });
+  if (existingDir) {
+    return existingDir;
+  }
+
+  return candidates[0] || path.join(getHybrieCanonicalD2LModelCacheDir(), 'qwen_4b_d2l', HYBRIE_D2L_CHECKPOINT_VERSION);
 }
 
 function getHybrieStorageLocalCacheDir() {
@@ -2093,35 +2200,17 @@ async function isHybrieNativeCheckpointReady() {
   }
 }
 
-async function isHybrieD2LBaseModelReady() {
-  const modelDir = getHybrieD2LBaseModelDir();
-  const requiredPaths = [
-    path.join(modelDir, 'config.json'),
-    path.join(modelDir, 'tokenizer.json'),
-    path.join(modelDir, 'model.safetensors.index.json'),
-  ];
-
-  try {
-    await Promise.all(requiredPaths.map((target) => fs.promises.access(target, fs.constants.R_OK)));
-    return true;
-  } catch (_error) {
-    return false;
-  }
-}
-
 async function collectHybrieRuntimeReadiness() {
   const base = defaultHybrieRuntimeReadiness();
-  const [mountReady, baseModelReady, nativeCheckpointReady] = await Promise.all([
+  const [mountReady, nativeCheckpointReady] = await Promise.all([
     isMountActive(base.mountRoot),
-    isHybrieD2LBaseModelReady(),
     isHybrieNativeCheckpointReady(),
   ]);
-  const adapterRuntimeReady = baseModelReady || nativeCheckpointReady;
   return {
     ...base,
     mountReady,
-    nativeCheckpointReady: adapterRuntimeReady,
-    d2lReady: mountReady && adapterRuntimeReady,
+    nativeCheckpointReady,
+    d2lReady: mountReady && nativeCheckpointReady,
   };
 }
 
@@ -2137,6 +2226,7 @@ async function ensureHybrieMountReady() {
       timeout: 120_000,
       env: buildHybrieProcessEnv({
         HYBRIE_MOUNT_ROOT: mountRoot,
+        HYBRIE_MOUNT_SOURCE_ROOT: getHybrieMountSourceRoot(),
         HYBRIE_HF_BUCKET: getHybrieHfBucket(),
       }),
     });
@@ -2158,8 +2248,39 @@ async function ensureHybrieMountReady() {
   return mountRoot;
 }
 
-async function unmountHybrieMount() {
-  const mountRoot = getHybrieMountRoot();
+async function ensureHybrieNativeCheckpointReady() {
+  if (await isHybrieNativeCheckpointReady()) {
+    return getHybrieD2LNativeCheckpointDir();
+  }
+
+  const scriptPath = resolveHybrieScriptPath('bootstrap-native-checkpoint.sh');
+  if (!scriptPath) {
+    throw new Error(
+      'HybrIE native checkpoint bootstrap script is unavailable. Install the updated hybrie-runtime bundle or provision the checkpoint manually.'
+    );
+  }
+
+  await runBashScript(scriptPath, [], {
+    timeout: 45 * 60_000,
+    env: buildHybrieProcessEnv({
+      HYBRIE_MOUNT_ROOT: getHybrieMountRoot(),
+      HYBRIE_HF_BUCKET: getHybrieHfBucket(),
+      HYBRIE_D2L_MODEL_CACHE: getHybrieD2LModelCacheDir(),
+      HYBRIE_D2L_NATIVE_CHECKPOINT_DIR: getHybrieD2LNativeCheckpointDir(),
+    }),
+  });
+
+  if (!(await isHybrieNativeCheckpointReady())) {
+    throw new Error(
+      `HybrIE native adapter checkpoint is still missing at ${getHybrieD2LNativeCheckpointDir()}.`
+    );
+  }
+
+  return getHybrieD2LNativeCheckpointDir();
+}
+
+async function unmountHybrieMountPath(mountRoot, options = {}) {
+  const stopHelpers = Boolean(options.stopHelpers);
   if (!(await isMountActive(mountRoot))) {
     return false;
   }
@@ -2217,12 +2338,16 @@ async function unmountHybrieMount() {
   }
 
   if (await runUnmountAttempts(gracefulAttempts)) {
-    await stopHybrieMountHelperProcesses(mountRoot);
+    if (stopHelpers) {
+      await stopHybrieMountHelperProcesses(mountRoot);
+    }
     return true;
   }
 
-  await stopHybrieMountHelperProcesses(mountRoot);
-  await sleep(500);
+  if (stopHelpers) {
+    await stopHybrieMountHelperProcesses(mountRoot);
+    await sleep(500);
+  }
 
   if (await runUnmountAttempts(forceAttempts)) {
     return true;
@@ -2238,6 +2363,24 @@ async function unmountHybrieMount() {
   }
 
   return true;
+}
+
+async function unmountHybrieMount() {
+  const mountRoot = getHybrieMountRoot();
+  const sourceRoot = getHybrieMountSourceRoot();
+  const rootsAreDistinct = path.resolve(mountRoot) !== path.resolve(sourceRoot);
+  let unmountedAny = false;
+
+  if (rootsAreDistinct) {
+    unmountedAny = (await unmountHybrieMountPath(mountRoot)) || unmountedAny;
+    unmountedAny = (await unmountHybrieMountPath(sourceRoot, { stopHelpers: true })) || unmountedAny;
+    if (!(await isMountActive(sourceRoot))) {
+      await stopHybrieMountHelperProcesses(sourceRoot);
+    }
+    return unmountedAny;
+  }
+
+  return await unmountHybrieMountPath(mountRoot, { stopHelpers: true });
 }
 
 async function stopHybrieMountHelperProcesses(mountRoot) {
@@ -2309,6 +2452,7 @@ async function summarizeHybrieMountHolders(mountRoot) {
 }
 
 function buildHybrieRuntimeConfigToml() {
+  const nativeCheckpointDir = getHybrieD2LNativeCheckpointDir();
   const lines = [
     '[server]',
     `host = ${toTomlString('127.0.0.1')}`,
@@ -2333,6 +2477,7 @@ function buildHybrieRuntimeConfigToml() {
     `model_dir = ${toTomlString(getHybrieD2LBaseModelDir())}`,
     `canonical_model_id = ${toTomlString(HYBRIE_D2L_MODEL_ID)}`,
     `artifact_root = ${toTomlString(getHybrieD2LArtifactRoot())}`,
+    `native_checkpoint_dir = ${toTomlString(nativeCheckpointDir)}`,
     '',
     '[storage]',
     `local_cache_dir = ${toTomlString(getHybrieStorageLocalCacheDir())}`,
@@ -2342,13 +2487,6 @@ function buildHybrieRuntimeConfigToml() {
     `transport = ${toTomlString('iroh')}`,
     '',
   ];
-
-  const nativeCheckpointDir = getHybrieD2LNativeCheckpointDir();
-  if (fs.existsSync(nativeCheckpointDir)) {
-    const storageIndex = lines.findIndex((line) => line === '[storage]');
-    const insertAt = storageIndex > 0 ? storageIndex - 1 : lines.length;
-    lines.splice(insertAt, 0, `native_checkpoint_dir = ${toTomlString(nativeCheckpointDir)}`);
-  }
 
   return lines.join('\n');
 }
@@ -2362,6 +2500,7 @@ async function rewriteHybrieRuntimeConfig() {
 
 async function ensureHybrieRuntimeBootstrapReady() {
   await ensureHybrieMountReady();
+  await ensureHybrieNativeCheckpointReady();
   await rewriteHybrieRuntimeConfig();
   return await collectHybrieRuntimeReadiness();
 }
@@ -2453,9 +2592,10 @@ async function getHybrieRuntimeStatus() {
     return baseStatus;
   }
 
-  let endpointId = state.endpointId || null;
+  let endpointId = null;
   let irohConnected = false;
   let sidecarResponsive = false;
+  let sidecarListenerPresent = false;
 
   try {
     const payload = await fetchHybrieNodeIdPayload(1_500);
@@ -2481,10 +2621,24 @@ async function getHybrieRuntimeStatus() {
   }
 
   if (!sidecarResponsive) {
-    sidecarResponsive = await hasHybrieInferenceApiListener().catch(() => false);
+    sidecarListenerPresent = await hasHybrieInferenceApiListener().catch(() => false);
   }
 
-  if (sidecarResponsive && state.lastError) {
+  if (!sidecarResponsive && sidecarListenerPresent && isHybrieServerInStartupGrace()) {
+    sidecarResponsive = true;
+  }
+
+  const staleListenerError =
+    !sidecarResponsive && sidecarListenerPresent
+      ? `HybrIE listener on ${HYBRIE_INFERENCE_API_BIND} is unresponsive. Fully quit Stimulir or reboot macOS if it cannot be cleared.`
+      : null;
+
+  if (!sidecarResponsive && state.endpointId) {
+    state = await writeHybrieRuntimeState({
+      ...state,
+      endpointId: null,
+    });
+  } else if (sidecarResponsive && state.lastError) {
     state = await writeHybrieRuntimeState({
       ...state,
       lastError: null,
@@ -2492,12 +2646,13 @@ async function getHybrieRuntimeStatus() {
   }
 
   return buildHybrieRuntimeStatus(state, {
-    running: sidecarResponsive || baseStatus.running,
-    endpointId,
+    running: sidecarResponsive,
+    endpointId: sidecarResponsive ? endpointId : null,
     irohConnected,
     hostname: capacityProfile?.host?.hostname || state.hostname || os.hostname(),
     capacityProfile,
     readiness,
+    error: staleListenerError,
   });
 }
 
@@ -2614,6 +2769,13 @@ async function waitForHybrieHealthy(timeoutMs = HYBRIE_HEALTH_TIMEOUT_MS) {
   );
 }
 
+function isHybrieServerInStartupGrace() {
+  if (!hybrieServerProcess || hybrieServerProcess.killed || !hybrieServerStartedAt) {
+    return false;
+  }
+  return Date.now() - hybrieServerStartedAt < HYBRIE_STARTUP_GRACE_MS;
+}
+
 function getHybrieInferenceApiPort() {
   const value = Number(String(HYBRIE_INFERENCE_API_BIND).split(':').pop());
   return Number.isFinite(value) && value > 0 ? value : null;
@@ -2662,6 +2824,13 @@ async function listTcpPortListeners(port) {
 
 async function listHybriePortListeners() {
   return await listTcpPortListeners(getHybrieInferenceApiPort());
+}
+
+function formatHybrieListenerLabel(listener) {
+  if (!listener?.pid || listener.pid <= 0) {
+    return listener?.command || 'unknown listener';
+  }
+  return listener.command ? `${listener.command} (PID ${listener.pid})` : `PID ${listener.pid}`;
 }
 
 async function hasHybrieInferenceApiListener() {
@@ -2841,16 +3010,25 @@ async function startHybrieServer(options = {}) {
     const endpointId = await registerHybrieDevice();
     if (endpointId) {
       console.log(`[hybrie] Registered device with endpoint ID: ${endpointId}`);
+      return;
     }
-    return;
+    console.warn('[hybrie] Existing sidecar is not returning a node id; restarting it.');
+    await stopHybrieServer();
   }
 
   await stopLegacyHybrieListeners();
   await stopOrphanedHybrieServerProcesses();
 
-  const listeners = await listHybriePortListeners();
+  let listeners = await listHybriePortListeners();
   if (listeners.length > 0) {
     await stopHybriePortListeners();
+    listeners = await listHybriePortListeners();
+    if (listeners.length > 0) {
+      const stuckListener = listeners.find((listener) => isLikelyHybrieCommand(listener.command)) || listeners[0];
+      throw new Error(
+        `HybrIE listener on ${HYBRIE_INFERENCE_API_BIND} could not be cleared (${formatHybrieListenerLabel(stuckListener)}). Fully quit Stimulir or reboot macOS.`,
+      );
+    }
   }
 
   const binaryPath = getHybrieBinaryPath();
@@ -2880,6 +3058,10 @@ async function startHybrieServer(options = {}) {
       HYBRIE_REQUIRE_BUCKET_MOUNT: '1',
       HYBRIE_MOUNT_ROOT: getHybrieMountRoot(),
       HYBRIE_HF_BUCKET: getHybrieHfBucket(),
+      HYBRIE_D2L_MODEL_CACHE: getHybrieD2LModelCacheDir(),
+      HYBRIE_D2L_NATIVE_CHECKPOINT_DIR: getHybrieD2LNativeCheckpointDir(),
+      HYBRIE_D2L_ARTIFACT_ROOT: getHybrieD2LArtifactRoot(),
+      HYBRIE_D2L_BASE_MODEL_DIR: getHybrieD2LBaseModelDir(),
     }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -2892,10 +3074,12 @@ async function startHybrieServer(options = {}) {
   });
   child.on('exit', () => {
     hybrieServerProcess = null;
+    hybrieServerStartedAt = 0;
     logStream.end();
   });
 
   hybrieServerProcess = child;
+  hybrieServerStartedAt = Date.now();
   const endpointId = await registerHybrieDevice();
   if (endpointId) {
     console.log(`[hybrie] Registered device with endpoint ID: ${endpointId}`);
@@ -2909,6 +3093,7 @@ async function stopHybrieServer(options = {}) {
   let stopped = false;
   if (!hybrieServerProcess || hybrieServerProcess.killed) {
     hybrieServerProcess = null;
+    hybrieServerStartedAt = 0;
   } else {
     try {
       hybrieServerProcess.kill('SIGTERM');
@@ -2917,6 +3102,7 @@ async function stopHybrieServer(options = {}) {
       // Best-effort cleanup.
     } finally {
       hybrieServerProcess = null;
+      hybrieServerStartedAt = 0;
     }
   }
   const stoppedListeners = await stopHybriePortListeners({ ignoreForeignListeners });
@@ -4077,7 +4263,7 @@ ipcMain.handle('desktop:hybrie-start', async () => {
       !status.desiredEnabled ||
       !status.readiness?.mountReady ||
       !status.readiness?.d2lReady ||
-      !status.endpointId;
+      (!status.endpointId && !isHybrieServerInStartupGrace());
     await startHybrieServer({ forceRestart: shouldReconcileRuntime });
     return await getHybrieRuntimeStatus();
   } catch (error) {

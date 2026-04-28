@@ -1,0 +1,32 @@
+{
+  "id": "growth_content_chain",
+  "name": "Growth Content Chain",
+  "domain": "growth_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "content engine",
+    "content skill graph",
+    "content chain",
+    "generate content chain",
+    "multi-platform content",
+    "multiplatform content",
+    "repurpose this into posts",
+    "turn this into posts",
+    "generate social posts",
+    "simulate content",
+    "substack content",
+    "newsletter content",
+    "linkedin post",
+    "x thread",
+    "twitter thread",
+    "youtube outline",
+    "instagram carousel",
+    "tiktok script",
+    "threads post",
+    "facebook post",
+    "adaptive intelligence content"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["content_skill_graph", "growth_artifacts"],
+  "inline": false
+}

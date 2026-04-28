@@ -11,7 +11,7 @@ import { ExperimentLab } from '@/components/growth/ExperimentLab';
 import { GrowthOverview } from '@/components/growth/GrowthOverview';
 import { LeadDiscovery } from '@/components/growth/LeadDiscovery';
 import { PlaybookBuilder } from '@/components/growth/PlaybookBuilder';
-import { growthOpsApi, workerApi, type GrowthOpsStatusResponse, type GrowthWorkerActivityResponse } from '@/lib/api/growth';
+import { contentChainApi, growthOpsApi, growthResearchApi, workerApi, type GrowthOpsStatusResponse, type GrowthWorkerActivityResponse } from '@/lib/api/growth';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
@@ -43,6 +43,108 @@ interface ResearchedTask {
     type: string;
     timestamp?: string;
     description: string;
+  }>;
+}
+
+interface AdaptiveReflectionStatus {
+  status: 'blocked' | 'running' | 'queued' | 'reflecting' | 'ready' | 'observing' | 'error' | string;
+  blocker?: string | null;
+  dispatcher_enabled?: boolean;
+  adaptive_execution_flag?: boolean;
+  adaptive_compute_ready?: boolean;
+  platform_model_mode?: string | null;
+  base_model_id?: string | null;
+  peer?: {
+    peer_id?: string;
+    hostname?: string | null;
+    compute_profile?: string;
+    available_memory_gb?: number;
+    available_gpu_memory_gb?: number;
+  } | null;
+  pending_reflections?: number;
+  pending_skill_executions?: number;
+  total_signals?: number;
+  degraded_skills?: Array<{
+    skill_id: string;
+    total: number;
+    score: number;
+    success_rate?: number;
+    correction_rate?: number;
+    failure_rate?: number;
+    no_intent_rate?: number;
+    reasons?: string[];
+  }>;
+  adapter_jobs?: Record<string, any> & {
+    queued?: number;
+    running?: number;
+    succeeded?: number;
+    failed?: number;
+    cancelled?: number;
+    latest_failed?: {
+      id: string;
+      scope_type?: string;
+      scope_key?: string;
+      base_skill_id?: string | null;
+      status?: string;
+      trigger_kind?: string;
+      created_at?: string | null;
+      started_at?: string | null;
+      completed_at?: string | null;
+      error_message?: string | null;
+    } | null;
+    failure_retry?: {
+      ttl_hours?: number;
+      retryable_count?: number;
+      expired_count?: number;
+      retry_expires_at?: string | null;
+      retry_expired?: boolean;
+      hours_remaining?: number;
+      latest_failed?: {
+        id: string;
+        scope_type?: string;
+        scope_key?: string;
+        base_skill_id?: string | null;
+        status?: string;
+        trigger_kind?: string;
+        created_at?: string | null;
+        started_at?: string | null;
+        completed_at?: string | null;
+        error_message?: string | null;
+      } | null;
+    } | null;
+    active?: {
+      id: string;
+      scope_type?: string;
+      scope_key?: string;
+      base_skill_id?: string | null;
+      status?: string;
+      trigger_kind?: string;
+      created_at?: string | null;
+      started_at?: string | null;
+      completed_at?: string | null;
+      error_message?: string | null;
+    } | null;
+    latest?: {
+      id: string;
+      scope_type?: string;
+      scope_key?: string;
+      base_skill_id?: string | null;
+      status?: string;
+      trigger_kind?: string;
+      created_at?: string | null;
+      started_at?: string | null;
+      completed_at?: string | null;
+      error_message?: string | null;
+    } | null;
+  };
+  recent_signals?: Array<{
+    id: string;
+    skill_id: string;
+    outcome: string;
+    reflection_status: string;
+    ops_domain?: string | null;
+    created_at?: string | null;
+    reflected_at?: string | null;
   }>;
 }
 
@@ -81,6 +183,7 @@ interface WorkerStatus {
   recent_research: Array<ResearchedTask>;
   all_researched?: Array<ResearchedTask>;
   failed_tasks?: Array<ResearchedTask>;
+  adaptive_reflection?: AdaptiveReflectionStatus | null;
 }
 
 interface WorkerStatusPopoverProps {
@@ -175,10 +278,23 @@ const EMPTY_INGESTION_STATUS: IngestionStatus = {
   currently_executing: null,
 };
 
-type WorkerTab = 'ingestion' | 'research' | 'bookkeeper';
+const CONTENT_CHAIN_PLATFORM_OPTIONS = [
+  { id: 'x', label: 'X' },
+  { id: 'linkedin', label: 'LinkedIn' },
+  { id: 'newsletter', label: 'Substack' },
+  { id: 'youtube', label: 'YouTube' },
+  { id: 'instagram', label: 'Instagram' },
+  { id: 'tiktok', label: 'TikTok' },
+  { id: 'threads', label: 'Threads' },
+  { id: 'facebook', label: 'Facebook' },
+];
+
+type WorkerTab = 'ingestion' | 'research' | 'adapter' | 'bookkeeper';
 type GrowthWorkerTab = 'overview' | 'radar' | 'simulation' | 'leads' | 'playbook';
+type SignalWorkerMode = 'radar' | 'research';
+type PlaybookWorkerMode = 'builder' | 'content';
 type EngineeringWorkerSnapshot = NonNullable<WorkerStatusPopoverProps['engineeringSnapshot']>;
-const WORKER_TABS: WorkerTab[] = ['ingestion', 'research', 'bookkeeper'];
+const WORKER_TABS: WorkerTab[] = ['ingestion', 'research', 'adapter', 'bookkeeper'];
 const VIEW_MODES: ViewMode[] = ['overview', 'researched', 'failed', 'task-detail'];
 
 function renderWorkerOverlay(variant: 'popover' | 'screen', content: ReactNode): ReactNode {
@@ -275,6 +391,265 @@ function buildEngineeringSnapshotFromRows(
   };
 }
 
+function formatReflectionStatus(status: string): string {
+  return status
+    .split(/[_-]/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ') || 'Unknown';
+}
+
+function formatPlatformModelMode(mode?: string | null): string {
+  const normalized = String(mode || '').trim().toLowerCase();
+  if (normalized === 'd2l_chain' || normalized === 'd2l_only') return 'Adapter';
+  if (normalized === 'llm_direct') return 'Direct';
+  return mode ? formatReflectionStatus(mode) : 'Adapter';
+}
+
+function reflectionTone(status?: string | null): string {
+  const normalized = String(status || '').toLowerCase();
+  if (normalized === 'running' || normalized === 'ready') return 'border-emerald-200 bg-emerald-50 text-emerald-700';
+  if (normalized === 'queued' || normalized === 'reflecting' || normalized === 'observing') return 'border-amber-200 bg-amber-50 text-amber-700';
+  if (normalized === 'blocked' || normalized === 'error') return 'border-red-200 bg-red-50 text-red-700';
+  return 'border-border bg-secondary/30 text-muted-foreground';
+}
+
+type FailedJobBannerTone = 'retrying' | 'pending' | 'blocked';
+
+export function getAdaptiveReflectionFailedJobBanner(
+  reflection: AdaptiveReflectionStatus | null,
+  _formatTimeAgo: (dateString: string) => string,
+): { tone: FailedJobBannerTone; message: string } | null {
+  const failedJobs = Number(reflection?.adapter_jobs?.failed || 0);
+  if (failedJobs <= 0) return null;
+
+  const retrySummary = reflection?.adapter_jobs?.failure_retry;
+  const retryableCount = Number(retrySummary?.retryable_count || 0);
+  const expiredCount = Number(retrySummary?.expired_count || 0);
+  const status = String(reflection?.status || '').toLowerCase();
+  const retryInFlight = ['running', 'queued'].includes(status);
+  const adaptiveComputeReady = Boolean(reflection?.adaptive_compute_ready);
+
+  if (retryableCount > 0) {
+    if (retryInFlight) {
+      return {
+        tone: 'retrying',
+        message: `${retryableCount} previous adapter job${retryableCount === 1 ? '' : 's'} failed; retry is automatic.`,
+      };
+    }
+
+    if (status === 'reflecting') {
+      return {
+        tone: 'pending',
+        message: `${retryableCount} adapter job${retryableCount === 1 ? '' : 's'} failed; automatic retry will resume after reflection drains.`,
+      };
+    }
+
+    if (status === 'ready') {
+      return {
+        tone: 'pending',
+        message: `${retryableCount} adapter job${retryableCount === 1 ? '' : 's'} failed; automatic retry is waiting for the next adapter sweep.`,
+      };
+    }
+
+    return {
+      tone: 'blocked',
+      message: adaptiveComputeReady
+        ? `${retryableCount} adapter job${retryableCount === 1 ? '' : 's'} failed; retry will resume on the next adapter generation tick.`
+        : `${retryableCount} adapter job${retryableCount === 1 ? '' : 's'} failed; retry will resume when adapter compute is ready.`,
+    };
+  }
+
+  if (expiredCount > 0) return null;
+
+  return {
+    tone: retryInFlight ? 'retrying' : 'blocked',
+    message: retryInFlight
+      ? `${failedJobs} previous adapter job${failedJobs === 1 ? '' : 's'} failed; retry is automatic.`
+      : `${failedJobs} adapter job${failedJobs === 1 ? '' : 's'} failed; retry will resume when adapter compute is ready.`,
+  };
+}
+
+function AdaptiveReflectionPanel({
+  reflection,
+  loading,
+  error,
+  formatTimeAgo,
+}: {
+  reflection: AdaptiveReflectionStatus | null;
+  loading: boolean;
+  error: string | null;
+  formatTimeAgo: (dateString: string) => string;
+}) {
+  if (!reflection && !loading && !error) return null;
+
+  const queuedJobs = Number(reflection?.adapter_jobs?.queued || 0);
+  const runningJobs = Number(reflection?.adapter_jobs?.running || 0);
+  const latestJob = reflection?.adapter_jobs?.active || reflection?.adapter_jobs?.latest || null;
+  const latestJobLabel = reflection?.adapter_jobs?.active ? 'Active adapter job' : 'Latest adapter job';
+  const latestSignal = reflection?.recent_signals?.[0] || null;
+  const jobTotal = queuedJobs + runningJobs;
+  const status = reflection?.status || (loading ? 'loading' : 'unknown');
+  const statusIsProblem = status === 'blocked' || status === 'error';
+  const statusIsActive = status === 'running' || status === 'reflecting';
+  const errorIsTransient = Boolean(error && /timed out|abort/i.test(error));
+  const failedJobBanner = getAdaptiveReflectionFailedJobBanner(reflection, formatTimeAgo);
+  const peerLabel = reflection?.adaptive_compute_ready
+    ? (reflection.peer?.hostname || reflection.peer?.peer_id || 'Adapter peer')
+    : 'No adapter peer';
+
+  return (
+    <div className="rounded-xl border border-border bg-card p-3 shadow-sm">
+      <div className="mb-3 flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+            <Brain className="h-3.5 w-3.5" />
+            Adaptive Reflection
+          </div>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Converts chat skill feedback into skill and business-pattern adapters.
+          </p>
+        </div>
+        <span className={cn('shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide', reflectionTone(status))}>
+          {loading && !reflection ? 'Loading' : formatReflectionStatus(status)}
+        </span>
+      </div>
+
+      {error && !errorIsTransient ? (
+        <div className="mb-3 rounded-lg border border-red-200 bg-red-50/70 px-3 py-2 text-xs text-red-700">
+          {error}
+        </div>
+      ) : null}
+
+      {errorIsTransient && !reflection ? (
+        <div className="mb-3 rounded-lg border border-border bg-secondary/20 px-3 py-2 text-xs text-muted-foreground">
+          Adapter status refresh is delayed; retrying automatically.
+        </div>
+      ) : null}
+
+      <div className="grid grid-cols-4 gap-2">
+        <div className="rounded-lg border border-border bg-secondary/20 p-2">
+          <div className="text-sm font-semibold text-foreground">{reflection?.pending_reflections ?? 0}</div>
+          <div className="text-[10px] uppercase text-muted-foreground">Reflect</div>
+        </div>
+        <div className="rounded-lg border border-border bg-secondary/20 p-2">
+          <div className="text-sm font-semibold text-foreground">{reflection?.degraded_skills?.length ?? 0}</div>
+          <div className="text-[10px] uppercase text-muted-foreground">Adapt</div>
+        </div>
+        <div className="rounded-lg border border-border bg-secondary/20 p-2">
+          <div className="text-sm font-semibold text-foreground">{jobTotal}</div>
+          <div className="text-[10px] uppercase text-muted-foreground">Jobs</div>
+        </div>
+        <div className="rounded-lg border border-border bg-secondary/20 p-2">
+          <div className={cn('text-sm font-semibold', reflection?.adaptive_compute_ready ? 'text-emerald-700' : 'text-red-700')}>
+            {reflection?.adaptive_compute_ready ? 'On' : 'Off'}
+          </div>
+          <div className="text-[10px] uppercase text-muted-foreground">Peer</div>
+        </div>
+      </div>
+
+      {reflection?.blocker ? (
+        <div className={cn(
+          'mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs',
+          statusIsProblem
+            ? 'border-red-200 bg-red-50/70 text-red-700'
+            : statusIsActive
+              ? 'border-emerald-200 bg-emerald-50/70 text-emerald-700'
+              : 'border-amber-200 bg-amber-50/70 text-amber-700'
+        )}>
+          {statusIsProblem ? (
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          ) : statusIsActive ? (
+            <RefreshCw className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
+          ) : (
+            <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          )}
+          <span>{reflection.blocker}</span>
+        </div>
+      ) : (
+        <div className="mt-3 flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-700">
+          <CheckCircle className="h-3.5 w-3.5 shrink-0" />
+          <span>Reflection loop is observing live skill feedback.</span>
+        </div>
+      )}
+
+      <div className="mt-3 space-y-2">
+        <div className="flex items-center justify-between gap-3 rounded-lg bg-secondary/20 px-3 py-2">
+          <div className="min-w-0">
+            <div className="text-[10px] uppercase text-muted-foreground">Adapter compute</div>
+            <div className="truncate text-xs font-medium text-foreground">{peerLabel}</div>
+          </div>
+          <div className="text-right text-[10px] text-muted-foreground">
+            {formatPlatformModelMode(reflection?.platform_model_mode)}
+          </div>
+        </div>
+
+        {latestJob ? (
+          <div className="flex items-center justify-between gap-3 rounded-lg bg-secondary/20 px-3 py-2">
+            <div className="min-w-0">
+              <div className="text-[10px] uppercase text-muted-foreground">{latestJobLabel}</div>
+              <div className="truncate text-xs font-medium text-foreground">
+                {latestJob.base_skill_id || latestJob.scope_key || latestJob.scope_type || latestJob.id}
+              </div>
+            </div>
+            <div className="text-right">
+              <div className="text-xs font-semibold text-foreground">{formatReflectionStatus(latestJob.status || 'unknown')}</div>
+              {latestJob.created_at ? (
+                <div className="text-[10px] text-muted-foreground">{formatTimeAgo(latestJob.created_at)}</div>
+              ) : null}
+            </div>
+          </div>
+        ) : latestSignal ? (
+          <div className="flex items-center justify-between gap-3 rounded-lg bg-secondary/20 px-3 py-2">
+            <div className="min-w-0">
+              <div className="text-[10px] uppercase text-muted-foreground">Latest skill signal</div>
+              <div className="truncate text-xs font-medium text-foreground">{latestSignal.skill_id}</div>
+            </div>
+            <div className="text-right">
+              <div className="text-xs font-semibold text-foreground">{formatReflectionStatus(latestSignal.outcome)}</div>
+              {latestSignal.created_at ? (
+                <div className="text-[10px] text-muted-foreground">{formatTimeAgo(latestSignal.created_at)}</div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {(reflection?.degraded_skills || []).slice(0, 2).map((skill) => (
+          <div key={skill.skill_id} className="flex items-center justify-between gap-3 rounded-lg bg-secondary/20 px-3 py-2">
+            <div className="min-w-0">
+              <div className="text-[10px] uppercase text-muted-foreground">Needs adaptation</div>
+              <div className="truncate text-xs font-medium text-foreground">{skill.skill_id}</div>
+            </div>
+            <div className="text-right text-[10px] text-muted-foreground">
+              {(skill.reasons || []).join(', ') || `${Math.round(skill.score * 100)}%`}
+            </div>
+          </div>
+        ))}
+
+        {failedJobBanner ? (
+          <div className={cn(
+            'flex items-start gap-2 rounded-lg border px-3 py-2 text-xs',
+            failedJobBanner.tone === 'retrying'
+              ? 'border-amber-200 bg-amber-50/70 text-amber-700'
+              : failedJobBanner.tone === 'pending'
+                ? 'border-amber-200 bg-amber-50/50 text-amber-700'
+              : 'border-red-200 bg-red-50/70 text-red-700'
+          )}>
+            {failedJobBanner.tone === 'retrying' ? (
+              <RefreshCw className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
+            ) : failedJobBanner.tone === 'pending' ? (
+              <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            )}
+            <span>{failedJobBanner.message}</span>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 export function WorkerStatusPopover({
   isOpen,
   onClose,
@@ -304,6 +679,9 @@ export function WorkerStatusPopover({
   const [bookkeeperStatus, setBookkeeperStatus] = useState<BookkeeperStatus | null>(null);
   const [bookkeeperLoading, setBookkeeperLoading] = useState(true);
   const [bookkeeperError, setBookkeeperError] = useState<string | null>(null);
+  const [adaptiveReflection, setAdaptiveReflection] = useState<AdaptiveReflectionStatus | null>(null);
+  const [adaptiveReflectionLoading, setAdaptiveReflectionLoading] = useState(false);
+  const [adaptiveReflectionError, setAdaptiveReflectionError] = useState<string | null>(null);
   const [engineeringRuntimeSnapshot, setEngineeringRuntimeSnapshot] = useState<EngineeringWorkerSnapshot | null>(
     engineeringSnapshot ?? null
   );
@@ -313,6 +691,17 @@ export function WorkerStatusPopover({
   const [growthActivity, setGrowthActivity] = useState<GrowthWorkerActivityResponse | null>(null);
   const growthStatusInFlightRef = useRef(false);
   const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('overview');
+  const [signalWorkerMode, setSignalWorkerMode] = useState<SignalWorkerMode>('radar');
+  const [playbookWorkerMode, setPlaybookWorkerMode] = useState<PlaybookWorkerMode>('builder');
+  const [contentTopic, setContentTopic] = useState('');
+  const [contentPlatforms, setContentPlatforms] = useState<string[]>(
+    CONTENT_CHAIN_PLATFORM_OPTIONS.map((platform) => platform.id)
+  );
+  const [contentGenerating, setContentGenerating] = useState(false);
+  const [researchQuery, setResearchQuery] = useState('');
+  const [researchIcpContext, setResearchIcpContext] = useState('');
+  const [researchMaxResults, setResearchMaxResults] = useState(50);
+  const [researchGenerating, setResearchGenerating] = useState(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const continuityHydratedRef = useRef<string | null>(null);
   const { alert } = useAppDialog();
@@ -333,7 +722,7 @@ export function WorkerStatusPopover({
     () =>
       ([
         { id: 'overview', label: 'Overview' },
-        { id: 'radar', label: 'Signal', workerKey: 'growth_radar' },
+        { id: 'radar', label: 'Signal' },
         { id: 'simulation', label: 'Market Sim', workerKey: 'market_simulation' },
         { id: 'leads', label: 'Leads' },
         { id: 'playbook', label: 'Playbook' },
@@ -436,6 +825,52 @@ export function WorkerStatusPopover({
     }
     return `${fallback} (${response.status})`;
   };
+
+  const fetchAdaptiveReflectionStatus = async () => {
+    if (!session?.access_token || !activeProfile?.id) {
+      setAdaptiveReflection(null);
+      setAdaptiveReflectionError(null);
+      setAdaptiveReflectionLoading(false);
+      return;
+    }
+
+    setAdaptiveReflectionLoading(true);
+    try {
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetchWithTimeout(
+        `${API_URL}/api/v1/worker/adaptive-reflection/status?business_profile_id=${activeProfile.id}`,
+        session.access_token
+      );
+
+      if (!response.ok) {
+        throw new Error(await parseErrorResponse(response, 'Failed to fetch adaptive reflection status'));
+      }
+
+      const data = await response.json();
+      setAdaptiveReflection(data);
+      setAdaptiveReflectionError(null);
+    } catch (err: any) {
+      setAdaptiveReflection(null);
+      if (err?.name === 'AbortError') {
+        setAdaptiveReflectionError('Adaptive reflection status request timed out');
+      } else {
+        setAdaptiveReflectionError(err instanceof Error ? err.message : 'Unknown error');
+      }
+    } finally {
+      setAdaptiveReflectionLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isEngineeringOps || isGrowthOps) return;
+    if (!isOpen || !session?.access_token || !activeProfile?.id) {
+      return;
+    }
+
+    fetchAdaptiveReflectionStatus();
+    const interval = setInterval(fetchAdaptiveReflectionStatus, 30000);
+    return () => clearInterval(interval);
+  }, [activeProfile?.id, isEngineeringOps, isGrowthOps, isOpen, session?.access_token]);
 
   useEffect(() => {
     if (!isEngineeringOps) return;
@@ -546,8 +981,13 @@ export function WorkerStatusPopover({
 
       const data = await response.json();
       setStatus(data);
+      if (data?.adaptive_reflection) {
+        setAdaptiveReflection(data.adaptive_reflection);
+        setAdaptiveReflectionError(null);
+      }
       setError(null);
     } catch (err: any) {
+      setAdaptiveReflection(null);
       if (err?.name === 'AbortError') {
         setError('Worker status request timed out');
       } else {
@@ -657,6 +1097,93 @@ export function WorkerStatusPopover({
     } finally {
       growthStatusInFlightRef.current = false;
       if (isManualRefresh) setRefreshing(false);
+    }
+  };
+
+  const toggleContentPlatform = (platformId: string) => {
+    setContentPlatforms((current) => (
+      current.includes(platformId)
+        ? current.filter((platform) => platform !== platformId)
+        : [...current, platformId]
+    ));
+  };
+
+  const generateContentChain = async () => {
+    const topic = contentTopic.trim();
+    if (!activeProfile?.id) {
+      void alert({
+        title: 'Content chain unavailable',
+        message: 'Select a business profile before dispatching the Growth Worker.',
+      });
+      return;
+    }
+    if (!topic || contentPlatforms.length === 0) {
+      void alert({
+        title: 'Content chain needs a brief',
+        message: 'Add a topic and choose at least one platform.',
+      });
+      return;
+    }
+
+    setContentGenerating(true);
+    try {
+      await contentChainApi.generate(
+        {
+          topic,
+          platforms: contentPlatforms,
+          artifactName: `${topic} - Content Chain`,
+          simulate: true,
+        },
+        { businessProfileId: activeProfile.id }
+      );
+      await fetchGrowthStatus(true);
+    } catch (err) {
+      void alert({
+        title: 'Content chain dispatch failed',
+        message: err instanceof Error ? err.message : 'Failed to queue the Content Skill Graph worker.',
+      });
+    } finally {
+      setContentGenerating(false);
+    }
+  };
+
+  const generateGrowthResearch = async () => {
+    const query = researchQuery.trim();
+    if (!activeProfile?.id) {
+      void alert({
+        title: 'Research unavailable',
+        message: 'Select a business profile before dispatching the Growth Worker.',
+      });
+      return;
+    }
+    if (!query) {
+      void alert({
+        title: 'Research needs a brief',
+        message: 'Add a company research brief or target market.',
+      });
+      return;
+    }
+
+    setResearchGenerating(true);
+    try {
+      await growthResearchApi.run(
+        {
+          query,
+          icpContext: researchIcpContext.trim() || undefined,
+          maxResults: researchMaxResults,
+          artifactName: `${query} - Research`,
+          useBrowser: true,
+        },
+        { businessProfileId: activeProfile.id }
+      );
+      await fetchGrowthStatus(true);
+    } catch (err) {
+      void alert({
+        title: 'Research dispatch failed',
+        message: err instanceof Error ? err.message : 'Failed to queue the Research worker.',
+      });
+    } finally {
+      setResearchGenerating(false);
     }
   };
 
@@ -1273,7 +1800,87 @@ export function WorkerStatusPopover({
                   data-testid="growth-worker-scroll-area"
                   className="h-full min-h-0 overflow-y-auto overflow-x-hidden bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card"
                 >
-                  <DemandRadar compact />
+                  <div className="mb-3 rounded-lg border border-border bg-card p-3">
+                    <label className="block">
+                      <span className="mb-1 block text-xs font-medium text-muted-foreground">Signal worker</span>
+                      <select
+                        value={signalWorkerMode}
+                        onChange={(event) => setSignalWorkerMode(event.target.value as SignalWorkerMode)}
+                        className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary"
+                      >
+                        <option value="radar">Demand Radar</option>
+                        <option value="research">Research</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {signalWorkerMode === 'radar' ? <DemandRadar compact /> : null}
+
+                  {signalWorkerMode === 'research' ? (
+                    <div className="space-y-3 rounded-lg border border-border bg-card p-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                            <Search className="h-4 w-4 text-primary" />
+                            <span>Research</span>
+                          </div>
+                          <div className="mt-1 text-xs text-muted-foreground">
+                            Company research, ICP scoring, grid, and HTML report
+                          </div>
+                        </div>
+                        <span className="rounded-full bg-secondary px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                          signal
+                        </span>
+                      </div>
+
+                      <label className="block">
+                        <span className="mb-1 block text-xs font-medium text-muted-foreground">Research brief</span>
+                        <textarea
+                          value={researchQuery}
+                          onChange={(event) => setResearchQuery(event.target.value)}
+                          placeholder="Describe the target market or companies to research"
+                          rows={3}
+                          className="w-full resize-none rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary"
+                        />
+                      </label>
+
+                      <label className="block">
+                        <span className="mb-1 block text-xs font-medium text-muted-foreground">ICP context</span>
+                        <textarea
+                          value={researchIcpContext}
+                          onChange={(event) => setResearchIcpContext(event.target.value)}
+                          placeholder="Add ICP criteria for scoring fit"
+                          rows={3}
+                          className="w-full resize-none rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary"
+                        />
+                      </label>
+
+                      <label className="block">
+                        <span className="mb-1 block text-xs font-medium text-muted-foreground">Max results</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={50}
+                          value={researchMaxResults}
+                          onChange={(event) => {
+                            const next = Number.parseInt(event.target.value, 10);
+                            setResearchMaxResults(Number.isFinite(next) ? Math.max(1, Math.min(50, next)) : 10);
+                          }}
+                          className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary"
+                        />
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={generateGrowthResearch}
+                        disabled={researchGenerating || researchQuery.trim().length === 0}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {researchGenerating ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+                        Run Research
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -1300,7 +1907,84 @@ export function WorkerStatusPopover({
                   data-testid="growth-worker-scroll-area"
                   className="h-full min-h-0 overflow-y-auto overflow-x-hidden bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card"
                 >
-                  <PlaybookBuilder compact />
+                  <div className="mb-3 rounded-lg border border-border bg-card p-3">
+                    <label className="block">
+                      <span className="mb-1 block text-xs font-medium text-muted-foreground">Playbook worker</span>
+                      <select
+                        value={playbookWorkerMode}
+                        onChange={(event) => setPlaybookWorkerMode(event.target.value as PlaybookWorkerMode)}
+                        className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary"
+                      >
+                        <option value="builder">Playbook Builder</option>
+                        <option value="content">Content Engine Generator</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {playbookWorkerMode === 'builder' ? <PlaybookBuilder compact inlineGenerate /> : null}
+
+                  {playbookWorkerMode === 'content' ? (
+                    <div className="space-y-3 rounded-lg border border-border bg-card p-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                            <FileText className="h-4 w-4 text-primary" />
+                            <span>Content Engine Generator</span>
+                          </div>
+                          <div className="mt-1 text-xs text-muted-foreground">Content Skill Graph artifact worker</div>
+                        </div>
+                        <span className="rounded-full bg-secondary px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                          playbook
+                        </span>
+                      </div>
+
+                      <label className="block">
+                        <span className="mb-1 block text-xs font-medium text-muted-foreground">Topic</span>
+                        <textarea
+                          value={contentTopic}
+                          onChange={(event) => setContentTopic(event.target.value)}
+                          placeholder="Describe the content thesis or source idea"
+                          rows={3}
+                          className="w-full resize-none rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary"
+                        />
+                      </label>
+
+                      <div className="space-y-2">
+                        <div className="text-xs font-medium text-muted-foreground">Platforms</div>
+                        <div className="grid grid-cols-2 gap-2">
+                          {CONTENT_CHAIN_PLATFORM_OPTIONS.map((platform) => {
+                            const checked = contentPlatforms.includes(platform.id);
+                            return (
+                              <button
+                                key={platform.id}
+                                type="button"
+                                onClick={() => toggleContentPlatform(platform.id)}
+                                className={cn(
+                                  'flex items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition-colors',
+                                  checked
+                                    ? 'border-primary/40 bg-primary/10 text-foreground'
+                                    : 'border-border bg-background text-muted-foreground hover:bg-secondary/50 hover:text-foreground'
+                                )}
+                              >
+                                <span>{platform.label}</span>
+                                {checked ? <CheckCircle className="h-3.5 w-3.5 text-primary" /> : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={generateContentChain}
+                        disabled={contentGenerating || contentTopic.trim().length === 0 || contentPlatforms.length === 0}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {contentGenerating ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Zap className="h-4 w-4" />}
+                        Generate chain
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -1334,6 +2018,9 @@ export function WorkerStatusPopover({
       : status?.orchestrator === 'legacy'
         ? 'Legacy Worker'
         : 'Worker';
+  const adapterRunState = String(adaptiveReflection?.status || '').toLowerCase();
+  const adapterActive = adapterRunState === 'running' || adapterRunState === 'queued' || adapterRunState === 'reflecting';
+  const adapterBlocked = adapterRunState === 'blocked' || adapterRunState === 'error';
   const hasLiveView = Boolean(
     status?.live_view_enabled &&
     status?.novnc_url &&
@@ -1374,6 +2061,8 @@ export function WorkerStatusPopover({
                     )
 	                  : activeTab === 'research'
 	                    ? (isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400")
+                      : activeTab === 'adapter'
+                        ? (adapterActive ? "bg-green-500 animate-pulse" : adapterBlocked ? "bg-red-500" : "bg-gray-400")
 	                    : (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
 	              )} />
 		              <span className="text-sm font-semibold text-foreground">Finance Worker</span>
@@ -1387,6 +2076,8 @@ export function WorkerStatusPopover({
                     } else if (activeTab === 'research') {
                       setLoading(true);
                       fetchStatus(true);
+                    } else if (activeTab === 'adapter') {
+                      fetchAdaptiveReflectionStatus();
                     } else {
                       setBookkeeperLoading(true);
                       fetchBookkeeperStatus(true);
@@ -1431,6 +2122,17 @@ export function WorkerStatusPopover({
 	            >
 	              Research
 	            </button>
+              <button
+                onClick={() => setActiveTab('adapter')}
+                className={cn(
+                  "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
+                  activeTab === 'adapter'
+                    ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
+                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
+                )}
+              >
+                Adapter
+              </button>
 	            <button
 	              onClick={() => setActiveTab('bookkeeper')}
 	              className={cn(
@@ -2021,6 +2723,21 @@ export function WorkerStatusPopover({
           </>
         )}
 
+        {/* Adapter Tab Content */}
+        {activeTab === 'adapter' && (
+          <div className="max-h-[70vh] overflow-y-auto p-4">
+            <AdaptiveReflectionPanel
+              reflection={adaptiveReflection}
+              loading={adaptiveReflectionLoading}
+              error={adaptiveReflectionError}
+              formatTimeAgo={formatTimeAgo}
+            />
+            <div className="mt-3 border-t border-border px-1 pt-3 text-center text-[11px] text-muted-foreground">
+              Adapter turns live chat feedback, corrections, and failed skill outcomes into adapter generation work.
+            </div>
+          </div>
+        )}
+
             {/* Bookkeeper Tab Content */}
 	        {activeTab === 'bookkeeper' && (
 	          <>
@@ -2212,6 +2929,8 @@ export function WorkerStatusPopover({
               ? 'Ingestion prepares finance inputs before research'
               : activeTab === 'research'
               ? 'Research improves confidence | Human review required for approval'
+              : activeTab === 'adapter'
+              ? 'Adapter learns from skill feedback and generates local adapter work'
               : 'Bookkeeper syncs verified tasks to your systems automatically'}
           </span>
 	        </div>
@@ -2296,18 +3015,21 @@ export function LiveButton({
           );
         }
 
-        let researchActive = false;
-        if (researchRes.status === 'fulfilled' && researchRes.value.ok) {
-          const data = await researchRes.value.json();
-          // Be conservative: counts are primary, but fall back to presence signals so
-          // the Live indicator stays correct even if backend counters drift.
-          researchActive = Boolean(
+	        let researchActive = false;
+        let adapterActive = false;
+	        if (researchRes.status === 'fulfilled' && researchRes.value.ok) {
+	          const data = await researchRes.value.json();
+	          // Be conservative: counts are primary, but fall back to presence signals so
+	          // the Live indicator stays correct even if backend counters drift.
+	          researchActive = Boolean(
             (data?.tasks_executing ?? 0) > 0 ||
             (data?.tasks_queued ?? 0) > 0 ||
-            Boolean(data?.currently_executing) ||
-            (data?.queued_tasks?.length ?? 0) > 0
-          );
-        }
+	            Boolean(data?.currently_executing) ||
+	            (data?.queued_tasks?.length ?? 0) > 0
+	          );
+          const adapterStatus = String(data?.adaptive_reflection?.status || '').toLowerCase();
+          adapterActive = adapterStatus === 'running' || adapterStatus === 'queued' || adapterStatus === 'reflecting';
+	        }
 
         let bookkeeperActive = false;
         if (bookkeeperRes.status === 'fulfilled' && bookkeeperRes.value.ok) {
@@ -2330,7 +3052,7 @@ export function LiveButton({
           }
         }
 
-        setHasActivity(ingestionActive || researchActive || bookkeeperActive || growthActive);
+	        setHasActivity(ingestionActive || researchActive || adapterActive || bookkeeperActive || growthActive);
       } catch (e) {
         // Ignore errors
       } finally {

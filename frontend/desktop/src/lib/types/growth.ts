@@ -44,7 +44,9 @@ export type ArtifactType =
   | 'email_sequence'
   | 'landing_page'
   | 'objection_handler'
-  | 'onboarding_guide';
+  | 'onboarding_guide'
+  | 'content_chain'
+  | 'company_research';
 
 export type ArtifactStatus = 'draft' | 'review' | 'published' | 'archived';
 

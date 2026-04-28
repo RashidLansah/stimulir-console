@@ -134,7 +134,7 @@ _FALLBACK_BLOCKS: dict[str, str] = {
     "artifact_contract": (
         "Artifact rules:\n"
         "- Wrap artifacts in <antArtifact identifier=\"...\" type=\"...\" title=\"...\">...</antArtifact> tags\n"
-        "- Supported types: text/markdown, text/html, image/svg+xml, application/vnd.stimulir.widget+html, application/vnd.stimulir.widget+svg, application/vnd.ant.mermaid, application/vnd.ant.react, application/vnd.stimulir.finance+json, application/vnd.stimulir.grid+json\n"
+        "- Supported types: text/markdown, text/html, image/svg+xml, application/vnd.stimulir.widget+html, application/vnd.stimulir.widget+svg, application/vnd.ant.mermaid, application/vnd.ant.react, application/vnd.stimulir.finance+json, application/vnd.stimulir.grid+json, application/vnd.stimulir.workbook+json\n"
         "- Artifact content MUST NOT leak into the conversational response\n"
         "- Write a brief chat narrative before the artifact — add your interpretation, not just a summary\n"
         "- Never mix prose paragraphs with artifact content in the same block\n"

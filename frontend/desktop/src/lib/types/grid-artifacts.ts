@@ -99,6 +99,7 @@ export interface GridArtifactCellMeta {
 export interface GridArtifactSheet {
   id?: string;
   name?: string;
+  title?: string;
   columns?: GridArtifactColumn[];
   values?: unknown[][];
   rows?: Array<{ id?: string; cells?: unknown[] } | Record<string, unknown>>;
@@ -175,6 +176,11 @@ export interface GridDisplayRow {
   cells: GridDisplayCell[];
 }
 
+export interface GridDisplaySheet {
+  id: string;
+  name: string;
+}
+
 export interface GridDisplayModel {
   title: string;
   gridId: string;
@@ -184,6 +190,8 @@ export interface GridDisplayModel {
   capabilities: GridArtifactCapabilities;
   columns: GridDisplayColumn[];
   rows: GridDisplayRow[];
+  sheets?: GridDisplaySheet[];
+  activeSheetId?: string;
   activeSheetName?: string;
   deltaCount: number;
 }
@@ -749,6 +757,58 @@ export function normalizeGridArtifactEnvelope(raw: Record<string, unknown>): Nor
   return normalized;
 }
 
+function normalizedGridLooksLikeFinancialModel(envelope: NormalizedGridArtifactEnvelope): boolean {
+  const model = envelope.model;
+  const modelText =
+    model.kind === 'sheet'
+      ? [
+          model.title,
+          model.subtitle,
+          ...model.sheets.map((sheet) => sheet.name),
+        ]
+      : [];
+  const signature = [
+    envelope.title,
+    envelope.grid_id,
+    ...modelText,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  return /\b(financial\s+model|three[-\s]?statement|pro\s*forma|scenario\s+model|forecast\s+model|projection\s+model)\b/.test(
+    signature
+  );
+}
+
+function sheetHasCrossSheetFormula(sheet: NormalizedGridArtifactSheet): boolean {
+  const metaHasFormula = Object.values(sheet.cell_meta).some(
+    (meta) => typeof meta.formula === 'string' && meta.formula.includes('!')
+  );
+  if (metaHasFormula) return true;
+
+  return sheet.rows.some((row) =>
+    row.cells.some((cell) => {
+      const obj = asObject(cell);
+      return typeof obj?.formula === 'string' && obj.formula.includes('!');
+    })
+  );
+}
+
+export function getGridArtifactWorkbookIssue(envelope: NormalizedGridArtifactEnvelope | null): string | null {
+  if (!envelope || !normalizedGridLooksLikeFinancialModel(envelope)) return null;
+  if (envelope.model.kind !== 'sheet') {
+    return 'Financial models need workbook sheets, not a flat grid.';
+  }
+  if (envelope.model.sheets.length < 2) {
+    return 'Financial models need multiple workbook sheets.';
+  }
+  if (!envelope.model.sheets.some(sheetHasCrossSheetFormula)) {
+    return 'Financial models need cross-sheet formulas.';
+  }
+  return null;
+}
+
 function normalizeColumn(
   raw: GridArtifactColumn,
   index: number,
@@ -886,13 +946,14 @@ function normalizedSheetCellMeta(
 function normalizeSheetModel(
   model: GridArtifactSheetModel,
   envelope: GridArtifactEnvelope
-): Pick<GridDisplayModel, 'columns' | 'rows' | 'activeSheetName'> {
+): Pick<GridDisplayModel, 'columns' | 'rows' | 'sheets' | 'activeSheetId' | 'activeSheetName'> {
   const activeSheetId = asString(envelope.state?.active_sheet);
   const fallbackSheet =
     Array.isArray(model.columns) || Array.isArray(model.rows) || Array.isArray(model.values)
       ? {
           id: asString(model.title) || asString(model.name) || 'sheet-1',
           name: asString(model.title) || asString(model.name) || 'Sheet 1',
+          title: asString(model.title),
           columns: model.columns,
           rows: model.rows as GridArtifactSheet['rows'],
           values: model.values,
@@ -907,13 +968,24 @@ function normalizeSheetModel(
       : null;
   const detailSheets = Array.isArray(model.detail_sections) && model.detail_sections.length > 0 ? model.detail_sections : [];
   const availableSheets = explicitSheets || (fallbackSheet ? [fallbackSheet, ...detailSheets] : detailSheets);
+  const sheetItems = availableSheets
+    .map((candidate, index) => {
+      const name = asString(candidate.name) || asString(candidate.title) || asString(candidate.id) || `Sheet ${index + 1}`;
+      return {
+        id: asString(candidate.id) || name,
+        name,
+      };
+    })
+    .filter((sheetItem) => sheetItem.id && sheetItem.name);
   const sheet = activeSheetId
     ? availableSheets.find((candidate) => asString(candidate.id) === activeSheetId || asString(candidate.name) === activeSheetId) ||
       availableSheets[0]
     : availableSheets[0];
   if (!sheet) {
-    return { columns: [], rows: [] };
+    return { columns: [], rows: [], sheets: sheetItems };
   }
+  const sheetName = asString(sheet.name) || asString(sheet.title) || asString(sheet.id);
+  const sheetId = asString(sheet.id) || sheetName;
 
   const defaults = {
     width: envelope.view?.default_column_width,
@@ -941,12 +1013,14 @@ function normalizeSheetModel(
         })
       : [];
   if (!Array.isArray(sheet.columns) || sheet.columns.length === 0) {
-    return { activeSheetName: asString(sheet.name) || asString(sheet.id), columns: [], rows: [] };
+    return { activeSheetId: sheetId, activeSheetName: sheetName, sheets: sheetItems, columns: [], rows: [] };
   }
   const columns = sheet.columns.map((column, index) => normalizeColumn(column, index, defaults));
 
   return {
-    activeSheetName: asString(sheet.name) || asString(sheet.id),
+    activeSheetId: sheetId,
+    activeSheetName: sheetName,
+    sheets: sheetItems,
     columns,
     rows: rawRows.map((row, rowIndex) => {
       const sourceRow = sheet.rows?.[rowIndex];
@@ -1223,13 +1297,17 @@ export function parseGridArtifactContent(content: string): NormalizedGridArtifac
 function buildNormalizedSheetDisplayModel(
   model: NormalizedGridArtifactSheetModel,
   envelope: NormalizedGridArtifactEnvelope
-): Pick<GridDisplayModel, 'columns' | 'rows' | 'activeSheetName'> {
+): Pick<GridDisplayModel, 'columns' | 'rows' | 'sheets' | 'activeSheetId' | 'activeSheetName'> {
   const activeSheetId = asString(envelope.state.active_sheet);
+  const sheetItems = model.sheets.map((sheet) => ({
+    id: sheet.id,
+    name: sheet.name,
+  }));
   const sheet = activeSheetId
     ? model.sheets.find((candidate) => candidate.id === activeSheetId || candidate.name === activeSheetId) ||
       model.sheets[0]
     : model.sheets[0];
-  if (!sheet) return { columns: [], rows: [] };
+  if (!sheet) return { columns: [], rows: [], sheets: sheetItems };
 
   const defaults = {
     width: envelope.view.default_column_width,
@@ -1239,7 +1317,9 @@ function buildNormalizedSheetDisplayModel(
   const columns = sheet.columns.map((column, index) => normalizeColumn(column, index, defaults));
 
   return {
+    activeSheetId: sheet.id,
     activeSheetName: sheet.name,
+    sheets: sheetItems,
     columns,
     rows: sheet.rows.map((row, rowIndex) => {
       const rowId = row.id || `${envelope.grid_id || 'grid'}:sheet-row:${rowIndex + 1}`;

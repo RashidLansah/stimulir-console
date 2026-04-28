@@ -169,6 +169,7 @@ interface ChatMessageProps {
   isBrowserMode?: boolean;
   onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
   onSendPrompt?: (prompt: string) => void;
+  onExtAppCardsChange?: (cards: RuntimeExtAppCard[]) => void;
 }
 
 export function ChatMessage({
@@ -184,9 +185,11 @@ export function ChatMessage({
   isBrowserMode = false,
   onOpenArtifact,
   onSendPrompt,
+  onExtAppCardsChange,
   extAppCards = [],
 }: ChatMessageProps) {
   const [copied, setCopied] = useState(false);
+  const [isUserContentExpanded, setIsUserContentExpanded] = useState(false);
   const toolHasCards = (tool: ToolCall): boolean => {
     if (!tool.output || typeof tool.output !== 'object') return false;
     const out = tool.output as Record<string, any>;
@@ -205,12 +208,28 @@ export function ChatMessage({
     }
     return toolId;
   };
+  const inlineCardsFromToolOutput = (output: unknown, invocationId: string): RuntimeExtAppCard[] => {
+    if (!output || typeof output !== 'object') return [];
+    const record = output as Record<string, unknown>;
+    const rawCards = Array.isArray(record._extAppCards)
+      ? record._extAppCards
+      : Array.isArray(record.cards)
+        ? record.cards
+        : [];
+    return rawCards
+      .filter((card): card is Record<string, unknown> => Boolean(card && typeof card === 'object'))
+      .map((card) => ({
+        ...card,
+        invocationId: String(card.invocationId || invocationId).trim() || invocationId,
+      } as RuntimeExtAppCard));
+  };
   const getToolCards = (tool: ToolCall): RuntimeExtAppCard[] => {
     const invocationId = resolveToolInvocationId(tool);
     if (!invocationId) return [];
-    return extAppCards.filter(
+    const externalCards = extAppCards.filter(
       (card) => card.invocationId === invocationId || String(tool.id || '').includes(card.invocationId),
     );
+    return externalCards.length > 0 ? externalCards : inlineCardsFromToolOutput(tool.output, invocationId);
   };
   // Auto-expand tool calls that have ext-app cards
   const [expandedTools, setExpandedTools] = useState<Set<string>>(() => {
@@ -257,8 +276,22 @@ export function ChatMessage({
     // Fallback card for artifact streams that start before artifact markup is emitted.
     return [{ identifier: 'generated-artifact', title: 'Generated artifact', type: 'text/markdown', content: '' }];
   }, [isAssistant, isStreaming, message.activity, message.content]);
+  const getInlineArtifactTypeLabel = (artifact: ParsedArtifactPayload): string | null => {
+    const type = String(artifact.type || '').trim();
+    if (!type) return null;
+    const content = String(artifact.content || '').trim();
+    if (isStreaming && !content) return null;
+    return type;
+  };
   const rawContent = message.content === 'undefined' || message.content === 'null' ? '' : (message.content || '');
   const visibleContent = isAssistant ? stripArtifactMarkupFromText(rawContent) : rawContent;
+  const userContentLineCount = useMemo(() => String(rawContent || '').split(/\r\n|\r|\n/).length, [rawContent]);
+  const shouldCollapseUserContent =
+    isUser &&
+    !isStreaming &&
+    Boolean(String(rawContent || '').trim()) &&
+    (String(rawContent || '').length > 520 || userContentLineCount > 8);
+  const userContentCollapsed = shouldCollapseUserContent && !isUserContentExpanded;
   const normalizedContentParts = useMemo(() => normalizeMessageContentParts(message), [message]);
   const hasInterleavedToolCalls = Boolean(
     normalizedContentParts.some((part) => part.type === 'tool_call')
@@ -305,6 +338,10 @@ export function ChatMessage({
     if (startMs === null) return null;
     return Math.max(0, Math.floor((nowMs - startMs) / 1000));
   }, [message.thinkingStartedAt, nowMs]);
+
+  useEffect(() => {
+    setIsUserContentExpanded(false);
+  }, [message.id, rawContent]);
 
   const visibleReasoningDurationSeconds = useMemo(() => {
     if (isStreaming) {
@@ -472,14 +509,23 @@ export function ChatMessage({
             />
           )}
 
-          {/* Message content — interleaved text + inline HTML widgets */}
-          {normalizedContentParts.length > 0 ? (
+          <div
+            className={cn(
+              'relative',
+              userContentCollapsed && 'max-h-32 overflow-hidden rounded-b-lg'
+            )}
+          >
+            {/* Message content — interleaved text + inline HTML widgets */}
+            {normalizedContentParts.length > 0 ? (
             /* ── Interleaved content parts (DenchClaw-quality rendering) ─── */
             <ContentParts
               parts={normalizedContentParts}
               onSendPrompt={onSendPrompt}
               extAppCards={extAppCards}
+              onExtAppCardsChange={onExtAppCardsChange}
+              onOpenArtifact={onOpenArtifact}
               reasoningDurationSeconds={visibleReasoningDurationSeconds}
+              preserveTextFormatting={isUser}
             />
           ) : hasTypedChunks ? (
             /* ── Primary path: typed chunks from StreamChunker ─────── */
@@ -527,6 +573,21 @@ export function ChatMessage({
                 <p className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">{artifactOnlyNotice}</p>
               ) : null}
             </div>
+            )}
+            {userContentCollapsed && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-[hsl(var(--chat-bg-user,0_0%_100%))] to-transparent" />
+            )}
+          </div>
+
+          {shouldCollapseUserContent && (
+            <button
+              type="button"
+              aria-expanded={isUserContentExpanded}
+              onClick={() => setIsUserContentExpanded((expanded) => !expanded)}
+              className="text-xs font-medium text-[hsl(var(--chat-muted,30_10%_55%))] transition-colors hover:text-foreground"
+            >
+              {isUserContentExpanded ? 'Show less' : 'Show more'}
+            </button>
           )}
 
           {/* Transient activity tracks live cursor/progress below response body */}
@@ -559,9 +620,11 @@ export function ChatMessage({
                     <p className="truncate text-sm font-semibold text-foreground">
                       {artifact.title || artifact.identifier || 'Generated artifact'}
                     </p>
-                    <p className="truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">
-                      {artifact.type || 'text/markdown'}
-                    </p>
+                    {getInlineArtifactTypeLabel(artifact) ? (
+                      <p className="truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">
+                        {getInlineArtifactTypeLabel(artifact)}
+                      </p>
+                    ) : null}
                   </div>
                   <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))] opacity-0 transition-all group-hover/artifact:opacity-100">
                     <ExternalLink className="h-3.5 w-3.5" />
@@ -583,6 +646,8 @@ export function ChatMessage({
                     expanded={expandedTools.has(tool.id) || toolHasCards(tool) || cards.length > 0}
                     onToggle={() => toggleToolExpanded(tool.id)}
                     inlineCards={cards.length > 0 ? cards : undefined}
+                    onExtAppCardsChange={onExtAppCardsChange}
+                    onOpenArtifact={onOpenArtifact}
                   />
                 );
               })}
@@ -967,11 +1032,15 @@ function ToolCallDisplay({
   expanded,
   onToggle,
   inlineCards,
+  onExtAppCardsChange,
+  onOpenArtifact,
 }: {
   tool: ToolCall;
   expanded: boolean;
   onToggle: () => void;
   inlineCards?: RuntimeExtAppCard[];
+  onExtAppCardsChange?: (cards: RuntimeExtAppCard[]) => void;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
 }) {
   const hasInlineCards = Array.isArray(inlineCards) && inlineCards.length > 0;
   const isRunning = tool.status === 'running';
@@ -1011,7 +1080,7 @@ function ToolCallDisplay({
 
       {expanded && hasInlineCards ? (
         <div className="p-2">
-          <ExtAppCardHost cards={inlineCards!} />
+          <ExtAppCardHost cards={inlineCards!} onCardsChange={onExtAppCardsChange} onOpenArtifact={onOpenArtifact} />
         </div>
       ) : expanded ? (
         <div className="p-3.5 space-y-2 text-xs">

@@ -1,14 +1,368 @@
 import pytest
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from app.api.v1 import growth
 from app.models.growth import GrowthTaskStatus, GrowthTaskType
+from app.services.growth_worker_executor import (
+    COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS,
+    CONTENT_CHAIN_RUNNING_TIMEOUT_SECONDS,
+    GrowthWorkerExecutor,
+    RUNNING_TIMEOUT_SECONDS,
+)
 
 
 def _scoped_user():
     return {"id": "test", "business_profile_id": "11111111-1111-1111-1111-111111111111"}
+
+
+def test_growth_worker_runtime_card_promotes_completed_content_chain_to_artifact_card():
+    task_id = uuid4()
+    artifact_id = uuid4()
+    task = SimpleNamespace(
+        id=task_id,
+        status=GrowthTaskStatus.COMPLETED.value,
+        task_type=GrowthTaskType.ARTIFACT_GENERATION.value,
+        platform="multi_platform",
+        prompt_name="content_skill_graph_chain",
+        config={
+            "skill_id": "growth.content_chain.v1",
+            "topic": "Adaptive intelligence is anti scaling law",
+            "platforms": ["x", "linkedin", "newsletter"],
+        },
+        result={
+            "artifact_id": str(artifact_id),
+            "summary": "Three platform-native drafts are ready.",
+        },
+        artifact_id=artifact_id,
+        signals_captured=0,
+        attempt_count=1,
+        max_attempts=2,
+        last_error=None,
+    )
+    artifact = SimpleNamespace(
+        id=artifact_id,
+        name="Adaptive intelligence - Content Chain",
+        artifact_type="content_chain",
+        content={
+            "skill_id": "growth.content_chain.v1",
+            "topic": "Adaptive intelligence is anti scaling law",
+            "summary": "Three platform-native drafts are ready.",
+            "platforms": ["x", "linkedin", "newsletter"],
+            "markdown_artifact": {
+                "identifier": f"growth-content-chain-{artifact_id}",
+                "title": "Adaptive intelligence - Content Chain",
+                "type": "text/markdown",
+                "content": "# stale broken markdown\n",
+            },
+            "platform_outputs": [
+                {
+                    "platform": "x",
+                    "title": "Scaling is not the whole game",
+                    "format": "thread",
+                    "body": "```\ninner block\n```",
+                },
+                {"platform": "linkedin", "title": "The end of compute-only thinking", "format": "post"},
+                {"platform": "newsletter", "title": "Why adaptability beats scale", "format": "newsletter"},
+            ],
+        },
+    )
+
+    card = growth._growth_worker_runtime_card(task, artifact=artifact)
+
+    assert card["type"] == "growth_content_chain"
+    assert card["status"] == "complete"
+    assert card["payload"]["artifactId"] == str(artifact_id)
+    assert card["payload"]["artifactType"] == "content_chain"
+    assert card["payload"]["platforms"] == ["x", "linkedin", "newsletter"]
+    assert card["payload"]["markdownArtifact"]["type"] == "text/markdown"
+    assert card["payload"]["markdownArtifact"]["identifier"] == f"growth-content-chain-{artifact_id}"
+    assert "Scaling is not the whole game" in card["payload"]["markdownArtifact"]["content"]
+    assert "stale broken markdown" not in card["payload"]["markdownArtifact"]["content"]
+    assert "````\n```\ninner block\n```\n````" in card["payload"]["markdownArtifact"]["content"]
+    assert card["sections"][1]["items"][2]["label"] == "Newsletter"
+
+
+def test_growth_worker_runtime_card_promotes_completed_company_research_to_artifact_card():
+    task_id = uuid4()
+    artifact_id = uuid4()
+    task = SimpleNamespace(
+        id=task_id,
+        status=GrowthTaskStatus.COMPLETED.value,
+        task_type=GrowthTaskType.COMPANY_RESEARCH.value,
+        platform="signal",
+        prompt_name="growth_research",
+        config={
+            "skill_id": "company_research",
+            "query": "AI finance operations companies",
+        },
+        result={
+            "artifact_id": str(artifact_id),
+            "row_count": 1,
+            "summary": "Researched 1 company.",
+        },
+        artifact_id=artifact_id,
+        signals_captured=0,
+        attempt_count=1,
+        max_attempts=2,
+        last_error=None,
+    )
+    artifact = SimpleNamespace(
+        id=artifact_id,
+        name="AI finance operations companies - Research",
+        artifact_type="company_research",
+        content={
+            "skill_id": "company_research",
+            "query": "AI finance operations companies",
+            "summary": "Researched 1 company.",
+            "row_count": 1,
+            "companies": [
+                {
+                    "company_name": "Acme AI",
+                    "website": "https://acme.example",
+                    "product_description": "AI workflow automation for finance teams",
+                    "industry": "B2B SaaS",
+                    "target_audience": "Finance operators",
+                    "key_features": ["Month-end close", "Workflow routing"],
+                    "icp_fit_score": 88,
+                    "icp_fit_reasoning": "Strong finance workflow match.",
+                }
+            ],
+        },
+    )
+
+    card = growth._growth_worker_runtime_card(task, artifact=artifact)
+
+    assert card["type"] == "growth_research"
+    assert card["status"] == "complete"
+    assert card["subtitle"] == "Signal · Research"
+    assert card["payload"]["artifactId"] == str(artifact_id)
+    assert card["payload"]["artifactType"] == "company_research"
+    assert card["payload"]["rowCount"] == 1
+    assert card["payload"]["gridArtifact"]["type"] == "application/vnd.stimulir.grid+json"
+    assert card["payload"]["gridArtifact"]["identifier"] == f"growth-company-research-grid-{task_id}"
+    assert card["payload"]["artifactPayload"]["type"] == "text/html"
+    assert card["payload"]["artifactPayload"]["identifier"] == f"growth-company-research-html-{task_id}"
+    assert card["payload"]["topCompanies"][0]["companyName"] == "Acme AI"
+
+
+def test_growth_worker_runtime_card_exposes_pending_company_research_artifacts():
+    task_id = uuid4()
+    task = SimpleNamespace(
+        id=task_id,
+        status=GrowthTaskStatus.RUNNING.value,
+        task_type=GrowthTaskType.COMPANY_RESEARCH.value,
+        platform="signal",
+        prompt_name="growth_research",
+        config={
+            "skill_id": "company_research",
+            "query": "AI finance operations companies",
+            "artifact_name": "AI Finance Research",
+        },
+        result={
+            "progress": {
+                "phase": "researching",
+                "status_text": "Researching target companies",
+                "result_count": 3,
+                "total_count": 50,
+            }
+        },
+        artifact_id=None,
+        signals_captured=0,
+        attempt_count=1,
+        max_attempts=2,
+        last_error=None,
+    )
+
+    card = growth._growth_worker_runtime_card(task)
+
+    assert card["type"] == "worker_dispatch_progress"
+    assert card["status"] == "in_progress"
+    assert card["payload"]["workerType"] == "Research"
+    assert card["payload"]["gridArtifact"] == {
+        "id": f"growth-company-research-grid-{task_id}",
+        "identifier": f"growth-company-research-grid-{task_id}",
+        "title": "AI Finance Research - Grid",
+        "type": "application/vnd.stimulir.grid+json",
+        "content": "",
+    }
+    assert card["payload"]["artifactPayload"] == {
+        "id": f"growth-company-research-html-{task_id}",
+        "identifier": f"growth-company-research-html-{task_id}",
+        "title": "AI Finance Research",
+        "type": "text/html",
+        "content": "",
+    }
+    summary_items = card["sections"][0]["items"]
+    assert {"label": "Grid", "value": "Queued"} in summary_items
+    assert {"label": "HTML report", "value": "Queued"} in summary_items
+
+
+def test_growth_tool_intent_skill_stays_on_skill_lane_for_platform_content_request():
+    prompt = (
+        "Take the content engine for a spin on Adaptive Intelligence. Generate a content chain "
+        "for X, LinkedIn, Substack, YouTube, Instagram, TikTok, Threads, and Facebook."
+    )
+
+    assert growth._growth_requires_advanced_analysis_runtime(
+        prompt,
+        {
+            "_active_skill": {
+                "skill_id": "growth_content_chain",
+                "skill_name": "Growth Content Chain",
+                "output_format": "tool_intents",
+            }
+        },
+    ) is False
+
+
+def test_growth_tool_intent_skill_can_still_use_runtime_for_explicit_python_request():
+    assert growth._growth_requires_advanced_analysis_runtime(
+        "Use Python and pandas to analyze this CSV dataset before drafting the growth recommendation.",
+        {
+            "_active_skill": {
+                "skill_id": "growth_reporting",
+                "skill_name": "Growth Reporting",
+                "output_format": "tool_intents",
+            }
+        },
+    ) is True
+
+
+def test_content_chain_worker_progress_card_omits_radar_lookback_fields():
+    task = SimpleNamespace(
+        id=uuid4(),
+        status=GrowthTaskStatus.RUNNING.value,
+        task_type=GrowthTaskType.ARTIFACT_GENERATION.value,
+        platform="multi_platform",
+        config={
+            "skill_id": "growth.content_chain.v1",
+            "topic": "Adaptive intelligence is anti scaling law",
+            "platforms": ["x", "linkedin", "newsletter"],
+        },
+        result={
+            "progress": {
+                "phase": "generating_content",
+                "status_text": "Generated 1/3 platform draft(s)",
+                "platform_count": 3,
+                "completed_platforms": ["x"],
+                "completed_platform_count": 1,
+                "current_platform": "x",
+            }
+        },
+        signals_captured=0,
+        attempt_count=1,
+        max_attempts=2,
+        last_error=None,
+    )
+
+    card = growth._growth_worker_runtime_card(task)
+
+    assert card["payload"]["workerType"] == "Content Skill Graph"
+    assert card["payload"]["lookbackLabel"] == ""
+    assert card["payload"]["resultCount"] == 0
+    assert card["payload"]["platformCount"] == 3
+    assert card["payload"]["completedPlatformCount"] == 1
+    assert card["payload"]["completedPlatforms"] == ["x"]
+    assert card["payload"]["currentPlatform"] == "x"
+    assert {"label": "Platforms requested", "value": "3"} in card["sections"][0]["items"]
+    assert {"label": "Platforms completed", "value": "1 / 3"} in card["sections"][0]["items"]
+    assert {"label": "Current platform", "value": "X"} in card["sections"][0]["items"]
+    assert not any(item["label"] == "Lookback" for item in card["sections"][0]["items"])
+
+
+def test_content_chain_worker_uses_longer_task_timeout():
+    task = SimpleNamespace(
+        task_type=GrowthTaskType.ARTIFACT_GENERATION.value,
+        config={"skill_id": "growth.content_chain.v1"},
+    )
+
+    assert GrowthWorkerExecutor._task_running_timeout_seconds(task) == CONTENT_CHAIN_RUNNING_TIMEOUT_SECONDS
+    assert CONTENT_CHAIN_RUNNING_TIMEOUT_SECONDS > RUNNING_TIMEOUT_SECONDS
+
+
+def test_company_research_worker_uses_longer_task_timeout():
+    task = SimpleNamespace(
+        task_type=GrowthTaskType.COMPANY_RESEARCH.value,
+        config={"skill_id": "company_research"},
+    )
+
+    assert GrowthWorkerExecutor._task_running_timeout_seconds(task) == COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS
+    assert COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS > RUNNING_TIMEOUT_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_stale_company_research_task_is_marked_failed_on_card_poll():
+    now = datetime.utcnow()
+    task = SimpleNamespace(
+        id=uuid4(),
+        task_type=GrowthTaskType.COMPANY_RESEARCH.value,
+        config={"skill_id": "company_research"},
+        status=GrowthTaskStatus.RUNNING.value,
+        started_at=now - timedelta(seconds=COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS + 1),
+        leased_at=now - timedelta(seconds=COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS + 1),
+        updated_at=now - timedelta(seconds=COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS + 1),
+        created_at=now - timedelta(seconds=COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS + 2),
+        completed_at=None,
+        last_error=None,
+        lease_id=uuid4(),
+        leased_by="growth-worker-test",
+        lease_expires_at=now - timedelta(seconds=1),
+    )
+    db = AsyncMock()
+
+    changed = await growth._mark_stale_growth_worker_task_if_needed(db, task, now=now)
+
+    assert changed is True
+    assert task.status == GrowthTaskStatus.FAILED.value
+    assert task.completed_at == now
+    assert task.lease_id is None
+    assert task.leased_by is None
+    assert task.lease_expires_at is None
+    assert task.last_error == f"Task timed out after {COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS}s in RUNNING state"
+    db.execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_complete_task_links_generated_artifact_from_result():
+    artifact_id = uuid4()
+    task = SimpleNamespace(
+        id=uuid4(),
+        status=GrowthTaskStatus.RUNNING.value,
+        result={},
+        artifact_id=None,
+        signals_captured=0,
+        lease_id=uuid4(),
+        leased_by="growth-worker-test",
+        lease_expires_at=None,
+        config={},
+        task_type=GrowthTaskType.ARTIFACT_GENERATION.value,
+        platform="multi_platform",
+        prompt_name="content_skill_graph_chain",
+        topic_id=None,
+        lead_id=None,
+        signal_id=None,
+        experiment_id=None,
+    )
+
+    class _FakeDb:
+        async def refresh(self, refreshed_task):
+            refreshed_task.artifact_id = None
+
+        async def commit(self):
+            pass
+
+    await GrowthWorkerExecutor()._complete_task(
+        _FakeDb(),
+        task,
+        {"success": True, "artifact_id": str(artifact_id)},
+    )
+
+    assert task.status == GrowthTaskStatus.COMPLETED.value
+    assert task.artifact_id == artifact_id
+    assert task.result["artifact_id"] == str(artifact_id)
 
 
 @pytest.mark.asyncio
@@ -300,6 +654,8 @@ def test_growth_worker_runtime_card_promotes_completed_radar_to_results_card():
     assert card["status"] == "complete"
     assert card["payload"]["signalCount"] == 2
     assert len(card["payload"]["signalHighlights"]) == 1
+    assert card["payload"]["gridArtifact"]["type"] == "application/vnd.stimulir.grid+json"
+    assert "Controllers are still reconciling" in card["payload"]["gridArtifact"]["content"]
     assert "Top signals" in [section["title"] for section in card["sections"]]
 
 
@@ -323,6 +679,7 @@ def test_growth_worker_runtime_card_reports_empty_completed_radar_search():
     assert card["status"] == "complete"
     assert card["title"] == "No signals found"
     assert card["payload"]["signalCount"] == 0
+    assert card["payload"]["gridArtifact"] is None
     summary_items = card["sections"][0]["items"]
     assert {"label": "Outcome", "value": "No qualifying signals found"} in summary_items
     assert "No qualifying signals were found" in card["description"]

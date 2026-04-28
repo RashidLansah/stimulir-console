@@ -65,6 +65,10 @@ class RuntimeTasks:
     bookkeeper_watchdog_task: Optional[asyncio.Task] = None
     notification_dispatcher_task: Optional[asyncio.Task] = None
     skill_feedback_dispatcher_task: Optional[asyncio.Task] = None
+    pending_confirmation_resolution_task: Optional[asyncio.Task] = None
+    pending_skill_execution_resolution_task: Optional[asyncio.Task] = None
+    degraded_skill_rechecker_task: Optional[asyncio.Task] = None
+    adapter_generation_dispatcher_task: Optional[asyncio.Task] = None
     schedule_ticker_task: Optional[asyncio.Task] = None
     signup_onboarding_task: Optional[asyncio.Task] = None
     linear_ingestion_task: Optional[asyncio.Task] = None
@@ -84,6 +88,10 @@ class RuntimeTasks:
             self.bookkeeper_watchdog_task,
             self.notification_dispatcher_task,
             self.skill_feedback_dispatcher_task,
+            self.pending_confirmation_resolution_task,
+            self.pending_skill_execution_resolution_task,
+            self.degraded_skill_rechecker_task,
+            self.adapter_generation_dispatcher_task,
             self.schedule_ticker_task,
             self.signup_onboarding_task,
             self.linear_ingestion_task,
@@ -237,9 +245,42 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
         tasks.skill_feedback_dispatcher_task = asyncio.create_task(start_skill_feedback_dispatcher())
         logger.info("Started skill feedback dispatcher")
 
+    if run_scheduler and getattr(settings, "PENDING_CONFIRMATION_RESOLUTION_ENABLED", True):
+        from app.services.pending_confirmation_resolution import (
+            start_pending_confirmation_resolution_dispatcher,
+        )
+
+        tasks.pending_confirmation_resolution_task = asyncio.create_task(
+            start_pending_confirmation_resolution_dispatcher()
+        )
+        logger.info("Started pending confirmation resolution dispatcher")
+
+    if run_scheduler and getattr(settings, "PENDING_SKILL_EXECUTION_RESOLUTION_ENABLED", True):
+        from app.services.pending_skill_execution_resolution import (
+            start_pending_skill_execution_resolution_dispatcher,
+        )
+
+        tasks.pending_skill_execution_resolution_task = asyncio.create_task(
+            start_pending_skill_execution_resolution_dispatcher()
+        )
+        logger.info("Started pending skill execution resolution dispatcher")
+
+    if run_scheduler and getattr(settings, "DEGRADED_SKILL_RECHECKER_ENABLED", True):
+        from app.services.degraded_skill_rechecker import (
+            start_degraded_skill_rechecker_dispatcher,
+        )
+
+        tasks.degraded_skill_rechecker_task = asyncio.create_task(
+            start_degraded_skill_rechecker_dispatcher()
+        )
+        logger.info("Started degraded skill rechecker dispatcher")
+
     if run_scheduler:
+        from app.services.adaptive_execution_generation_worker import start_adapter_generation_dispatcher
         from app.services.schedule_choreo_worker import start_schedule_ticker
 
+        tasks.adapter_generation_dispatcher_task = asyncio.create_task(start_adapter_generation_dispatcher())
+        logger.info("Started adapter generation dispatcher")
         tasks.schedule_ticker_task = asyncio.create_task(start_schedule_ticker())
         logger.info("Started schedule ticker")
 

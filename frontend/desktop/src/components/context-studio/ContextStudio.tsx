@@ -89,8 +89,10 @@ import {
 import {
   uploadChatAttachment,
 } from '@/lib/api/chat-attachments';
-import { GRID_ARTIFACT_MIME, parseGridArtifactContent } from '@/lib/types/grid-artifacts';
+import { GRID_ARTIFACT_MIME, getGridArtifactWorkbookIssue, parseGridArtifactContent } from '@/lib/types/grid-artifacts';
+import { WORKBOOK_ARTIFACT_MIME, parseWorkbookArtifactContent } from '@/lib/types/workbook-artifacts';
 import { leadsApi, signalsApi } from '@/lib/api/growth';
+import type { RuntimeExtAppCard } from '@/lib/api/capabilities';
 import { buildGrowthBoardCards, mapGrowthBoardCardToTask } from '@/lib/growth/board-mapper';
 import { useDesktopVoiceMode } from '@/lib/voice/use-desktop-voice-mode';
 import {
@@ -168,49 +170,136 @@ function makeArtifactId(scopeKey: string, parsed: ParsedArtifactPayload): string
   return `${scopeKey}:${safeBase}`;
 }
 
+function getArtifactPayloadFromCardField(
+  card: RuntimeExtAppCard,
+  field: 'markdownArtifact' | 'gridArtifact' | 'artifactPayload',
+  options?: { includePending?: boolean },
+): ParsedArtifactPayload | null {
+  const rawArtifact = card.payload?.[field];
+  if (!rawArtifact || typeof rawArtifact !== 'object' || Array.isArray(rawArtifact)) return null;
+  const artifact = rawArtifact as Record<string, unknown>;
+  const content = String(artifact.content || '').trim();
+  const rawIdentifier = String(artifact.identifier || artifact.id || card.payload?.artifactId || '').trim();
+  const rawTitle = String(artifact.title || '').trim();
+  if (!content && !options?.includePending) return null;
+  if (!content && !rawIdentifier && !rawTitle) return null;
+  const title = String(rawTitle || card.payload?.artifactName || card.title || 'Generated artifact').trim();
+  return {
+    id: String(artifact.id || rawIdentifier || '').trim() || undefined,
+    identifier: rawIdentifier || undefined,
+    title,
+    type: String(artifact.type || 'text/markdown'),
+    content,
+  };
+}
+
+function getArtifactPayloadsFromExtAppCard(
+  card: RuntimeExtAppCard,
+  options?: { includePending?: boolean },
+): ParsedArtifactPayload[] {
+  if (card.status !== 'complete' && !options?.includePending) return [];
+  const payloads = [
+    getArtifactPayloadFromCardField(card, 'markdownArtifact', options),
+    getArtifactPayloadFromCardField(card, 'gridArtifact', options),
+    getArtifactPayloadFromCardField(card, 'artifactPayload', options),
+  ].filter((payload): payload is ParsedArtifactPayload => Boolean(payload));
+  const seen = new Set<string>();
+  return payloads.filter((payload) => {
+    const key = `${payload.identifier || payload.id || payload.title}:${payload.type}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 function artifactSupportsGoogleDocsExport(artifact: ArtifactRecord): boolean {
   return artifact.type === 'text/markdown' || artifact.type === 'text/html';
 }
 
 function artifactSupportsGoogleSheetsExport(artifact: ArtifactRecord): boolean {
-  return artifact.type === GRID_ARTIFACT_MIME;
+  return artifact.type === GRID_ARTIFACT_MIME || artifact.type === WORKBOOK_ARTIFACT_MIME;
 }
 
 function buildGridArtifactRepairPrompt(artifact: ArtifactRecord, attempt: number): string {
   const title = String(artifact.title || 'grid artifact').trim() || 'grid artifact';
   const isRetry = attempt > 1;
+  const isWorkbookArtifact = artifact.type === WORKBOOK_ARTIFACT_MIME;
+  const parsed = isWorkbookArtifact
+    ? parseWorkbookArtifactContent(String(artifact.content || ''))
+    : parseGridArtifactContent(String(artifact.content || ''));
+  const workbookIssue = getGridArtifactWorkbookIssue(parsed);
+  const requiresFinancialWorkbook =
+    Boolean(workbookIssue) ||
+    /\b(financial\s+model|three[-\s]?statement|pro\s*forma|scenario\s+model|forecast\s+model|projection\s+model)\b/i.test(
+      title
+    );
+  const canonicalModelLines = requiresFinancialWorkbook
+    ? [
+        '  "model": {',
+        '    "kind": "sheet",',
+        '    "sheets": [',
+        '      {',
+        '        "id": "assumptions",',
+        '        "name": "Assumptions",',
+        '        "columns": [{ "key": "A", "header": "Driver" }, { "key": "B", "header": "Value", "type": "number" }],',
+        '        "rows": [{ "cells": { "A": { "value": "Monthly growth" }, "B": { "value": 0.08 } } }]',
+        '      },',
+        '      {',
+        '        "id": "fs_month",',
+        '        "name": "FS-Month",',
+        '        "columns": [{ "key": "A", "header": "Metric" }, { "key": "B", "header": "Apr 2026", "type": "currency" }],',
+        '        "rows": [{ "cells": { "A": { "value": "Revenue" }, "B": { "value": 10800, "formula": "=Revenue!B12*(1+Assumptions!B2)", "format": "currency" } } }]',
+        '      }',
+        '    ]',
+        '  },',
+      ]
+    : [
+        '  "model": {',
+        '    "kind": "record",',
+        '    "columns": [',
+        '      { "id": "column_key", "label": "Column Label", "type": "string|number|currency|percent|date" }',
+        '    ],',
+        '    "rows": [',
+        '      { "row_id": "row-1", "column_key": "value" }',
+        '    ]',
+        '  },',
+      ];
   return [
     isRetry
       ? 'The previous repair still returned malformed or unparseable grid JSON.'
       : `Fix the malformed spreadsheet artifact attached to this message and resend it as a fresh ${artifact.type} artifact.`,
     `Keep the same business intent and title: "${title}".`,
-    'Return exactly one <antArtifact identifier="..." type="application/vnd.stimulir.grid+json" title="..."> block.',
+    ...(requiresFinancialWorkbook
+      ? [
+          'This is a financial model workbook repair. Do not return a flat record grid.',
+          'Use model.kind="sheet" with model.sheets containing multiple workbook sheets/subsheets.',
+          'Include sheets such as Intro, Assumptions, Revenue, COGS, SG&A, CAPEX, FS-Month, and FS-Annual when relevant.',
+          'Include formula cells with computed preview values and cross-sheet references such as =Revenue!B12-COGS!B12-\'SG&A\'!B19.',
+        ]
+      : []),
+    `Return exactly one <antArtifact identifier="..." type="${isWorkbookArtifact ? WORKBOOK_ARTIFACT_MIME : GRID_ARTIFACT_MIME}" title="..."> block.`,
     'Inside the artifact body, output raw JSON only. No prose. No markdown. No code fences.',
     'Use the simplest canonical shape that will parse reliably:',
     '{',
-    '  "type": "application/vnd.stimulir.grid+json",',
+    `  "type": "${isWorkbookArtifact ? WORKBOOK_ARTIFACT_MIME : GRID_ARTIFACT_MIME}",`,
     '  "schema_version": "1.0",',
     '  "grid_id": "stable-id",',
-    '  "model": {',
-    '    "kind": "record",',
-    '    "columns": [',
-      '      { "id": "column_key", "label": "Column Label", "type": "string|number|currency|percent|date" }',
-    '    ],',
-    '    "rows": [',
-    '      { "row_id": "row-1", "column_key": "value" }',
-    '    ]',
-    '  },',
+    ...canonicalModelLines,
     '  "capabilities": {',
     '    "editable": true,',
     '    "sortable": true,',
     '    "filterable": true',
     '  }',
     '}',
-    'Prefer model.kind="record". Do not use model.kind="sheet", tabs, detail_sections, formulas, or per-cell A/B/C workbook objects unless they are absolutely required.',
+    requiresFinancialWorkbook
+      ? 'Prefer model.kind="sheet" with model.sheets for this financial model workbook. Use formulas and per-cell A/B/C workbook objects where they express the model structure.'
+      : 'Prefer model.kind="record". Do not use model.kind="sheet", tabs, detail_sections, formulas, or per-cell A/B/C workbook objects unless they are absolutely required.',
     'Do not use a string array for columns like ["Metric", "Value"]. Every column must be an object with id, label, and type.',
     'Every row must be an object keyed by those declared column ids.',
     'Do not copy a broken or read-only capabilities block from the malformed artifact. For repaired spreadsheet artifacts, capabilities.editable MUST be true.',
-    'If the broken artifact contains multiple sections, flatten them into one record grid and add a "section" column.',
+    requiresFinancialWorkbook
+      ? 'Financial model workbook sections must become separate model.sheets, not flattened rows.'
+      : 'If the broken artifact contains multiple sections, flatten them into one record grid and add a "section" column.',
     'Before sending, ensure every object and array is closed and the JSON would parse with JSON.parse.',
     'Do not explain the repair. Just send the corrected grid artifact.',
   ].join('\n');
@@ -243,7 +332,7 @@ function findLatestGridRepairCandidate(
   requestedAtMs: number
 ): ArtifactRecord | null {
   const nextCandidates = artifacts.filter((artifact) => {
-    if (artifact.type !== GRID_ARTIFACT_MIME || artifact.status !== 'complete') return false;
+    if ((artifact.type !== GRID_ARTIFACT_MIME && artifact.type !== WORKBOOK_ARTIFACT_MIME) || artifact.status !== 'complete') return false;
     return getArtifactTimestampMs(artifact) >= requestedAtMs;
   });
   if (!nextCandidates.length) return null;
@@ -260,9 +349,11 @@ function findLatestGridRepairCandidate(
 }
 
 function isGridArtifactValid(artifact: ArtifactRecord | null): boolean {
-  if (!artifact || artifact.type !== GRID_ARTIFACT_MIME) return false;
-  const parsed = parseGridArtifactContent(String(artifact.content || ''));
-  return Boolean(parsed && parsed.capabilities?.editable !== false);
+  if (!artifact || (artifact.type !== GRID_ARTIFACT_MIME && artifact.type !== WORKBOOK_ARTIFACT_MIME)) return false;
+  const parsed = artifact.type === WORKBOOK_ARTIFACT_MIME
+    ? parseWorkbookArtifactContent(String(artifact.content || ''))
+    : parseGridArtifactContent(String(artifact.content || ''));
+  return Boolean(parsed && parsed.capabilities?.editable !== false && !getGridArtifactWorkbookIssue(parsed));
 }
 
 function forceEditableGridCapabilities(content: string): string {
@@ -382,7 +473,7 @@ export interface ContextStudioPinnedItem {
   json?: any;
 }
 
-export type ContextStudioTool = 'growth_radar' | 'growth_experiment' | 'growth_apply_lead';
+export type ContextStudioTool = 'growth_radar' | 'growth_research' | 'growth_experiment' | 'growth_apply_lead';
 type ContextStudioPinnedTool = 'github' | 'linear' | 'notion' | 'accounting' | 'google_workspace';
 type GoogleWorkspacePublishActionId = 'google_docs' | 'google_sheets';
 
@@ -398,6 +489,7 @@ const PENDING_GOOGLE_WORKSPACE_PUBLISH_KEY = 'stimulir:pending_google_workspace_
 type SoftToolTag =
   | ContextStudioPinnedTool
   | 'radar'
+  | 'research'
   | 'leads'
   | 'experiment_lab';
 
@@ -465,6 +557,15 @@ function openPendingPublishedGoogleWindow(kind: 'doc' | 'sheet'): Window | null 
     return popup;
   } catch {
     return null;
+  }
+}
+
+function closePendingPublishedGoogleWindow(popup?: Window | null): void {
+  if (!popup || popup.closed) return;
+  try {
+    popup.close();
+  } catch {
+    // ignore
   }
 }
 
@@ -763,7 +864,7 @@ const TOOL_DESCRIPTORS: Array<{
   label: string;
   aliases?: string[];
   description?: string;
-  icon?: 'radar' | 'experiment' | 'lead';
+  icon?: 'radar' | 'research' | 'experiment' | 'lead';
 }> = [
   {
     tool: 'growth_radar',
@@ -772,6 +873,14 @@ const TOOL_DESCRIPTORS: Array<{
     description: 'Scan for fresh demand signals',
     icon: 'radar',
     aliases: ['@demand-radar', '@growth_radar'],
+  },
+  {
+    tool: 'growth_research',
+    command: '@research',
+    label: 'Research',
+    description: 'Research and score target companies',
+    icon: 'research',
+    aliases: ['@growth-research', '@growth_research', '@company-research'],
   },
   {
     tool: 'growth_experiment',
@@ -1621,6 +1730,12 @@ function ChatInputArea({
               <Beaker className="h-4 w-4" />
             </span>
           )
+          : descriptor.icon === 'research'
+          ? (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <BriefcaseBusiness className="h-4 w-4" />
+            </span>
+          )
           : (
             <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
               <UserPlus className="h-4 w-4" />
@@ -1766,6 +1881,10 @@ function ChatInputArea({
           ) : descriptor.icon === 'experiment' ? (
             <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
               <Beaker className="h-4 w-4" />
+            </span>
+          ) : descriptor.icon === 'research' ? (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <BriefcaseBusiness className="h-4 w-4" />
             </span>
           ) : (
             <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
@@ -2948,6 +3067,7 @@ export function ContextStudio({
   });
   const streamingArtifactsRef = useRef<Record<string, ParsedArtifactPayload>>({});
   const streamingArtifactIdsRef = useRef<Record<string, string>>({});
+  const completedExtAppArtifactKeysRef = useRef<Set<string>>(new Set());
   const artifactSessionScopeRef = useRef<string>('');
   const activeChatSessionIdRef = useRef<string>('');
   const voiceAutoStartAttemptedRef = useRef(false);
@@ -3148,26 +3268,26 @@ export function ContextStudio({
     pendingGoogleWorkspacePublishRef.current = intent;
     writePendingGoogleWorkspacePublish(intent);
   }, []);
-  const openPublishedGoogleUrl = useCallback((url?: string | null, popup?: Window | null) => {
+  const openPublishedGoogleUrl = useCallback((url?: string | null, popup?: Window | null): boolean => {
     const targetUrl = String(url || '').trim();
-    if (!targetUrl || typeof window === 'undefined') return;
+    if (!targetUrl || typeof window === 'undefined') {
+      closePendingPublishedGoogleWindow(popup);
+      return false;
+    }
     if (popup && !popup.closed) {
       try {
         popup.location.replace(targetUrl);
         popup.focus();
-        return;
+        return true;
       } catch {
-        try {
-          popup.close();
-        } catch {
-          // ignore
-        }
+        closePendingPublishedGoogleWindow(popup);
       }
     }
     const opened = window.open(targetUrl, '_blank', 'noopener,noreferrer');
     if (!opened) {
       window.location.assign(targetUrl);
     }
+    return true;
   }, []);
   const startGoogleWorkspaceOAuth = useCallback(async (reason: string): Promise<boolean> => {
     if (!publishBusinessProfileId) return false;
@@ -3244,7 +3364,7 @@ export function ContextStudio({
         return false;
       }
 
-      if (intent.actionId === 'google_sheets' && intent.artifact.type !== GRID_ARTIFACT_MIME) {
+      if (intent.actionId === 'google_sheets' && !artifactSupportsGoogleSheetsExport(intent.artifact)) {
         if (publishPopup && !publishPopup.closed) {
           try {
             publishPopup.close();
@@ -3326,7 +3446,9 @@ export function ContextStudio({
           }
           throw new Error(extractApiErrorDetail(res, 'Unable to export artifact to Google Docs'));
         }
-        openPublishedGoogleUrl(res.url, publishPopup);
+        if (!openPublishedGoogleUrl(res.url, publishPopup)) {
+          throw new Error('Google Docs export finished but did not return a document URL.');
+        }
         addToast('Artifact exported to Google Docs', 'success');
         return true;
       }
@@ -3350,7 +3472,9 @@ export function ContextStudio({
         }
         throw new Error(extractApiErrorDetail(res, 'Unable to export artifact to Google Sheets'));
       }
-      openPublishedGoogleUrl(res.url, publishPopup);
+      if (!openPublishedGoogleUrl(res.url, publishPopup)) {
+        throw new Error('Google Sheets export finished but did not return a spreadsheet URL.');
+      }
       addToast('Artifact exported to Google Sheets', 'success');
       return true;
     } catch (error) {
@@ -3680,7 +3804,7 @@ export function ContextStudio({
           // The LLM activates the send_via_email skill and produces a tool_intent
           // which renders as an ext-app confirmation card with editable fields.
           const pinId = `artifact-email:${artifact.id}`;
-          const isGrid = artifact.type === 'application/vnd.stimulir.grid+json';
+          const isGrid = artifact.type === GRID_ARTIFACT_MIME || artifact.type === WORKBOOK_ARTIFACT_MIME;
           const artifactJson = {
             artifactId: artifact.id,
             artifactTitle: artifact.title,
@@ -4425,6 +4549,42 @@ export function ContextStudio({
     [getArtifactsForScope, isMobilePlatform, openArtifact, scopeKey, setMode, upsertArtifact]
   );
 
+  const handleArtifactShell = useCallback(
+    (payload: ParsedArtifactPayload, sourceMessageId?: string) => {
+      if (isInlineWidgetArtifactPayload(payload)) {
+        return;
+      }
+
+      const artifactId = makeArtifactId(scopeKey, payload);
+      const existing = getArtifactsForScope(scopeKey).find((artifact) => artifact.id === artifactId);
+      const artifact: ArtifactRecord = existing || {
+        id: artifactId,
+        taskId: scopeKey,
+        monthKey: scopeKey,
+        title: payload.title || payload.identifier || 'Generated artifact',
+        type: toArtifactType(payload.type),
+        version: 1,
+        content: '',
+        status: 'streaming',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        sourceMessageId,
+      };
+
+      if (!existing) {
+        upsertArtifact(scopeKey, artifact);
+      }
+      if (!isMobilePlatform) {
+        setMode('split_artifact');
+      }
+      openArtifact(artifact.id);
+      if (isMobilePlatform) {
+        setMode('chat_only');
+      }
+    },
+    [getArtifactsForScope, isMobilePlatform, openArtifact, scopeKey, setMode, upsertArtifact]
+  );
+
   const handleStreamEvent = useCallback(
     (event: StreamEvent) => {
       if (event.type === 'agent_input_request') {
@@ -4597,6 +4757,8 @@ export function ContextStudio({
     sendMessage,
     createSession,
     loadSession,
+    setExtAppCards,
+    persistArtifact,
   } = useAgentChat({
     mode: 'chat',
     transport: chat.transport,
@@ -4608,6 +4770,35 @@ export function ContextStudio({
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+
+  useEffect(() => {
+    if (!extAppCards?.length) return;
+    const seen = completedExtAppArtifactKeysRef.current;
+    for (const card of extAppCards) {
+      for (const payload of getArtifactPayloadsFromExtAppCard(card, { includePending: true })) {
+        const hasContent = Boolean(String(payload.content || '').trim());
+        const key = [
+          card.invocationId || '',
+          card.cardId || '',
+          payload.identifier || payload.id || payload.title || '',
+          payload.type || '',
+          hasContent ? `content:${payload.content.length}` : 'pending',
+        ].join(':');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const sourceMessageId = `extapp:${card.cardId || payload.identifier || payload.id || key}`;
+        if (hasContent) {
+          handleArtifactComplete(
+            payload,
+            sourceMessageId,
+            { autoOpen: true }
+          );
+        } else {
+          handleArtifactShell(payload, sourceMessageId);
+        }
+      }
+    }
+  }, [extAppCards, handleArtifactComplete, handleArtifactShell]);
 
   const activeChatSessionId = session?.id || chat.sessionId || '';
   useEffect(() => {
@@ -4785,6 +4976,11 @@ export function ContextStudio({
           if (['@radar', '@demand-radar', '@growth_radar'].includes(token) && allowed.has('growth_radar')) {
             requested.push('growth_radar');
           } else if (
+            ['@research', '@growth-research', '@growth_research', '@company-research'].includes(token) &&
+            allowed.has('growth_research')
+          ) {
+            requested.push('growth_research');
+          } else if (
             ['@experiment', '@market-sim', '@market-simulation', '@growth_experiment'].includes(token) &&
             allowed.has('growth_experiment')
           ) {
@@ -4806,7 +5002,7 @@ export function ContextStudio({
         .replace(
           // Note: do NOT strip @notion here. The shared chat hook intercepts it
           // to run the Notion propose/confirm/execute workflow.
-          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead|@github|@linear|@accounting|@google|@gmail|@calendar|@sheets|@docs|@developer|@dev|@developer-worker|@dev-worker|@developer_worker/gi,
+          /@radar|@demand-radar|@growth_radar|@research|@growth-research|@growth_research|@company-research|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead|@github|@linear|@accounting|@google|@gmail|@calendar|@sheets|@docs|@developer|@dev|@developer-worker|@dev-worker|@developer_worker/gi,
           ''
         )
         .replace(/\s{2,}/g, ' ')
@@ -4956,6 +5152,16 @@ export function ContextStudio({
       const normalizedContent = normalizeArtifactContentForType(existing.type, content || '');
       if (!normalizedContent || normalizedContent === existing.content) return;
 
+      if (session?.id && existing.sourceMessageId) {
+        await persistArtifact({
+          messageId: existing.sourceMessageId,
+          artifactId: existing.id,
+          title: existing.title,
+          type: existing.type,
+          content: normalizedContent,
+        });
+      }
+
       upsertArtifact(scopeKey, {
         ...existing,
         content: normalizedContent,
@@ -4964,7 +5170,7 @@ export function ContextStudio({
         status: 'complete',
       });
     },
-    [getArtifactsForScope, scopeKey, upsertArtifact]
+    [getArtifactsForScope, persistArtifact, scopeKey, session?.id, upsertArtifact]
   );
 
   const activeTutorTargets = useMemo<Array<Record<string, any>> | undefined>(() => {
@@ -5485,45 +5691,25 @@ export function ContextStudio({
       </div>
     ) : null;
 
-  const extAppCardBlock =
-    (extAppCards?.length ?? 0) > 0 ? (
-      <ExtAppCardHost cards={extAppCards || []} />
-    ) : null;
-
   const handleInlineOpenArtifact = useCallback((payload: ParsedArtifactPayload, sourceMessageId?: string) => {
     // For streaming cards with no content yet, open/create the live artifact shell
     // without forcing completion.
     if (!String(payload.content || '').trim()) {
-      const artifactId = makeArtifactId(scopeKey, payload);
-      const existing = getArtifactsForScope(scopeKey).find((artifact) => artifact.id === artifactId);
-      const artifact: ArtifactRecord = existing || {
-        id: artifactId,
-        taskId: scopeKey,
-        monthKey: scopeKey,
-        title: payload.title || payload.identifier || 'Generated artifact',
-        type: toArtifactType(payload.type),
-        version: 1,
-        content: '',
-        status: 'streaming',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-
-      if (!existing) {
-        upsertArtifact(scopeKey, artifact);
-      }
-      if (!isMobilePlatform) {
-        setMode('split_artifact');
-      }
-      openArtifact(artifact.id);
-      if (isMobilePlatform) {
-        setMode('chat_only');
-      }
+      handleArtifactShell(payload, sourceMessageId);
       return;
     }
 
     handleArtifactComplete(payload, sourceMessageId, { autoOpen: true });
-  }, [getArtifactsForScope, handleArtifactComplete, isMobilePlatform, openArtifact, scopeKey, setMode, upsertArtifact]);
+  }, [handleArtifactComplete, handleArtifactShell]);
+
+  const extAppCardBlock =
+    (extAppCards?.length ?? 0) > 0 ? (
+      <ExtAppCardHost
+        cards={extAppCards || []}
+        onCardsChange={setExtAppCards}
+        onOpenArtifact={(payload) => handleInlineOpenArtifact(payload, `extapp:${payload.identifier || payload.id || payload.title || 'artifact'}`)}
+      />
+    ) : null;
 
   const openArtifactMobile = useCallback(
     (artifactId: string) => {
@@ -5658,6 +5844,7 @@ export function ContextStudio({
             assistantAvatar="logo"
             onOpenArtifact={(payload) => handleInlineOpenArtifact(payload, msg.id)}
             onSendPrompt={handleWidgetPrompt}
+            onExtAppCardsChange={setExtAppCards}
             extAppCards={msg.role === 'assistant' ? extAppCards : undefined}
           />
           {voiceAgentState.pendingConfirmation && index === latestAssistantDisplayIndex ? (

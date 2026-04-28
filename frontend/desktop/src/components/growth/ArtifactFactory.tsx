@@ -38,6 +38,8 @@ const ARTIFACT_TYPES: { value: ArtifactType; label: string; icon: React.Componen
   { value: 'roi_calculator', label: 'ROI Calculator', icon: Calculator },
   { value: 'demo_script', label: 'Discovery Call Script', icon: BookOpen },
   { value: 'onboarding_guide', label: 'Onboarding Guide', icon: FileText },
+  { value: 'content_chain', label: 'Content Chain', icon: Sparkles },
+  { value: 'company_research', label: 'Company Research', icon: Search },
 ];
 
 export function ArtifactFactory() {
@@ -300,6 +302,15 @@ export function ArtifactFactory() {
     if (artifactType === 'landing_page') {
       if (innerContent?.headline) return String(innerContent.headline);
       if (innerContent?.title) return String(innerContent.title);
+    }
+
+    if (artifactType === 'content_chain') {
+      const outputs = Array.isArray(innerContent?.platform_outputs) ? innerContent.platform_outputs : [];
+      const summary = String(innerContent?.summary || '').trim();
+      if (outputs.length > 0) {
+        return `${outputs.length} platform draft${outputs.length === 1 ? '' : 's'}${summary ? ` - ${summary.substring(0, 90)}` : ''}`;
+      }
+      if (summary) return summary.substring(0, 120);
     }
 
     // For string content
