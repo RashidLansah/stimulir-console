@@ -609,6 +609,24 @@ export const chatSessionsApi = {
     await apiClient.delete(`${CHAT_SESSIONS_BASE}/by-key/${encoded}`);
   },
 
+  persistArtifact: async (
+    sessionId: string,
+    payload: {
+      messageId: string;
+      artifactId: string;
+      title: string;
+      type: string;
+      content: string;
+    }
+  ): Promise<ChatMessage> => {
+    const encoded = encodeURIComponent(sessionId);
+    const path = isPersistedChatUuid(sessionId)
+      ? `${CHAT_SESSIONS_BASE}/frontend/${encoded}/artifacts`
+      : `${CHAT_SESSIONS_BASE}/by-key/${encoded}/artifacts`;
+    const res = await apiClient.post(path, payload);
+    return res.data?.message;
+  },
+
   /**
    * Clear all messages in a session (keep session)
    */

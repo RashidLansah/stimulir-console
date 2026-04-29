@@ -61,7 +61,16 @@ logger = logging.getLogger(__name__)
 
 CapabilityKind = Literal["query", "action", "ui"]
 CapabilityAuditLevel = Literal["none", "standard", "high"]
-CapabilityStatus = Literal["pending", "running", "pending_confirmation", "completed", "failed", "dismissed"]
+CapabilityStatus = Literal[
+    "pending",
+    "running",
+    "pending_confirmation",
+    "completed",
+    "failed",
+    "dismissed",
+    "superseded",
+    "abandoned",
+]
 OpsDomain = Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"]
 COMMON_OPS_DOMAINS = ("finance_ops", "growth_ops", "engineering_ops", "legal_ops")
 UiTone = Literal["info", "success", "warning", "error"]
@@ -82,6 +91,8 @@ CardType = Literal[
     "batch_approval_summary",
     "sync_status",
     "worker_dispatch_progress",
+    "growth_content_chain",
+    "growth_research",
     "engineering_integration_summary",
     "engineering_pull_request_summary",
     "engineering_linear_issue_summary",
@@ -696,7 +707,7 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         key="publish_artifact_google_sheet",
         kind="action",
         title="Export artifact to Google Sheets",
-        description="Create a new Google Sheet from a grid artifact.",
+        description="Create a new Google Sheet from a spreadsheet, grid, or workbook artifact.",
         domains=COMMON_OPS_DOMAINS,
         mutates=True,
         requires_confirmation=False,
@@ -1277,6 +1288,31 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ),
         output_schema=_object_schema({"result": {"type": "object"}}, required=("result",)),
     ),
+    "run_growth_research": CapabilityDefinition(
+        key="run_growth_research",
+        kind="action",
+        title="Run Growth Research",
+        description="Queue the Signal Research worker to discover, enrich, and score companies into grid and HTML artifacts.",
+        domains=("growth_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "query": {"type": "string"},
+                "companies": {"type": "array", "items": {"type": "string"}},
+                "targetUrls": {"type": "array", "items": {"type": "string"}},
+                "icpContext": {"type": "string"},
+                "maxResults": {"type": "integer"},
+                "artifactName": {"type": "string"},
+                "useBrowser": {"type": "boolean"},
+                "browserEnrichmentLimit": {"type": "integer"},
+                "browserTimeoutSeconds": {"type": "integer"},
+            }
+        ),
+        output_schema=_object_schema({"result": {"type": "object"}}, required=("result",)),
+    ),
     "run_growth_experiment": CapabilityDefinition(
         key="run_growth_experiment",
         kind="action",
@@ -1288,6 +1324,34 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         audit_level="high",
         ext_app_supported=False,
         input_schema=_object_schema({"experimentId": {"type": "string"}}, required=("experimentId",)),
+        output_schema=_object_schema({"result": {"type": "object"}}, required=("result",)),
+    ),
+    "generate_growth_content_chain": CapabilityDefinition(
+        key="generate_growth_content_chain",
+        kind="action",
+        title="Generate growth content chain",
+        description="Queue the Content Skill Graph worker to generate and simulate platform-native content artifacts.",
+        domains=("growth_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "topic": {"type": "string"},
+                "angle": {"type": "string"},
+                "audience": {"type": "string"},
+                "anchor": {"type": "string"},
+                "platforms": {"type": "array", "items": {"type": "string"}},
+                "sourceTitle": {"type": "string"},
+                "sourceUrl": {"type": "string"},
+                "sourceMaterial": {"type": "string"},
+                "additionalContext": {"type": "string"},
+                "artifactName": {"type": "string"},
+                "simulate": {"type": "boolean"},
+            },
+            required=("topic",),
+        ),
         output_schema=_object_schema({"result": {"type": "object"}}, required=("result",)),
     ),
     "mark_notification_read": CapabilityDefinition(
@@ -1811,8 +1875,18 @@ CAPABILITY_KEY_ALIASES: dict[str, str] = {
     "run_radar_search": "run_growth_radar_search",
     "search_growth_radar": "run_growth_radar_search",
     "dispatch_growth_radar_search": "run_growth_radar_search",
+    "company_research": "run_growth_research",
+    "growth_research": "run_growth_research",
+    "research_companies": "run_growth_research",
+    "research_prospects": "run_growth_research",
+    "run_company_research": "run_growth_research",
     "queue_growth_experiment": "run_growth_experiment",
     "dispatch_growth_experiment": "run_growth_experiment",
+    "content_chain": "generate_growth_content_chain",
+    "generate_content_chain": "generate_growth_content_chain",
+    "simulate_content_chain": "generate_growth_content_chain",
+    "substack_content_chain": "generate_growth_content_chain",
+    "adaptive_intelligence_content_chain": "generate_growth_content_chain",
 }
 
 
@@ -1844,7 +1918,7 @@ def list_capability_definitions(
     for definition in CAPABILITY_REGISTRY.values():
         if ops_domain and definition.domains and ops_domain not in definition.domains:
             continue
-        if definition.key in {"dispatch_developer_worker", "run_growth_radar", "run_growth_radar_search", "run_growth_experiment"} and not role_is_superadmin:
+        if definition.key in {"dispatch_developer_worker", "run_growth_radar", "run_growth_radar_search", "run_growth_research", "run_growth_experiment", "generate_growth_content_chain"} and not role_is_superadmin:
             continue
         available.append(definition)
     return available
@@ -1945,7 +2019,7 @@ async def _create_invocation(
         resume_token=resume_token,
         created_by=created_by,
         error=error,
-        completed_at=datetime.utcnow() if status in {"completed", "failed", "dismissed"} else None,
+        completed_at=datetime.utcnow() if status in {"completed", "failed", "dismissed", "superseded", "abandoned"} else None,
         parent_invocation_id=parent_invocation_id,
         chain_id=chain_id,
         step_number=step_number,
@@ -2486,7 +2560,7 @@ def _pending_confirmation_card(
         sender_identity = str(args.get("sender_identity") or "gmail").strip()
         artifact_title = str(args.get("artifact_title") or "Untitled").strip()
         artifact_type = str(args.get("artifact_type") or "").strip()
-        is_grid = "grid" in artifact_type.lower()
+        is_grid = "grid" in artifact_type.lower() or "workbook" in artifact_type.lower()
         attach_xlsx = bool(args.get("attach_xlsx", is_grid))
 
         is_markdown = "markdown" in artifact_type.lower()
@@ -6658,6 +6732,181 @@ async def _handle_run_growth_experiment(
     }
 
 
+async def _handle_generate_growth_content_chain(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    scope: dict[str, Any],
+    invocation: "CapabilityInvocation | None" = None,
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    if not _current_user_is_superadmin(current_user):
+        raise CapabilityExecutionError("Content Skill Graph requires superadmin access", status_code=403)
+    tenant_scope = _require_authorized_scope(authorized_scope, "generate_growth_content_chain")
+
+    def _read_text(*keys: str) -> str | None:
+        for key in keys:
+            value = args.get(key)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                return text
+        return None
+
+    def _read_list(*keys: str) -> list[str]:
+        for key in keys:
+            value = args.get(key)
+            if isinstance(value, list):
+                items = [str(item).strip() for item in value if str(item).strip()]
+                if items:
+                    return items
+            if isinstance(value, str) and value.strip():
+                return [item.strip() for item in re.split(r"[,/|]+|\band\b", value) if item.strip()]
+        return []
+
+    topic = _read_text("topic")
+    if not topic:
+        raise CapabilityExecutionError("topic is required", status_code=422)
+
+    request_payload = growth_api.ContentChainGenerateRequest(
+        topic=topic,
+        angle=_read_text("angle"),
+        audience=_read_text("audience"),
+        anchor=_read_text("anchor"),
+        platforms=_read_list("platforms"),
+        source_title=_read_text("sourceTitle", "source_title"),
+        source_url=_read_text("sourceUrl", "source_url"),
+        source_material=_read_text("sourceMaterial", "source_material"),
+        additional_context=_read_text("additionalContext", "additional_context"),
+        artifact_name=_read_text("artifactName", "artifact_name"),
+        simulate=bool(args.get("simulate", True)),
+    )
+    result = await growth_api.queue_content_chain_request(
+        request=request_payload,
+        business_profile_id=tenant_scope.business_profile_id,
+        current_user=current_user,
+    )
+    invocation_id = str(invocation.id) if invocation else ""
+    task_id = str(result.get("task_id") or "").strip() or None
+    platform_count = int(result.get("platform_count") or len(result.get("platforms") or []) or 0)
+    return {
+        "success": True,
+        "data": {"result": result},
+        "cards": [
+            _growth_worker_dispatch_card(
+                invocation_id=invocation_id,
+                card_id=f"growth-content-chain:{invocation_id or task_id or 'pending'}",
+                title="Content Skill Graph dispatched",
+                description=(
+                    str(result.get("message") or "").strip()
+                    or f"Queued content-chain generation for {platform_count} platform(s)."
+                ),
+                worker_type="Content Skill Graph",
+                task_id=task_id,
+            )
+        ],
+        "uiActions": [
+            _refresh("growth", "tasks", "artifacts"),
+            _toast("success", str(result.get("message") or "Content chain queued.")),
+        ],
+    }
+
+
+async def _handle_run_growth_research(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    scope: dict[str, Any],
+    invocation: "CapabilityInvocation | None" = None,
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    if not _current_user_is_superadmin(current_user):
+        raise CapabilityExecutionError("Growth Research requires superadmin access", status_code=403)
+    tenant_scope = _require_authorized_scope(authorized_scope, "run_growth_research")
+
+    def _read_text(*keys: str) -> str | None:
+        for key in keys:
+            value = args.get(key)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                return text
+        return None
+
+    def _read_list(*keys: str) -> list[str]:
+        for key in keys:
+            value = args.get(key)
+            if isinstance(value, list):
+                items = [str(item).strip() for item in value if str(item).strip()]
+                if items:
+                    return items
+            if isinstance(value, str) and value.strip():
+                return [item.strip() for item in re.split(r"[,;\n]+", value) if item.strip()]
+        return []
+
+    query = _read_text("query", "brief")
+    companies = _read_list("companies", "companyNames", "company_names")
+    target_urls = _read_list("targetUrls", "target_urls", "urls")
+    if not query and not companies and not target_urls:
+        raise CapabilityExecutionError("query, companies, or targetUrls is required", status_code=422)
+
+    raw_max_results = args.get("maxResults", args.get("max_results", 50))
+    try:
+        max_results = max(1, min(int(raw_max_results or 50), 50))
+    except (TypeError, ValueError):
+        max_results = 50
+
+    def _bounded_int(key: str, alt_key: str, default: int, lower: int, upper: int) -> int:
+        raw_value = args.get(key, args.get(alt_key, default))
+        try:
+            return max(lower, min(int(raw_value or default), upper))
+        except (TypeError, ValueError):
+            return default
+
+    request_payload = growth_api.CompanyResearchRequest(
+        query=query,
+        companies=companies or None,
+        target_urls=target_urls or None,
+        icp_context=_read_text("icpContext", "icp_context"),
+        max_results=max_results,
+        artifact_name=_read_text("artifactName", "artifact_name"),
+        use_browser=bool(args.get("useBrowser", args.get("use_browser", True))),
+        browser_enrichment_limit=_bounded_int("browserEnrichmentLimit", "browser_enrichment_limit", 5, 0, 10),
+        browser_timeout_seconds=_bounded_int("browserTimeoutSeconds", "browser_timeout_seconds", 90, 15, 300),
+    )
+    result = await growth_api.queue_company_research_request(
+        request=request_payload,
+        business_profile_id=tenant_scope.business_profile_id,
+        current_user=current_user,
+    )
+    invocation_id = str(invocation.id) if invocation else ""
+    task_id = str(result.get("task_id") or "").strip() or None
+    return {
+        "success": True,
+        "data": {"result": result},
+        "cards": [
+            _growth_worker_dispatch_card(
+                invocation_id=invocation_id,
+                card_id=f"growth-research:{invocation_id or task_id or 'pending'}",
+                title="Research dispatched",
+                description=str(result.get("message") or "Queued Growth Research.").strip() or "Queued Growth Research.",
+                worker_type="Research",
+                task_id=task_id,
+            )
+        ],
+        "uiActions": [
+            _refresh("growth", "tasks", "artifacts"),
+            _toast("success", str(result.get("message") or "Research queued.")),
+        ],
+    }
+
+
 async def _handle_mark_notification_read(
     *,
     db: AsyncSession,
@@ -6840,9 +7089,34 @@ async def _handle_list_growth_signals(
         )
         for signal in signals
     ]
+    if signals:
+        from app.services.growth_grid_artifacts import build_growth_signals_grid_artifact
+
+        grid_artifact = build_growth_signals_grid_artifact(
+            signals,
+            title="Growth Signals",
+            identifier=f"growth-signals-{invocation_id or 'latest'}",
+        )
+        if grid_artifact:
+            cards.append(
+                {
+                    "invocationId": invocation_id,
+                    "cardId": f"growth-signals-grid:{invocation_id or 'latest'}",
+                    "type": "growth_signal_grid",
+                    "title": "Signal table ready",
+                    "subtitle": "Growth Signals",
+                    "description": f"Prepared {len(signals)} signal(s) as a grid artifact.",
+                    "status": "complete",
+                    "payload": {
+                        "count": len(signals),
+                        "gridArtifact": grid_artifact,
+                    },
+                    "actions": [],
+                }
+            )
     return {
         "success": True,
-        "data": {"signals": serialized, "count": len(signals)},
+        "data": {"signals": serialized, "count": len(signals), "gridArtifact": grid_artifact if signals else None},
         "cards": cards,
     }
 
@@ -7157,9 +7431,35 @@ async def _handle_search_growth_signals(
             ],
         }
 
+    from app.services.growth_grid_artifacts import build_growth_signals_grid_artifact
+
+    grid_artifact = build_growth_signals_grid_artifact(
+        signals,
+        title=f"Growth Signals - {query_text}" if query_text else "Growth Signals",
+        identifier=f"growth-signals-{inv_id or 'search'}",
+    )
+    if grid_artifact:
+        cards.append(
+            {
+                "invocationId": inv_id,
+                "cardId": f"growth-signals-grid:{inv_id or 'search'}",
+                "type": "growth_signal_grid",
+                "title": "Signal table ready",
+                "subtitle": "Growth Signals",
+                "description": f"Prepared {len(signals)} signal(s) as a grid artifact.",
+                "status": "complete",
+                "payload": {
+                    "query": query_text,
+                    "count": len(signals),
+                    "gridArtifact": grid_artifact,
+                },
+                "actions": [],
+            }
+        )
+
     return {
         "success": True,
-        "data": {"signals": serialized, "count": len(signals)},
+        "data": {"signals": serialized, "count": len(signals), "gridArtifact": grid_artifact},
         "cards": cards,
     }
 
@@ -8478,7 +8778,7 @@ async def _handle_send_via_email(
 
     # Build XLSX attachment if requested
     attachments: list[dict[str, str]] = []
-    if attach_xlsx and "grid" in artifact_type.lower() and artifact_content:
+    if attach_xlsx and ("grid" in artifact_type.lower() or "workbook" in artifact_type.lower()) and artifact_content:
         try:
             from app.services.grid_to_xlsx import grid_artifact_to_xlsx
             filename, xlsx_bytes = grid_artifact_to_xlsx(artifact_content, artifact_title)
@@ -8767,7 +9067,9 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "execute_action_proposal": _handle_execute_action_proposal,
     "run_growth_radar": _handle_run_growth_radar,
     "run_growth_radar_search": _handle_run_growth_radar_search,
+    "run_growth_research": _handle_run_growth_research,
     "run_growth_experiment": _handle_run_growth_experiment,
+    "generate_growth_content_chain": _handle_generate_growth_content_chain,
     "mark_notification_read": _handle_mark_notification_read,
     "open_notification": _handle_open_notification,
     "mark_all_notifications_read": _handle_mark_all_notifications_read,

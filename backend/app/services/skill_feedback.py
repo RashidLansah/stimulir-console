@@ -170,8 +170,15 @@ async def compute_skill_metrics(
 ) -> dict[str, Any]:
     """Compute aggregate metrics for a skill or all skills.
 
-    Returns per-skill: total, success_rate, correction_rate, no_intent_rate,
-    avg_execution_time_ms, top_failure_reasons.
+    Returns per-skill aggregate rates used by the reflection loop.
+
+    `superseded` outcomes are treated as neutral context shifts and excluded
+    from the learning denominator so follow-on requests do not artificially
+    depress a skill's success rate. `abandoned` is kept in the denominator as
+    a weak friction signal. `backfill_unresolved` covers historical rows the
+    pending-skill-execution resolver could not classify with confidence and
+    is also excluded from the denominator to avoid poisoning the rolling
+    window with backdated phantom signals.
     """
     cutoff = datetime.utcnow()
     if since_days:
@@ -186,6 +193,9 @@ async def compute_skill_metrics(
         func.count().filter(SkillExecution.outcome == "failed").label("failed"),
         func.count().filter(SkillExecution.outcome == "no_tool_intent").label("no_tool_intent"),
         func.count().filter(SkillExecution.outcome == "dismissed").label("dismissed"),
+        func.count().filter(SkillExecution.outcome == "abandoned").label("abandoned"),
+        func.count().filter(SkillExecution.outcome == "superseded").label("superseded"),
+        func.count().filter(SkillExecution.outcome == "backfill_unresolved").label("backfill_unresolved"),
         func.count().filter(SkillExecution.user_corrected.is_(True)).label("user_corrections"),
         func.avg(SkillExecution.execution_time_ms).label("avg_execution_ms"),
     ).where(SkillExecution.created_at >= cutoff)
@@ -201,18 +211,31 @@ async def compute_skill_metrics(
 
     metrics: dict[str, Any] = {}
     for row in rows:
-        total = row.total or 1
+        effective_total = (
+            (row.completed or 0)
+            + (row.corrected or 0)
+            + (row.failed or 0)
+            + (row.no_tool_intent or 0)
+            + (row.dismissed or 0)
+            + (row.abandoned or 0)
+        )
+        total = effective_total or 1
         metrics[row.skill_id] = {
-            "total": row.total,
+            "total": effective_total,
+            "raw_total": row.total,
             "completed": row.completed,
             "corrected": row.corrected,
             "failed": row.failed,
             "no_tool_intent": row.no_tool_intent,
             "dismissed": row.dismissed,
+            "abandoned": row.abandoned,
+            "superseded": row.superseded,
+            "backfill_unresolved": row.backfill_unresolved,
             "success_rate": (row.completed + row.corrected) / total,
             "correction_rate": row.user_corrections / total,
             "no_intent_rate": row.no_tool_intent / total,
             "failure_rate": row.failed / total,
+            "abandoned_rate": row.abandoned / total,
             "avg_execution_ms": int(row.avg_execution_ms or 0),
         }
     return metrics

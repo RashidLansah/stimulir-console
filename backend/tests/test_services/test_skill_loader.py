@@ -194,3 +194,55 @@ async def test_match_skill_prefers_finance_task_status_for_status_summary_prompt
 
     assert skill is not None
     assert skill.id == "finance_task_status"
+
+
+def test_growth_content_chain_skill_is_registered_for_growth_ops():
+    skill_loader.reload_skills()
+    skills = {row["id"]: row for row in skill_loader.list_skills()}
+
+    skill = skills.get("growth_content_chain")
+
+    assert skill is not None
+    assert skill["domain"] == "growth_ops"
+    assert skill["output_format"] == "tool_intents"
+    assert "content engine" in skill["trigger_patterns"]
+
+
+def test_company_research_skill_is_registered_for_growth_ops():
+    skill_loader.reload_skills()
+    skills = {row["id"]: row for row in skill_loader.list_skills()}
+
+    skill = skills.get("company_research")
+
+    assert skill is not None
+    assert skill["domain"] == "growth_ops"
+    assert skill["output_format"] == "tool_intents"
+    assert "company research" in skill["trigger_patterns"]
+
+
+@pytest.mark.asyncio
+async def test_match_skill_routes_content_engine_requests_to_growth_content_chain():
+    skill_loader.reload_skills()
+
+    skill = await match_skill(
+        "Take the content engine for a spin and make a Substack and LinkedIn content chain.",
+        domain="growth_ops",
+        use_semantic=False,
+    )
+
+    assert skill is not None
+    assert skill.id == "growth_content_chain"
+
+
+@pytest.mark.asyncio
+async def test_match_skill_routes_company_research_requests_to_research_worker():
+    skill_loader.reload_skills()
+
+    skill = await match_skill(
+        "Research prospects and create a target company list for this ICP.",
+        domain="growth_ops",
+        use_semantic=False,
+    )
+
+    assert skill is not None
+    assert skill.id == "company_research"

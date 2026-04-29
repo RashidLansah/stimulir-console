@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -7,7 +7,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.v1 import chat_sessions
-from app.api.v1.chat_sessions import _frontend_session_belongs_to_user
+from app.api.v1.chat_sessions import _frontend_session_belongs_to_user, _to_frontend_session
+from app.models.agent_trace import MessageRole
 
 
 OWNER_ID = UUID("11111111-1111-1111-1111-111111111111")
@@ -208,3 +209,187 @@ def test_get_frontend_chat_session_by_id_returns_404_for_missing_chat():
         response = client.get(f"/api/v1/chat-sessions/frontend/{missing_chat_id}")
 
     assert response.status_code == 404
+
+
+def test_frontend_session_closes_stale_running_chat_restore():
+    stale = datetime.utcnow() - timedelta(minutes=10)
+    assistant_message = SimpleNamespace(
+        id=uuid4(),
+        role=MessageRole.ASSISTANT,
+        content="",
+        sequence_number=1,
+        created_at=stale,
+        json_response={
+            "contentParts": [
+                {
+                    "type": "reasoning",
+                    "text": '<minimax:tool_call><invoke name="query_stripe_balance"></invoke></minimax:tool_call>',
+                    "streaming": True,
+                }
+            ]
+        },
+        tool_calls=[],
+    )
+    chat = SimpleNamespace(
+        id=uuid4(),
+        title="Financial model",
+        status="running",
+        error_message=None,
+        context_type="finance_chat_stream",
+        business_profile_id=None,
+        business_operation_id=None,
+        business_operation=None,
+        communication_session_key="chat-stale",
+        model_name=None,
+        started_at=stale,
+        created_at=stale,
+        completed_at=None,
+        messages=[assistant_message],
+    )
+
+    restored = _to_frontend_session(chat, session_key="chat-stale")
+
+    assert restored.status == "closed"
+    assert restored.messages[0].role == "assistant"
+    assert restored.messages[0].status == "error"
+    assert restored.messages[0].content == "Previous response was interrupted. Please retry."
+    assert "minimax:tool_call" not in str(restored.messages[0].metadata)
+    assert "query_stripe_balance" not in str(restored.messages[0].contentParts)
+
+
+def test_frontend_session_sanitizes_provider_tool_call_markup_on_restore():
+    now = datetime.utcnow()
+    assistant_message = SimpleNamespace(
+        id=uuid4(),
+        role="assistant",
+        content=(
+            'Baseline ready.\nminimax:tool_call<invoke name="query_stripe_balance"></invoke> '
+            '<invoke name="query_stripe_charges"><parameter name="limit">50</parameter></invoke> </minimax:tool_call>'
+        ),
+        sequence_number=1,
+        created_at=now,
+        json_response={
+            "contentParts": [
+                {
+                    "type": "reasoning",
+                    "text": 'minimax:tool_call<invoke name="query_stripe_balance"></invoke>',
+                    "streaming": True,
+                },
+                {
+                    "type": "text",
+                    "text": (
+                        'Baseline ready.\n<minimax:tool_call><invoke name="query_stripe_invoices">'
+                        '<parameter name="limit">25</parameter></invoke></minimax:tool_call>'
+                    ),
+                    "streaming": False,
+                },
+            ],
+            "reasoning": '<minimax:tool_call><invoke name="query_stripe_balance"></invoke></minimax:tool_call>',
+        },
+        tool_calls=[],
+    )
+    chat = SimpleNamespace(
+        id=uuid4(),
+        title="Financial model",
+        status="completed",
+        error_message=None,
+        context_type="finance_chat_stream",
+        business_profile_id=None,
+        business_operation_id=None,
+        business_operation=None,
+        communication_session_key="chat-clean",
+        model_name=None,
+        started_at=now,
+        created_at=now,
+        completed_at=now,
+        messages=[assistant_message],
+    )
+
+    restored = _to_frontend_session(chat, session_key="chat-clean")
+    message = restored.messages[0]
+
+    assert message.content.strip() == "Baseline ready."
+    assert message.reasoning is None
+    assert message.contentParts is not None
+    assert len(message.contentParts) == 1
+    assert message.contentParts[0]["type"] == "text"
+    assert message.contentParts[0]["text"].strip() == "Baseline ready."
+    assert "minimax:tool_call" not in str(message.metadata)
+    assert "query_stripe" not in str(message.metadata)
+
+
+def test_persist_chat_artifact_by_key_updates_persisted_message():
+    user_id = uuid4()
+    message_id = uuid4()
+    now = datetime.utcnow()
+    assistant_message = SimpleNamespace(
+        id=message_id,
+        role="assistant",
+        content=(
+            "Main drivers are concentrated in open invoices.\n\n"
+            '<antArtifact identifier="generated-artifact" type="application/vnd.stimulir.finance+json" '
+            'title="Revenue Dashboard - April 2026">\n{"old":true}\n</antArtifact>'
+        ),
+        sequence_number=1,
+        created_at=now,
+        json_response={
+            "artifacts": [
+                {
+                    "identifier": "generated-artifact",
+                    "title": "Revenue Dashboard - April 2026",
+                    "type": "application/vnd.stimulir.finance+json",
+                    "content": '{"old":true}',
+                }
+            ],
+            "contentParts": [
+                {
+                    "type": "text",
+                    "text": (
+                        "Main drivers are concentrated in open invoices.\n\n"
+                        '<antArtifact identifier="generated-artifact" type="application/vnd.stimulir.finance+json" '
+                        'title="Revenue Dashboard - April 2026">\n{"old":true}\n</antArtifact>'
+                    ),
+                }
+            ],
+        },
+        tool_calls=[],
+    )
+    chat = SimpleNamespace(
+        id=uuid4(),
+        title="Revenue session",
+        status="completed",
+        context_type="finance_chat_stream",
+        business_profile_id=None,
+        business_operation_id=None,
+        business_operation=None,
+        communication_session_key=f"{user_id}:chat-artifact-1",
+        model_name=None,
+        created_at=now,
+        completed_at=now,
+        messages=[assistant_message],
+    )
+    fake_db = SimpleNamespace(
+        execute=AsyncMock(side_effect=[_Result(scalar=chat)]),
+        commit=AsyncMock(),
+    )
+
+    app = _build_app(fake_db, user_id)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/chat-sessions/by-key/chat-artifact-1/artifacts",
+            json={
+                "messageId": str(message_id),
+                "artifactId": "finance:revenue-dashboard-april-2026",
+                "title": "Revenue Dashboard - April 2026",
+                "type": "application/vnd.stimulir.finance+json",
+                "content": '{"monthlyBilled":0,"cashCollected":0}',
+            },
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["success"] is True
+    assert payload["message"]["id"] == str(message_id)
+    assert payload["message"]["metadata"]["artifacts"][0]["content"] == '{"monthlyBilled":0,"cashCollected":0}'
+    assert '{"monthlyBilled":0,"cashCollected":0}' in payload["message"]["content"]
+    fake_db.commit.assert_awaited_once()

@@ -28,7 +28,8 @@ function normalizeType(type?: string): ArtifactType {
     normalized === 'application/vnd.stimulir.growth+json;v=1' ||
     normalized === 'application/vnd.stimulir.engineering+json' ||
     normalized === 'application/vnd.stimulir.engineering+json;v=1' ||
-    normalized === 'application/vnd.stimulir.grid+json'
+    normalized === 'application/vnd.stimulir.grid+json' ||
+    normalized === 'application/vnd.stimulir.workbook+json'
   ) {
     if (
       normalized === 'application/vnd.stimulir.finance+json' ||

@@ -43,6 +43,43 @@ is_port_listening() {
     lsof -nP -iTCP:"$port" -sTCP:LISTEN > /dev/null 2>&1
 }
 
+is_mount_listed() {
+    local mount_root="$1"
+    mount | grep -F " on ${mount_root} " > /dev/null 2>&1
+}
+
+is_nfs_mount_not_responding() {
+    local mount_root="$1"
+
+    nfsstat -m 2>/dev/null | awk -v target="${mount_root}" '
+        $0 ~ "^" target " from " { in_block=1; next }
+        in_block && $0 ~ /^$/ { exit(found ? 0 : 1) }
+        in_block && $0 ~ /Status flags:/ && $0 ~ /not responding/ { found=1; exit(0) }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
+force_unmount_path() {
+    local mount_root="$1"
+
+    if ! is_mount_listed "$mount_root"; then
+        return 0
+    fi
+
+    if umount -f "$mount_root" > /dev/null 2>&1; then
+        return 0
+    fi
+
+    if command -v diskutil > /dev/null 2>&1; then
+        diskutil unmount force "$mount_root" > /dev/null 2>&1 || true
+        if ! is_mount_listed "$mount_root"; then
+            return 0
+        fi
+    fi
+
+    ! is_mount_listed "$mount_root"
+}
+
 is_pid_running() {
     local pid="$1"
     if [ -z "$pid" ]; then
@@ -736,8 +773,21 @@ start_hybrie() {
 
     local mount_root="${HYBRIE_MOUNT_ROOT_HOST:-/Users/tosi-n/hybrie-mounts}"
     local required_model_dir="${mount_root%/}/models/public/qwen3-4b-instruct-2507"
+    local skip_model_probe=false
 
-    if [ ! -d "$mount_root" ] || [ ! -d "$required_model_dir" ]; then
+    if is_mount_listed "$mount_root" && is_nfs_mount_not_responding "$mount_root"; then
+        log_warn "HybrIE mount at ${mount_root} is not responding; force-unmounting stale NFS mount before restart."
+        if force_unmount_path "$mount_root"; then
+            log_info "Cleared stale HybrIE mount at ${mount_root}"
+        else
+            log_warn "Failed to clear stale HybrIE mount at ${mount_root}; skipping local model preflight"
+            skip_model_probe=true
+        fi
+    fi
+
+    if [ "$skip_model_probe" = true ]; then
+        log_warn "Skipping local model availability check while ${mount_root} remains mounted but unhealthy."
+    elif [ ! -d "$mount_root" ] || [ ! -d "$required_model_dir" ]; then
         log_warn "Local model not available in ${mount_root}; HybrIE will stay on the cloud lane until Adaptive Compute mounts it."
     fi
 
@@ -1004,9 +1054,9 @@ start_backend() {
     if [ -z "$backend_app_role" ]; then
         backend_app_role="${STIMULIR_BACKEND_APP_ROLE:-}"
         if [ -z "$backend_app_role" ]; then
-            backend_app_role="api"
-            log_info "Defaulting BACKEND_APP_ROLE=api for local startup"
-            log_info "Set STIMULIR_BACKEND_APP_ROLE=all only when you explicitly want workers and scheduler loops locally"
+            backend_app_role="all"
+            log_info "Defaulting BACKEND_APP_ROLE=all for local startup so API, workers, and scheduler loops share one backend container"
+            log_info "Set STIMULIR_BACKEND_APP_ROLE=api if you explicitly want API-only mode"
         else
             log_info "Defaulting BACKEND_APP_ROLE=${backend_app_role} from STIMULIR_BACKEND_APP_ROLE"
         fi
@@ -1089,6 +1139,56 @@ start_backend() {
     return 1
 }
 
+start_backend_scheduler() {
+    local backend_app_role="${BACKEND_APP_ROLE:-${APP_ROLE:-api}}"
+    if [ "$backend_app_role" = "all" ]; then
+        log_info "Skipping backend-scheduler because BACKEND_APP_ROLE=all already includes scheduler loops"
+        return 0
+    fi
+
+    local start_scheduler="${STIMULIR_START_BACKEND_SCHEDULER:-}"
+    if [ -z "$start_scheduler" ]; then
+        start_scheduler="true"
+        log_info "Defaulting STIMULIR_START_BACKEND_SCHEDULER=true so local scheduler/adaptive loops run"
+    fi
+
+    if ! is_true "$start_scheduler"; then
+        log_info "Skipping backend-scheduler (set STIMULIR_START_BACKEND_SCHEDULER=true to enable scheduler loops)"
+        return 0
+    fi
+
+    log_section "Backend Scheduler"
+    log_info "Starting backend-scheduler service..."
+    cd "$PROJECT_ROOT"
+
+    docker-compose --profile workers up -d backend-scheduler
+
+    local attempt=0
+    local max_attempts=30
+    while [ $attempt -lt $max_attempts ]; do
+        local scheduler_status
+        scheduler_status="$(compose_service_health_status backend-scheduler || true)"
+        case "$scheduler_status" in
+            running|healthy)
+                log_success "Backend scheduler is running"
+                return 0
+                ;;
+            exited|dead)
+                log_error "Backend scheduler entered ${scheduler_status} state during startup"
+                log_info "Recent backend-scheduler logs:"
+                docker-compose logs --tail=40 backend-scheduler | sed 's/^/  /'
+                return 1
+                ;;
+        esac
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+
+    log_error "Backend scheduler failed to report a running state within 60 seconds"
+    log_info "Check logs with: docker-compose logs backend-scheduler"
+    return 1
+}
+
 start_frontend() {
     log_section "Frontend (Vite)"
     log_info "Starting frontend dev server..."
@@ -1168,6 +1268,14 @@ show_status() {
         echo -e "  Backend API:            ${GREEN}RUNNING${NC} (http://localhost:${BACKEND_PORT})"
     else
         echo -e "  Backend API:            ${RED}DOWN${NC}"
+    fi
+
+    local backend_scheduler_status
+    backend_scheduler_status="$(compose_service_health_status backend-scheduler || true)"
+    if [ "$backend_scheduler_status" = "running" ] || [ "$backend_scheduler_status" = "healthy" ]; then
+        echo -e "  Backend Scheduler:      ${GREEN}RUNNING${NC}"
+    else
+        echo -e "  Backend Scheduler:      ${YELLOW}OPTIONAL/OFF${NC}"
     fi
 
     if curl -fsS "http://127.0.0.1:${HYBRIE_HOST_PORT}/v1/health" > /dev/null 2>&1; then
@@ -1323,6 +1431,7 @@ main() {
             maybe_start_default_code_runtime
             start_oasis_simulation_service
             start_backend
+            start_backend_scheduler
             start_frontend
             sleep 3
             show_status
@@ -1342,6 +1451,7 @@ main() {
             maybe_start_default_code_runtime
             start_oasis_simulation_service
             start_backend
+            start_backend_scheduler
             start_frontend
             sleep 3
             show_status

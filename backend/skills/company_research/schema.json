@@ -1,0 +1,22 @@
+{
+  "id": "company_research",
+  "name": "Growth Research",
+  "domain": "growth_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "company research",
+    "research companies",
+    "research accounts",
+    "research prospects",
+    "find prospects",
+    "target companies",
+    "prospect list",
+    "lead research",
+    "icp research",
+    "who should we sell to",
+    "market research on prospects"
+  ],
+  "output_format": "tool_intents",
+  "requires_data": ["serper", "browser_use", "growth_artifacts"],
+  "inline": false
+}

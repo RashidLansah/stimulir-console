@@ -434,6 +434,8 @@ function describeAnalysisToolStart(name: string, args?: Record<string, unknown>)
       return 'Clearing the signal from active review';
     case 'run_growth_radar':
       return 'Dispatching Demand Radar to gather fresh market evidence';
+    case 'run_growth_research':
+      return 'Dispatching Signal Research';
     case 'run_growth_experiment':
       return 'Dispatching the experiment runner';
     default:
@@ -464,6 +466,8 @@ function describeAnalysisToolResult(name: string): string {
       return 'Reviewing the updated signal queue';
     case 'run_growth_radar':
       return 'Waiting for Demand Radar to complete';
+    case 'run_growth_research':
+      return 'Waiting for Signal Research to complete';
     case 'run_growth_experiment':
       return 'Waiting for the experiment runner to complete';
     default:
@@ -646,11 +650,25 @@ function getGrowthWorkerTaskId(card: RuntimeExtAppCard): string | null {
 }
 
 function isGrowthWorkerCard(card: RuntimeExtAppCard): boolean {
+  const taskId = getGrowthWorkerTaskId(card);
+  const needsContentChainArtifactBackfill =
+    card.scope?.opsDomain === 'growth_ops'
+    && card.type === 'growth_content_chain'
+    && card.status === 'complete'
+    && !card.payload?.markdownArtifact;
+  const needsResearchArtifactBackfill =
+    card.scope?.opsDomain === 'growth_ops'
+    && card.type === 'growth_research'
+    && card.status === 'complete'
+    && (!card.payload?.gridArtifact || !card.payload?.artifactPayload);
   return (
     card.scope?.opsDomain === 'growth_ops'
-    && card.type === 'worker_dispatch_progress'
-    && Boolean(getGrowthWorkerTaskId(card))
-    && !isTerminalCardStatus(card.status)
+    && Boolean(taskId)
+    && (
+      (card.type === 'worker_dispatch_progress' && !isTerminalCardStatus(card.status))
+      || needsContentChainArtifactBackfill
+      || needsResearchArtifactBackfill
+    )
   );
 }
 
@@ -757,6 +775,14 @@ function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
     /<tool_intent_schema\b[^>]*>[\s\S]*?<\/tool_intent_schema>/gi,
     /<tool_intents\b[^>]*>[\s\S]*?<\/tool_intents>/gi,
     /<available_capabilities\b[^>]*>[\s\S]*?<\/available_capabilities>/gi,
+    /<minimax:tool_call\b[^>]*>[\s\S]*?<\/minimax:tool_call>/gi,
+    /<tool_call\b[^>]*>[\s\S]*?<\/tool_call>/gi,
+    /(?:\s*<invoke\b[^>]*>[\s\S]*?<\/invoke>\s*)+/gi,
+    /&lt;minimax:tool_call\b[\s\S]*?&lt;\/minimax:tool_call&gt;/gi,
+    /&lt;tool_call\b[\s\S]*?&lt;\/tool_call&gt;/gi,
+    /(?:\s*&lt;invoke\b[\s\S]*?&lt;\/invoke&gt;\s*)+/gi,
+    /\bminimax:tool_call\b\s*(?:<invoke\b[^>]*>[\s\S]*?<\/invoke>\s*)+(?:<\/minimax:tool_call>)?/gi,
+    /\btool_call\b\s*(?:<invoke\b[^>]*>[\s\S]*?<\/invoke>\s*)+(?:<\/tool_call>)?/gi,
     /<think\b[^>]*>[\s\S]*?<\/think>/gi,
     /```(?:json)?\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*```/gi,
     /(?:^|\n)\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*(?=\n|$)/gi,
@@ -776,6 +802,14 @@ function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
     '</tool_intents',
     '<available_capabilities',
     '</available_capabilities',
+    '<minimax:tool_call',
+    '</minimax:tool_call',
+    '<tool_call',
+    '</tool_call',
+    '<invoke',
+    '</invoke',
+    '<parameter',
+    '</parameter',
     '<think',
     '</think',
   ];
@@ -799,6 +833,20 @@ function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
     cleaned = `${cleaned.slice(0, lastThinkStart)}${trimEdges ? '' : HIDDEN_THINK_MARKER}`;
   }
 
+  for (const [startTag, endTag] of [
+    ['<minimax:tool_call', '</minimax:tool_call>'],
+    ['<tool_call', '</tool_call>'],
+    ['<invoke', '</invoke>'],
+  ] as const) {
+    const lower = cleaned.toLowerCase();
+    const startIndex = lower.lastIndexOf(startTag);
+    const closeIndex = lower.lastIndexOf(endTag);
+    if (startIndex >= 0 && startIndex > closeIndex) {
+      cleaned = cleaned.slice(0, startIndex);
+      break;
+    }
+  }
+
   const toolIntentBlockStarts = Array.from(
     cleaned.matchAll(/```(?:json)?\s*\{\s*"tool_intents"\s*:|(?:^|\n)\s*\{\s*"tool_intents"\s*:/gi)
   );
@@ -817,6 +865,12 @@ function stripHiddenPlanningMarkup(content: string, trimEdges = true): string {
     .replace(/<\/?tool_intent_schema[^>]*>/gi, '')
     .replace(/<\/?tool_intents[^>]*>/gi, '')
     .replace(/<\/?available_capabilities[^>]*>/gi, '')
+    .replace(/&lt;\/?(?:minimax:tool_call|tool_call|invoke|parameter)[\s\S]*?&gt;/gi, '')
+    .replace(/<\/?minimax:tool_call[^>]*>/gi, '')
+    .replace(/<\/?tool_call[^>]*>/gi, '')
+    .replace(/<\/?invoke[^>]*>/gi, '')
+    .replace(/<\/?parameter[^>]*>/gi, '')
+    .replace(/\bminimax:tool_call\b/gi, '')
     .replace(/<\/?think[^>]*>/gi, '')
     .replace(/\n{3,}/g, '\n\n');
 
@@ -1157,6 +1211,42 @@ function composeContentWithArtifact(
   return cleanedTrailing ? `${head}\n\n${cleanedTrailing}` : head;
 }
 
+function visibleAssistantText(content: string): string {
+  return stripArtifactMarkupFromText(stripHiddenPlanningMarkup(content)).trim();
+}
+
+function normalizeComparableAssistantText(content: string): string {
+  return visibleAssistantText(content).replace(/\s+/g, ' ').trim();
+}
+
+function shouldPreserveExistingArtifactProse(existingContent: string, completionSnapshot: string): boolean {
+  const cleanedSnapshot = stripHiddenPlanningMarkup(completionSnapshot);
+  if (!/<antArtifact\b/i.test(cleanedSnapshot)) return false;
+
+  const existingVisible = normalizeComparableAssistantText(existingContent);
+  if (!existingVisible) return false;
+
+  const snapshotVisible = normalizeComparableAssistantText(cleanedSnapshot);
+  if (!snapshotVisible) return true;
+  if (snapshotVisible === existingVisible) return false;
+  if (snapshotVisible.length >= existingVisible.length) return false;
+  return existingVisible.includes(snapshotVisible);
+}
+
+function mergeArtifactCompletionSnapshot(existingContent: string, completionSnapshot: string): string {
+  const existingVisible = visibleAssistantText(existingContent);
+  const cleanedSnapshot = stripHiddenPlanningMarkup(completionSnapshot).trim();
+  if (!existingVisible) return cleanedSnapshot;
+  if (!cleanedSnapshot) return stripHiddenPlanningMarkup(existingContent).trim();
+
+  const firstArtifactIndex = cleanedSnapshot.search(/<antArtifact\b/i);
+  if (firstArtifactIndex < 0) return cleanedSnapshot;
+
+  const artifactAndTrailingContent = cleanedSnapshot.slice(firstArtifactIndex).trim();
+  if (!artifactAndTrailingContent) return existingVisible;
+  return `${existingVisible}\n\n${artifactAndTrailingContent}`;
+}
+
 // Generate title from first message (fallback)
 function generateSessionTitleFallback(messages: ChatMessage[]): string {
   const firstUserMsg = messages.find(m => m.role === 'user');
@@ -1312,6 +1402,40 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       return next;
     });
   }, []);
+
+  const persistArtifact = useCallback(async (payload: {
+    messageId: string;
+    artifactId: string;
+    title: string;
+    type: string;
+    content: string;
+  }): Promise<ChatMessage | null> => {
+    const currentSessionId = sessionRef.current?.id || session?.id || '';
+    if (!currentSessionId) return null;
+    const persistedMessage = await chatSessionsApi.persistArtifact(currentSessionId, payload);
+    if (!persistedMessage?.id) return null;
+    const hydratedMessage = hydrateMessageTranscript(persistedMessage);
+
+    let nextMessages: ChatMessage[] = [];
+    setMessages((prev) => {
+      nextMessages = prev.map((message) =>
+        message.id === hydratedMessage.id ? hydratedMessage : message
+      );
+      return nextMessages;
+    });
+
+    if (nextMessages.length > 0) {
+      conversationRef.current = nextMessages.map((message) => ({
+        role: message.role as 'user' | 'assistant' | 'system',
+        content: message.content,
+      }));
+      if (useSimpleMode) {
+        saveConversationToStorage(currentSessionId, nextMessages);
+      }
+    }
+
+    return hydratedMessage;
+  }, [session?.id, useSimpleMode]);
 
   type NotionPickerState = {
     businessProfileId: string;
@@ -1710,6 +1834,23 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       onDisconnect: () => setIsConnected(false),
       onError: (err) => {
         const message = normalizeAgentChatError(err, 'Connection error');
+        setIsStreaming(false);
+        setStreamingMessageId(null);
+        setMessages((prev) =>
+          prev.map((msg, index) => {
+            if (index !== prev.length - 1 || msg.role !== 'assistant' || msg.status !== 'streaming') {
+              return msg;
+            }
+            return {
+              ...msg,
+              status: 'error' as MessageStatus,
+              content: String(msg.content || '').trim() || message,
+              contentParts: (msg.contentParts || []).map((part) =>
+                'streaming' in part ? { ...part, streaming: false } : part,
+              ),
+            };
+          }),
+        );
         setError(message);
         onError?.(message);
       },
@@ -1951,7 +2092,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       pinnedAttachmentsHashRef.current = null;
       systemPreambleHashRef.current = null;
 
-      if (autoConnect) {
+      if (autoConnect && hydratedSession.status === 'active') {
         connectStream(sessionId);
       }
 
@@ -3493,7 +3634,16 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               if (eventType === 'item.completed' || eventType === 'message_complete') {
                 const completedContent = stripHiddenPlanningMarkup(String(event.content || ''));
                 if (completedContent.trim()) {
-                  accumulatedContent = completedContent;
+                  const renderedBeforeCompletion = composeContentWithArtifact(
+                    accumulatedContent,
+                    streamingArtifact,
+                    trailingContentAfterArtifact
+                  );
+                  const nextCompletedContent =
+                    shouldPreserveExistingArtifactProse(renderedBeforeCompletion, completedContent)
+                      ? mergeArtifactCompletionSnapshot(renderedBeforeCompletion, completedContent)
+                      : completedContent;
+                  accumulatedContent = nextCompletedContent;
                   trailingContentAfterArtifact = '';
                   artifactStreamStarted = false;
                   streamingArtifact = null;
@@ -3501,7 +3651,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                     msg.id === assistantMsgId
                       ? {
                           ...msg,
-                          content: completedContent,
+                          content: nextCompletedContent,
                           contentParts: (() => {
                             const nextParts = [...(msg.contentParts || [])];
                             const textPartIndex = nextParts.findIndex((part) => part.type === 'text');
@@ -3509,11 +3659,11 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                               nextParts[textPartIndex] = {
                                 ...nextParts[textPartIndex],
                                 type: 'text',
-                                text: completedContent,
+                                text: nextCompletedContent,
                                 streaming: false,
                               };
                             } else {
-                              nextParts.push({ type: 'text', text: completedContent, streaming: false });
+                              nextParts.push({ type: 'text', text: nextCompletedContent, streaming: false });
                             }
                             return nextParts;
                           })(),
@@ -3652,6 +3802,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                     opsDomain: ((sessionMeta.opsDomain || sessionMeta.domain || financeContext.domain || 'finance_ops') as import('../api/capabilities').CapabilityScope['opsDomain']),
                     mode: 'chat',
                     monthKey: (sessionMeta.monthKey || sessionMeta.month_key || financeContext.month_key || null) as string | null,
+                    sessionId: (session?.id || sessionRef.current?.id || sessionMeta.sessionId || sessionMeta.session_id || null) as string | null,
+                    topicId: (sessionMeta.topicId || sessionMeta.topic_id || null) as string | null,
+                    modeContext: (sessionMeta.modeContext || sessionMeta.mode_context || sessionMeta.threadType || null) as import('../api/capabilities').CapabilityScope['modeContext'],
                   };
                   const runtimeCards: RuntimeExtAppCard[] = embeddedCards.map((card: any) => ({
                     ...card,
@@ -3751,6 +3904,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   opsDomain: ((sessionMeta.opsDomain || sessionMeta.domain || 'finance_ops') as import('../api/capabilities').CapabilityScope['opsDomain']),
                   mode: 'chat',
                   monthKey: (sessionMeta.monthKey as string | null) || null,
+                  sessionId: (session?.id || sessionRef.current?.id || sessionMeta.sessionId || sessionMeta.session_id || null) as string | null,
+                  topicId: (sessionMeta.topicId || sessionMeta.topic_id || null) as string | null,
+                  modeContext: (sessionMeta.modeContext || sessionMeta.mode_context || sessionMeta.threadType || null) as import('../api/capabilities').CapabilityScope['modeContext'],
                 };
                 const incomingCards: RuntimeExtAppCard[] = event.cards.map((card: any) => ({
                   ...card,
@@ -4590,6 +4746,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     dismissAction,
     clearPendingActions,
     clearExtAppCards,
+    setExtAppCards,
+    persistArtifact,
 
     // Auto mode actions
     executeAutoModeAction,

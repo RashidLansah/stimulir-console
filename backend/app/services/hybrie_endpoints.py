@@ -8,12 +8,24 @@ from typing import Iterable
 
 from app.core.config import settings
 
+_LOCAL_LOOPBACK_ALIAS = (
+    str(os.getenv("HYBRIE_LOCAL_HOST_ALIAS") or os.getenv("HYBRIE_LOCAL_MOUNT_ALIAS") or "hybrie")
+    .strip()
+    or "hybrie"
+)
+
 _DEFAULT_LOCAL_ENDPOINTS = (
     "http://hybrie:8080",
+    "http://host.docker.internal:8019",
+    f"http://{_LOCAL_LOOPBACK_ALIAS}:8019",
+    "http://localhost:8019",
+    "http://127.0.0.1:8019",
     "http://host.docker.internal:8011",
+    f"http://{_LOCAL_LOOPBACK_ALIAS}:8011",
     "http://localhost:8011",
     "http://127.0.0.1:8011",
     "http://host.docker.internal:8001",
+    f"http://{_LOCAL_LOOPBACK_ALIAS}:8001",
     "http://localhost:8001",
     "http://127.0.0.1:8001",
 )

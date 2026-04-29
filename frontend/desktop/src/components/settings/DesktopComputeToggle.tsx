@@ -21,6 +21,8 @@ import {
 
 type ComputeState = 'cloud' | 'connected' | 'disconnected' | 'installing'
 
+const AUTO_HEAL_COOLDOWN_MS = 30_000
+
 function resolveState(
   enabled: boolean,
   installing: boolean,
@@ -30,6 +32,15 @@ function resolveState(
   if (!enabled) return 'cloud'
   if (status?.running && status.endpointId && status.readiness?.d2lReady) return 'connected'
   return 'disconnected'
+}
+
+export function shouldAutoHealRuntime(status: HybrieRuntimeStatus | null): boolean {
+  if (!status) return false
+  if (!status.supported || !status.installed || !status.desiredEnabled) return false
+  if (!status.running) return true
+  if (!status.readiness?.mountReady || !status.readiness?.d2lReady) return true
+  if (!status.endpointId) return true
+  return false
 }
 
 const dotColor: Record<ComputeState, string> = {
@@ -66,7 +77,11 @@ function describeDesktopRuntime(state: ComputeState, status: HybrieRuntimeStatus
   const blockers: string[] = []
   if (!status.running) blockers.push('Runtime offline')
   if (!status.readiness?.mountReady) blockers.push('Mount not ready')
-  if (status.readiness?.mountReady && !status.readiness?.d2lReady) blockers.push('Adapter runtime not ready')
+  if (status.readiness?.mountReady && !status.readiness?.nativeCheckpointReady) {
+    blockers.push('Native adapter checkpoint not ready')
+  } else if (status.readiness?.mountReady && !status.readiness?.d2lReady) {
+    blockers.push('Adapter runtime not ready')
+  }
   if (status.running && !status.endpointId) blockers.push('Peer pending')
   return blockers.join(' · ') || 'Adaptive compute not ready'
 }
@@ -87,6 +102,7 @@ export function ComputeStatusDot({
   const [expanded, setExpanded] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const lastRegistrationRef = useRef<{ endpointId: string; at: number } | null>(null)
+  const lastAutoHealRef = useRef(0)
   const location = useLocation()
   const { activeProfile } = useBusiness()
   const {
@@ -99,6 +115,7 @@ export function ComputeStatusDot({
   const { addToast } = useToast()
   const { alert, prompt, select } = useAppDialog()
   const adaptiveComputeFeature = getFeature('adaptive_compute')
+  const activeBusinessProfileId = activeProfile?.id ?? null
   const adaptiveComputeAccessResolved = Boolean(
     activeProfile?.id &&
       aiAccessData?.business_profile_id &&
@@ -184,7 +201,27 @@ export function ComputeStatusDot({
 
     const syncNow = async (forceRegister = false) => {
       if (!shouldRenderAdaptiveCompute) return
-      const nextStatus = await getHybrieStatus()
+      let nextStatus = await getHybrieStatus()
+      const shouldRebindTenantArtifactScope = Boolean(
+        isDesktop &&
+          activeBusinessProfileId &&
+          nextStatus.desiredEnabled &&
+          String(nextStatus.businessProfileId || '') !== String(activeBusinessProfileId)
+      )
+      const shouldAutoHealNow =
+        isDesktop &&
+        !installing &&
+        (shouldRebindTenantArtifactScope || shouldAutoHealRuntime(nextStatus)) &&
+        Date.now() - lastAutoHealRef.current >= AUTO_HEAL_COOLDOWN_MS
+
+      if (shouldAutoHealNow) {
+        lastAutoHealRef.current = Date.now()
+        try {
+          nextStatus = await startHybrie({ businessProfileId: activeBusinessProfileId })
+        } catch (error) {
+          console.warn('[adaptive-compute] Auto-heal failed:', error)
+        }
+      }
       if (cancelled) return
       setStatus(nextStatus)
       setEnabled(nextStatus.desiredEnabled)
@@ -216,7 +253,7 @@ export function ComputeStatusDot({
       cancelled = true
       window.clearInterval(intervalId)
     }
-  }, [isDesktop, shouldRenderAdaptiveCompute, syncRuntimePeer])
+  }, [activeBusinessProfileId, installing, isDesktop, shouldRenderAdaptiveCompute, syncRuntimePeer])
 
   useEffect(() => {
     if (!adaptiveComputeAccessResolved || adaptiveComputeAccessible || !isDesktop) return
@@ -413,7 +450,7 @@ export function ComputeStatusDot({
         if (!s.installed) return
       }
       console.log('[adaptive-compute] Starting hybrie...')
-      const s = await startHybrie()
+      const s = await startHybrie({ businessProfileId: activeBusinessProfileId })
       console.log('[adaptive-compute] Start result:', JSON.stringify(s, null, 2))
       setStatus(s)
       setEnabled(Boolean(s.desiredEnabled))
@@ -427,7 +464,7 @@ export function ComputeStatusDot({
       console.error('[adaptive-compute] Toggle failed:', e)
       setInstalling(false)
     }
-  }, [enabled, isDesktop, refreshRuntimeStatus, shouldRenderAdaptiveCompute, status, syncRuntimePeer])
+  }, [activeBusinessProfileId, enabled, isDesktop, refreshRuntimeStatus, shouldRenderAdaptiveCompute, status, syncRuntimePeer])
 
   if (!shouldRenderAdaptiveCompute) {
     return null

@@ -444,6 +444,55 @@ export interface GrowthWorkerActivityResponse {
   queue: WorkerStatusResponse['queue'];
 }
 
+export interface ContentChainGenerateRequest {
+  topic: string;
+  angle?: string;
+  audience?: string;
+  anchor?: string;
+  platforms?: string[];
+  sourceTitle?: string;
+  sourceUrl?: string;
+  sourceMaterial?: string;
+  additionalContext?: string;
+  artifactName?: string;
+  simulate?: boolean;
+}
+
+export interface ContentChainQueueResponse {
+  success: boolean;
+  message: string;
+  task_id?: string;
+  task_ids?: string[];
+  topic?: string;
+  platforms?: string[];
+  platform_count?: number;
+  skill_id?: string;
+}
+
+export interface GrowthResearchRequest {
+  query?: string;
+  companies?: string[];
+  targetUrls?: string[];
+  icpContext?: string;
+  maxResults?: number;
+  artifactName?: string;
+  useBrowser?: boolean;
+  browserEnrichmentLimit?: number;
+  browserTimeoutSeconds?: number;
+}
+
+export interface GrowthResearchQueueResponse {
+  success: boolean;
+  message: string;
+  task_id?: string;
+  task_ids?: string[];
+  query?: string;
+  companies?: string[];
+  target_urls?: string[];
+  max_results?: number;
+  skill_id?: string;
+}
+
 export const workerApi = {
   /**
    * Get the status of the growth worker and task queue
@@ -550,11 +599,97 @@ export const growthOpsApi = {
   },
 
   getWorkerTasks: async (params: {
-    worker: 'radar' | 'experiment' | 'monitor';
+    worker: 'signal' | 'radar' | 'research' | 'experiment' | 'monitor';
     status?: string;
     limit?: number;
   }): Promise<GrowthOpsWorkerTasksResponse> => {
     const res = await apiClient.get(`${GROWTH_BASE}/ops/worker-tasks`, growthConfig(params));
+    return res.data;
+  },
+};
+
+export const contentChainApi = {
+  generate: async (
+    data: ContentChainGenerateRequest,
+    options?: { businessProfileId?: string }
+  ): Promise<ContentChainQueueResponse> => {
+    const scopedBusinessProfileId = resolveGrowthBusinessProfileId(options?.businessProfileId);
+    const args = {
+      topic: data.topic,
+      angle: data.angle,
+      audience: data.audience,
+      anchor: data.anchor,
+      platforms: data.platforms,
+      sourceTitle: data.sourceTitle,
+      sourceUrl: data.sourceUrl,
+      sourceMaterial: data.sourceMaterial,
+      additionalContext: data.additionalContext,
+      artifactName: data.artifactName,
+      simulate: data.simulate ?? true,
+    };
+    if (scopedBusinessProfileId) {
+      const response = await capabilitiesApi.execute({
+        key: 'generate_growth_content_chain',
+        scope: growthCapabilityScope(scopedBusinessProfileId),
+        args,
+        confirmed: true,
+      });
+      return (response.result.data?.result || { success: false, message: 'Failed to queue content chain' }) as ContentChainQueueResponse;
+    }
+    const res = await apiClient.post(`${GROWTH_BASE}/content-chain/generate`, {
+      topic: data.topic,
+      angle: data.angle,
+      audience: data.audience,
+      anchor: data.anchor,
+      platforms: data.platforms,
+      source_title: data.sourceTitle,
+      source_url: data.sourceUrl,
+      source_material: data.sourceMaterial,
+      additional_context: data.additionalContext,
+      artifact_name: data.artifactName,
+      simulate: data.simulate ?? true,
+    }, growthConfig());
+    return res.data;
+  },
+};
+
+export const growthResearchApi = {
+  run: async (
+    data: GrowthResearchRequest,
+    options?: { businessProfileId?: string }
+  ): Promise<GrowthResearchQueueResponse> => {
+    const scopedBusinessProfileId = resolveGrowthBusinessProfileId(options?.businessProfileId);
+    const args = {
+      query: data.query,
+      companies: data.companies,
+      targetUrls: data.targetUrls,
+      icpContext: data.icpContext,
+      maxResults: data.maxResults ?? 50,
+      artifactName: data.artifactName,
+      useBrowser: data.useBrowser ?? true,
+      browserEnrichmentLimit: data.browserEnrichmentLimit ?? 5,
+      browserTimeoutSeconds: data.browserTimeoutSeconds ?? 90,
+    };
+    if (scopedBusinessProfileId) {
+      const response = await capabilitiesApi.execute({
+        key: 'run_growth_research',
+        scope: growthCapabilityScope(scopedBusinessProfileId),
+        args,
+        confirmed: true,
+      });
+      return (response.result.data?.result || { success: false, message: 'Failed to queue Research' }) as GrowthResearchQueueResponse;
+    }
+    const res = await apiClient.post(`${GROWTH_BASE}/research/generate`, {
+      query: data.query,
+      companies: data.companies,
+      target_urls: data.targetUrls,
+      icp_context: data.icpContext,
+      max_results: data.maxResults ?? 50,
+      artifact_name: data.artifactName,
+      use_browser: data.useBrowser ?? true,
+      browser_enrichment_limit: data.browserEnrichmentLimit ?? 5,
+      browser_timeout_seconds: data.browserTimeoutSeconds ?? 90,
+    }, growthConfig());
     return res.data;
   },
 };
@@ -1888,6 +2023,8 @@ export const growthApi = {
   actionBatches: actionBatchesApi,
   workers: workersApi,
   ops: growthOpsApi,
+  contentChain: contentChainApi,
+  research: growthResearchApi,
   recordings: recordingsApi,
 };
 

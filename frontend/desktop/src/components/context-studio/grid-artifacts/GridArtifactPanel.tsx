@@ -4,16 +4,24 @@ import {
   buildEditedGridArtifactContent,
   buildGridDisplayModel,
   formatGridCellValue,
+  getGridArtifactWorkbookIssue,
   parseGridArtifactContent,
   stringifyGridCellValue,
   type GridDisplayCell,
   type GridDisplayColumn,
-  type GridDisplayRow,
+  type NormalizedGridArtifactEnvelope,
 } from '@/lib/types/grid-artifacts';
+import {
+  buildEditedWorkbookArtifactContent,
+  buildWorkbookDisplayModel,
+  parseWorkbookArtifactContent,
+  WORKBOOK_ARTIFACT_MIME,
+} from '@/lib/types/workbook-artifacts';
 import { cn } from '@/lib/utils';
 
 interface GridArtifactPanelProps {
   artifact: ArtifactRecord;
+  artifactKind?: 'grid' | 'workbook';
   className?: string;
   onRepairArtifact?: (artifact: ArtifactRecord) => void | Promise<void>;
   onSaveArtifact?: (artifact: ArtifactRecord, content: string) => void | Promise<void>;
@@ -26,8 +34,21 @@ interface GridSelection {
 
 type DraftEdits = Record<string, unknown>;
 
+type ParsedSpreadsheetArtifact = NormalizedGridArtifactEnvelope | null;
+
 function hasDraftEdit(edits: DraftEdits, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(edits, key);
+}
+
+function initialSheetId(parsed: ParsedSpreadsheetArtifact): string | null {
+  if (!parsed || parsed.model.kind !== 'sheet') return null;
+  const activeSheet = String(parsed.state.active_sheet || '').trim();
+  if (activeSheet) {
+    const matched = parsed.model.sheets.find((sheet) => sheet.id === activeSheet || sheet.name === activeSheet);
+    if (matched) return matched.id || matched.name || null;
+  }
+  const first = parsed.model.sheets[0];
+  return first?.id || first?.name || null;
 }
 
 function columnWidthClass(width?: GridDisplayColumn['width']): string {
@@ -131,75 +152,55 @@ function filterRows(
   );
 }
 
-function buildTsv(
-  columns: GridDisplayColumn[],
-  rows: Array<{ id: string; cells: GridDisplayCell[] }>,
-  edits: DraftEdits
-): string {
-  const header = columns.map((column) => column.label).join('\t');
-  const body = rows.map((row) =>
-    row.cells
-      .map((cell, index) => {
-        const draftApplied = hasDraftEdit(edits, cell.key);
-        return formatGridCellValue(
-          edits[cell.key] ?? cell.value,
-          columns[index]?.dataType || cell.dataType,
-          draftApplied ? undefined : cell.display
-        );
-      })
-      .join('\t')
+export function GridArtifactPanel({ artifact, artifactKind, className, onRepairArtifact, onSaveArtifact }: GridArtifactPanelProps) {
+  const isWorkbookArtifact = artifactKind === 'workbook' || artifact.type === WORKBOOK_ARTIFACT_MIME;
+  const parsed = useMemo<ParsedSpreadsheetArtifact>(
+    () => (isWorkbookArtifact ? parseWorkbookArtifactContent(artifact.content || '') : parseGridArtifactContent(artifact.content || '')),
+    [artifact.content, isWorkbookArtifact]
   );
-  return [header, ...body].join('\n');
-}
+  const [activeSheetId, setActiveSheetId] = useState<string | null>(null);
+  const [draftEdits, setDraftEdits] = useState<DraftEdits>({});
+  const display = useMemo(() => {
+    if (!parsed) return null;
+    const activeEnvelope =
+      !activeSheetId || parsed.model.kind !== 'sheet'
+        ? parsed
+        : {
+            ...parsed,
+            state: {
+              ...parsed.state,
+              active_sheet: activeSheetId,
+            },
+          };
+    const baseDisplay = isWorkbookArtifact ? buildWorkbookDisplayModel(activeEnvelope) : buildGridDisplayModel(activeEnvelope);
+    if (!isWorkbookArtifact || !baseDisplay || !Object.keys(draftEdits).length) return baseDisplay;
 
-function downloadBlob(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const objectUrl = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = objectUrl;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(objectUrl);
-}
-
-function downloadXlsx(
-  gridId: string,
-  columns: GridDisplayColumn[],
-  rows: GridDisplayRow[],
-  draftEdits: DraftEdits
-) {
-  void import('xlsx').then((XLSX) => {
-    const headers = columns.map((c) => c.label);
-    const data = rows.map((row) =>
-      row.cells.map((cell) => {
-        const draft = draftEdits[cell.key];
-        const value = draft !== undefined ? draft : cell.value;
-        return value;
-      })
-    );
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...data]);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
-    XLSX.writeFile(wb, `${gridId}.xlsx`);
-  });
-}
-
-export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSaveArtifact }: GridArtifactPanelProps) {
-  const parsed = useMemo(() => parseGridArtifactContent(artifact.content || ''), [artifact.content]);
-  const display = useMemo(() => (parsed ? buildGridDisplayModel(parsed) : null), [parsed]);
+    const editedContent = buildEditedWorkbookArtifactContent(parsed, baseDisplay, draftEdits);
+    const editedParsed = parseWorkbookArtifactContent(editedContent);
+    if (!editedParsed) return baseDisplay;
+    return buildWorkbookDisplayModel({
+      ...editedParsed,
+      state: {
+        ...editedParsed.state,
+        active_sheet: activeSheetId || undefined,
+      },
+    });
+  }, [activeSheetId, draftEdits, isWorkbookArtifact, parsed]);
   const gridRef = useRef<HTMLDivElement | null>(null);
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<{ columnId: string; direction: 'asc' | 'desc' } | null>(null);
   const [selection, setSelection] = useState<GridSelection | null>(null);
-  const [draftEdits, setDraftEdits] = useState<DraftEdits>({});
   const [editingCellKey, setEditingCellKey] = useState<string | null>(null);
   const [repairing, setRepairing] = useState(false);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [saveError, setSaveError] = useState<string | null>(null);
+  const workbookIssue = useMemo(() => getGridArtifactWorkbookIssue(parsed), [parsed]);
+
+  useEffect(() => {
+    setActiveSheetId(initialSheetId(parsed));
+  }, [artifact.content, parsed]);
 
   useEffect(() => {
     if (!display) {
@@ -211,6 +212,7 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
       setSaveError(null);
       return;
     }
+    setQuery('');
     const initialSort = display.state.sort?.[0];
     const columnId = String(initialSort?.column_id || initialSort?.column || '').trim();
     const direction = initialSort?.direction === 'desc' ? 'desc' : 'asc';
@@ -220,7 +222,7 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
     const selectedRow = Math.max(0, Number(display.state.selection?.row || 0));
     const selectedCol = Math.max(0, Number(display.state.selection?.col || 0));
     setSelection(display.rows.length && display.columns.length ? { row: selectedRow, col: selectedCol } : null);
-  }, [display?.gridId]);
+  }, [display?.gridId, display?.activeSheetId]);
 
   useEffect(
     () => () => {
@@ -289,7 +291,8 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
       return;
     }
 
-    const nextContent = buildEditedGridArtifactContent(parsed, display, draftEdits);
+    const buildEditedContent = isWorkbookArtifact ? buildEditedWorkbookArtifactContent : buildEditedGridArtifactContent;
+    const nextContent = buildEditedContent(parsed, display, draftEdits);
     if (nextContent === artifact.content) {
       return;
     }
@@ -300,7 +303,7 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
 
     saveTimerRef.current = window.setTimeout(() => {
       const saveSnapshot = { ...draftEdits };
-      const saveContent = buildEditedGridArtifactContent(parsed, display, saveSnapshot);
+      const saveContent = buildEditedContent(parsed, display, saveSnapshot);
       setSaveState('saving');
       setSaveError(null);
 
@@ -328,7 +331,7 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
         window.clearTimeout(saveTimerRef.current);
       }
     };
-  }, [artifact, display, draftEdits, onSaveArtifact, parsed, saveState]);
+  }, [artifact, display, draftEdits, isWorkbookArtifact, onSaveArtifact, parsed, saveState]);
 
   const handleRepairArtifact = async () => {
     if (!onRepairArtifact || repairing) return;
@@ -345,7 +348,11 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
       <div className={cn('space-y-3 p-4', className)}>
         <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <span>Grid artifact payload is invalid or uses an unsupported shape.</span>
+            <span>
+              {isWorkbookArtifact
+                ? 'Workbook artifact payload is invalid or uses an unsupported shape.'
+                : 'Grid artifact payload is invalid or uses an unsupported shape.'}
+            </span>
             {onRepairArtifact ? (
               <button
                 type="button"
@@ -353,7 +360,11 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
                 disabled={repairing}
                 className="inline-flex items-center rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {repairing ? 'Fixing artifact...' : 'Fix malformed artifact'}
+                {repairing
+                  ? 'Fixing artifact...'
+                  : isWorkbookArtifact
+                  ? 'Fix malformed workbook'
+                  : 'Fix malformed artifact'}
               </button>
             ) : null}
           </div>
@@ -364,26 +375,12 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
       </div>
     );
   }
-  const canExportCsv =
-    display.capabilities.export === true ||
-    (typeof display.capabilities.export === 'object' && display.capabilities.export.csv !== false);
-  const canExportJson =
-    display.capabilities.export === true ||
-    (typeof display.capabilities.export === 'object' && display.capabilities.export.json !== false);
-  const canExportXlsx =
-    display.capabilities.export === true ||
-    (typeof display.capabilities.export === 'object' && display.capabilities.export.xlsx !== false);
-
   const handleHeaderSort = (columnId: string) => {
     setSort((previous) => {
       if (!previous || previous.columnId !== columnId) return { columnId, direction: 'asc' };
       if (previous.direction === 'asc') return { columnId, direction: 'desc' };
       return null;
     });
-  };
-
-  const handleCopyVisible = async () => {
-    await navigator.clipboard.writeText(buildTsv(display.columns, visibleRows, draftEdits));
   };
 
   const startEditingCell = (row: number, col: number) => {
@@ -468,11 +465,11 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
   return (
     <div className={cn('space-y-4 p-4', className)}>
       <div className="overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)]">
-        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,28_30%_95%))] px-4 py-4">
+        <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,28_30%_95%))] px-4 py-4">
           <div className="space-y-2">
             <div>
               <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[hsl(var(--chat-muted,30_10%_55%))]">
-                Grid artifact
+                {isWorkbookArtifact ? 'Spreadsheet workbook' : 'Grid artifact'}
               </p>
               <h3 className="text-base font-semibold text-foreground">{display.title}</h3>
             </div>
@@ -510,51 +507,25 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
               )}
             </div>
           </div>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => void handleCopyVisible()}
-              className="rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-white px-3 py-2 text-xs font-medium text-foreground transition hover:bg-[hsl(var(--chat-bg,30_25%_98%))]"
-            >
-              Copy TSV
-            </button>
-            {canExportCsv && (
-              <button
-                type="button"
-                onClick={() =>
-                  downloadBlob(`${display.gridId}.csv`, buildTsv(display.columns, visibleRows, draftEdits), 'text/csv;charset=utf-8')
-                }
-                className="rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-white px-3 py-2 text-xs font-medium text-foreground transition hover:bg-[hsl(var(--chat-bg,30_25%_98%))]"
-              >
-                Download CSV
-              </button>
-            )}
-            {canExportJson && (
-              <button
-                type="button"
-                onClick={() =>
-                  downloadBlob(
-                    `${display.gridId}.json`,
-                    JSON.stringify(parsed, null, 2),
-                    'application/json;charset=utf-8'
-                  )
-                }
-                className="rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-white px-3 py-2 text-xs font-medium text-foreground transition hover:bg-[hsl(var(--chat-bg,30_25%_98%))]"
-              >
-                Download JSON
-              </button>
-            )}
-            {canExportXlsx && (
-              <button
-                type="button"
-                onClick={() => downloadXlsx(display.gridId, display.columns, visibleRows, draftEdits)}
-                className="rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-white px-3 py-2 text-xs font-medium text-foreground transition hover:bg-[hsl(var(--chat-bg,30_25%_98%))]"
-              >
-                Download XLSX
-              </button>
-            )}
-          </div>
         </div>
+
+        {workbookIssue && (
+          <div className="border-b border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span>{workbookIssue}</span>
+              {onRepairArtifact ? (
+                <button
+                  type="button"
+                  onClick={() => void handleRepairArtifact()}
+                  disabled={repairing}
+                  className="inline-flex items-center rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {repairing ? 'Fixing workbook...' : 'Fix workbook sheets'}
+                </button>
+              ) : null}
+            </div>
+          </div>
+        )}
 
         <div className="grid gap-3 border-b border-[hsl(var(--chat-border,30_15%_90%))] px-4 py-3 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,24rem)]">
           <label className="block space-y-1">
@@ -764,6 +735,33 @@ export function GridArtifactPanel({ artifact, className, onRepairArtifact, onSav
             </table>
           )}
         </div>
+
+        {display.sheets && display.sheets.length > 1 && (
+          <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] bg-white px-3 py-2">
+            <div className="flex items-end gap-1 overflow-x-auto scrollbar-hide" role="tablist" aria-label="Workbook sheets">
+              {display.sheets.map((sheet) => {
+                const isActive = sheet.id === display.activeSheetId || sheet.name === display.activeSheetName;
+                return (
+                  <button
+                    key={sheet.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => setActiveSheetId(sheet.id)}
+                    className={cn(
+                      'h-8 shrink-0 rounded-t-md border border-b-0 px-3 text-xs font-semibold transition-colors',
+                      isActive
+                        ? 'border-[hsl(var(--chat-accent,28_41%_63%))] bg-[hsl(var(--chat-accent-soft,28_30%_95%))] text-foreground'
+                        : 'border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg-assistant,0_0%_96%))] text-[hsl(var(--chat-muted,30_10%_55%))] hover:text-foreground'
+                    )}
+                  >
+                    {sheet.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {display.deltaCount > 0 && (
           <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-4 py-2 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">

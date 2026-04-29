@@ -767,6 +767,183 @@ def test_finance_chat_stream_keeps_onboarding_prompt_on_normal_stream_path(finan
     assert "get_business_profile_confirmation_card" not in stream_kwargs["system_prompt"]
 
 
+def test_finance_chat_routes_financial_model_setup_through_llm(finance_action_client):
+    client, _fake_db = finance_action_client
+    business_profile_id = uuid4()
+    fake_llm = MagicMock()
+    fake_llm.generate = AsyncMock(
+        return_value={
+            "success": True,
+            "content": "I need to decide whether to use connected revenue data or start fresh.",
+            "model": "test-finance-model",
+            "provider": "test",
+        }
+    )
+    assemble_prompt_mock = AsyncMock(return_value="BASE PROMPT")
+
+    with (
+        patch.object(
+            finance_chat,
+            "resolve_authorized_business_scope",
+            new=AsyncMock(
+                return_value=BusinessScope(
+                    business_profile_id=business_profile_id,
+                    profile=BusinessProfile(id=business_profile_id, name="Acme Corporation"),
+                )
+            ),
+        ),
+        patch.object(finance_chat, "prepare_cloud_query_charge", return_value={"business_profile_id": str(business_profile_id)}),
+        patch.object(finance_chat, "guard_cloud_query_credits", new=AsyncMock(return_value=None)),
+        patch.object(finance_chat, "track_cloud_query_credits", new=AsyncMock()),
+        patch.object(finance_chat, "ChatTraceLogger", return_value=_FakeTrace()),
+        patch.object(finance_chat, "_build_finance_assembled_prompt", new=assemble_prompt_mock),
+        patch.object(finance_chat, "maybe_select_adaptive_execution", new=AsyncMock(return_value=None)),
+        patch.object(finance_chat, "get_growth_llm", return_value=fake_llm),
+        patch.object(finance_chat, "_is_llm_ready", return_value=True),
+    ):
+        response = client.post(
+            "/api/v1/finance-chat/chat",
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Can we work on a financial model for Stimulir?",
+                    }
+                ],
+                "mode": "chat",
+                "context": {
+                    "business_profile_id": str(business_profile_id),
+                    "month_key": "2026-04",
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["model"] == "test-finance-model"
+    assert "connected revenue data" in data["content"]
+    assert "deterministic-finance-widget" not in json.dumps(data)
+    system_prompt = fake_llm.generate.await_args.kwargs["system_prompt"]
+    assert "<financial_modeling_setup_contract>" in system_prompt
+    assert "do not generate a workbook artifact in this turn" in system_prompt
+
+
+def test_finance_chat_stream_routes_financial_model_setup_through_skill(finance_action_client):
+    client, _fake_db = finance_action_client
+    business_profile_id = uuid4()
+    assemble_prompt_mock = AsyncMock(return_value="BASE PROMPT")
+
+    async def _dummy_stream(**_kwargs):
+        yield 'data: {"type":"done"}\n\n'
+
+    with (
+        patch.object(
+            finance_chat,
+            "resolve_authorized_business_scope",
+            new=AsyncMock(
+                return_value=BusinessScope(
+                    business_profile_id=business_profile_id,
+                    profile=BusinessProfile(id=business_profile_id, name="Acme Corporation"),
+                )
+            ),
+        ),
+        patch.object(
+            finance_chat,
+            "_augment_finance_prompt_context",
+            new=AsyncMock(
+                return_value={
+                    "business_profile_id": str(business_profile_id),
+                    "month_key": "2026-04",
+                }
+            ),
+        ),
+        patch.object(finance_chat, "_build_finance_assembled_prompt", new=assemble_prompt_mock),
+        patch("app.services.chat_capability_manifest.render_slack_team_members_context", new=AsyncMock(return_value=None)),
+        patch(
+            "app.services.skill_loader.match_and_format_skill",
+            new=AsyncMock(
+                return_value=(
+                    '<active_skill id="financial_modeling" name="Financial Modeling" format="artifact">skill</active_skill>',
+                    {
+                        "skill_id": "financial_modeling",
+                        "skill_name": "Financial Modeling",
+                        "skill_version": "1.0.0",
+                        "output_format": "artifact",
+                        "inline": False,
+                        "widget_type": None,
+                    },
+                )
+            ),
+        ),
+        patch("app.services.skill_loader.restore_skill_from_context", return_value=(None, None)),
+        patch.object(finance_chat, "_is_llm_ready", return_value=True),
+        patch.object(
+            finance_chat.workspace_tool_runtime_orchestrator,
+            "resolve_lane",
+            return_value=SimpleNamespace(use_sandbox=True, mode="force", sandbox_enabled=True),
+        ),
+        patch.object(
+            finance_chat.workspace_tool_runtime_orchestrator,
+            "stream_chat_turn",
+            side_effect=lambda **kwargs: _dummy_stream(**kwargs),
+        ) as stream_turn_mock,
+    ):
+        response = client.post(
+            "/api/v1/finance-chat/chat/stream",
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Build a financial model for the next 12 months",
+                    }
+                ],
+                "mode": "chat",
+                "context": {
+                    "business_profile_id": str(business_profile_id),
+                    "month_key": "2026-04",
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.text.strip()
+    stream_turn_mock.assert_called_once()
+    stream_kwargs = stream_turn_mock.call_args.kwargs
+    assert stream_kwargs["context"]["_active_skill"]["skill_id"] == "financial_modeling"
+    assert '<active_skill id="financial_modeling"' in stream_kwargs["system_prompt"]
+    assert "<financial_modeling_setup_contract>" in stream_kwargs["system_prompt"]
+    assert "do not generate a workbook artifact in this turn" in stream_kwargs["system_prompt"]
+
+
+def test_financial_model_baseline_choice_does_not_repeat_after_selection():
+    assert finance_chat._should_offer_financial_model_baseline_choice(
+        "Build a financial model for the next 12 months"
+    )
+    assert not finance_chat._artifact_required({}, "Build a financial model for the next 12 months")
+    assert not finance_chat._should_offer_financial_model_baseline_choice(
+        "Use existing baseline for the financial model with actual Stripe revenue and accounting transactions"
+    )
+    assert not finance_chat._should_offer_financial_model_baseline_choice(
+        "Start fresh financial model from scratch"
+    )
+    assert not finance_chat._artifact_required(
+        {},
+        "Use existing baseline for the financial model. Retrieve available Stripe revenue first using tool_intents and ask me for missing assumptions before generating.",
+    )
+    assert finance_chat._artifact_required(
+        {},
+        "Generate the financial model now using the existing baseline",
+    )
+    assert (
+        finance_chat._preferred_artifact_type(
+            {},
+            "Generate the financial model now using the existing baseline",
+        )
+        == finance_chat.WORKBOOK_ARTIFACT_TYPE
+    )
+
+
 def test_finance_chat_infers_typed_revenue_artifact_from_prompt(finance_action_client):
     client, _fake_db = finance_action_client
     business_profile_id = uuid4()

@@ -213,3 +213,9 @@ crash.log
 
 # Local desktop release artifacts
 frontend/desktop/release/
+
+# Local HyperFrames video drafts
+videos/
+
+# Local HybrIE/adapter runtime state
+.candle-vllm/

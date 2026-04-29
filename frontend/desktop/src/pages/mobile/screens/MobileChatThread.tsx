@@ -10,7 +10,7 @@ import { ContextStudio } from '@/components/context-studio/ContextStudio';
 import type { ChatAttachment } from '@/lib/types/agent-chat';
 import apiClient from '@/lib/api/client';
 import type { ContextStudioPinnedItem } from '@/components/context-studio/ContextStudio';
-import { growthOpsApi, experimentsApi, leadsApi, signalsApi } from '@/lib/api/growth';
+import { growthOpsApi, growthResearchApi, experimentsApi, leadsApi, signalsApi } from '@/lib/api/growth';
 import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
 import { parseMobileEntityId, type MobileEntityRef } from '../lib/entity-id';
@@ -181,7 +181,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
   }, [taskId, taskIds.length]);
 
   const handleInvokeGrowthTool = useCallback(
-    async (tool: 'growth_radar' | 'growth_experiment' | 'growth_apply_lead', payload?: { pinnedItems?: ContextStudioPinnedItem[] }) => {
+    async (tool: 'growth_radar' | 'growth_research' | 'growth_experiment' | 'growth_apply_lead', payload?: { pinnedItems?: ContextStudioPinnedItem[] }) => {
       if (opsDomain !== 'growth') return;
       if (tool === 'growth_apply_lead') {
         const leadFromPins = (payload?.pinnedItems || []).find(
@@ -209,6 +209,29 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
         }
         await growthOpsApi.runRadar({ business_profile_id: activeProfile.id });
         addToast('Demand Radar triggered', 'success');
+        return;
+      }
+      if (tool === 'growth_research') {
+        if (!activeProfile?.id) {
+          addToast('Select a business profile before running Research', 'warning');
+          return;
+        }
+        const companies = (payload?.pinnedItems || [])
+          .map((item) => String(item.json?.company_name || item.json?.company || item.title || '').trim())
+          .filter(Boolean);
+        if (companies.length === 0) {
+          addToast('Describe the research brief in chat, or pin company/lead context before using @research.', 'info');
+          return;
+        }
+        await growthResearchApi.run(
+          {
+            companies,
+            maxResults: 10,
+            artifactName: 'Signal Research',
+          },
+          { businessProfileId: activeProfile.id }
+        );
+        addToast('Research triggered', 'success');
         return;
       }
       const drafts = await experimentsApi.list('draft');
@@ -252,8 +275,9 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
   }, [latestArtifactId, openArtifact]);
   const growthAvailableTools = useMemo(() => {
     if (opsDomain !== 'growth') return undefined;
-    const tools: Array<'growth_radar' | 'growth_experiment' | 'growth_apply_lead'> = [];
+    const tools: Array<'growth_radar' | 'growth_research' | 'growth_experiment' | 'growth_apply_lead'> = [];
     if (isWorkerActionable('growth_radar')) tools.push('growth_radar');
+    if (isWorkerActionable('growth_worker')) tools.push('growth_research');
     if (isWorkerActionable('market_simulation')) tools.push('growth_experiment');
     if (isWorkerActionable('growth_worker')) tools.push('growth_apply_lead');
     return tools;

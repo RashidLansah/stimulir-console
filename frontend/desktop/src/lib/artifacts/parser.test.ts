@@ -55,6 +55,7 @@ describe('artifact parser', () => {
     expect(toArtifactType('application/vnd.ant.react')).toBe('application/vnd.ant.react');
     expect(toArtifactType('application/vnd.stimulir.finance+json')).toBe('application/vnd.stimulir.finance+json');
     expect(toArtifactType('application/vnd.stimulir.grid+json')).toBe('application/vnd.stimulir.grid+json');
+    expect(toArtifactType('application/vnd.stimulir.workbook+json')).toBe('application/vnd.stimulir.workbook+json');
   });
 
   it('classifies stimulir widget payloads as inline widgets', () => {

@@ -512,6 +512,16 @@ export interface UseAgentChatReturn {
   dismissAction: (action: ActionProposal) => void;
   clearPendingActions: () => void;
   clearExtAppCards: () => void;
+  setExtAppCards: (
+    value: RuntimeExtAppCard[] | ((prev: RuntimeExtAppCard[]) => RuntimeExtAppCard[])
+  ) => void;
+  persistArtifact: (payload: {
+    messageId: string;
+    artifactId: string;
+    title: string;
+    type: string;
+    content: string;
+  }) => Promise<ChatMessage | null>;
 
   // Auto mode actions
   executeAutoModeAction: (action: AutoModeActionProposal, autoExecuted?: boolean) => Promise<{ success: boolean; message?: string; error?: string }>;

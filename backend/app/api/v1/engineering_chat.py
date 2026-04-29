@@ -1803,6 +1803,10 @@ async def engineering_chat_stream(
                     chat_session_id=str((request.context or {}).get("sessionId", "") or ""),
                 )
                 _stream_context["_skill_execution_id"] = str(_skill_exec.id)
+                # Streaming responses can outlive the request-scoped DB dependency.
+                # Persist the activation before returning the stream so the
+                # feedback dispatcher can later observe the outcome update.
+                await db.commit()
             except Exception as _rec_exc:
                 logger.debug("Skill execution recording failed: %s", _rec_exc)
         elif not workspace_mode:

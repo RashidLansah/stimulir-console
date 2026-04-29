@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+_TERMINAL_INVOCATION_RESULT_STATUSES = {"completed", "failed", "dismissed", "superseded", "abandoned"}
+
 # Provider classification for onboarding status logic.
 # Accounting providers are the primary onboarding gate; bank feed providers
 # are a secondary recommendation.
@@ -610,7 +612,7 @@ async def get_invocation_status(
         capabilityKey=invocation.capability_key or "",
         updatedAt=invocation.updated_at.isoformat() if invocation.updated_at else "",
         cards=[ExtAppCard(**c) for c in cards_raw if isinstance(c, dict)],
-        result=inv_result if invocation.status in ("completed", "failed") else None,
+        result=inv_result if invocation.status in _TERMINAL_INVOCATION_RESULT_STATUSES else None,
     )
 
 
@@ -648,7 +650,7 @@ async def batch_invocation_status(
             capabilityKey=inv.capability_key or "",
             updatedAt=inv.updated_at.isoformat() if inv.updated_at else "",
             cards=[ExtAppCard(**c) for c in cards_raw if isinstance(c, dict)],
-            result=inv_result if inv.status in ("completed", "failed") else None,
+            result=inv_result if inv.status in _TERMINAL_INVOCATION_RESULT_STATUSES else None,
         ))
 
     return BatchStatusResponse(invocations=items)

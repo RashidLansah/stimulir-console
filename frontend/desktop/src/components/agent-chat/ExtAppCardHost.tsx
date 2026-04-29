@@ -8,6 +8,7 @@ import {
   Cpu,
   ExternalLink,
   FileEdit,
+  FileText,
   Link2,
   ChevronDown,
   ChevronRight,
@@ -31,6 +32,7 @@ import {
   type ExtAppSection,
   type RuntimeExtAppCard,
 } from '@/lib/api/capabilities';
+import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { storeReturnTo } from '@/lib/navigation/continuity';
 import { useToast } from '@/components/ui/toaster';
 import { cn } from '@/lib/utils';
@@ -84,10 +86,13 @@ function cardIcon(card: RuntimeExtAppCard) {
   if (card.type === 'batch_approval_summary') return CheckSquare;
   if (card.type === 'sync_status') return RefreshCw;
   if (card.type === 'worker_dispatch_progress') return Cpu;
+  if (card.type === 'growth_content_chain') return FileText;
+  if (card.type === 'growth_research') return Building2;
   if (card.type === 'growth_radar_results') return Radar;
   if (card.type === 'growth_segment_compare') return BarChart3;
   if (card.type === 'growth_experiment_summary') return Sparkles;
   if (card.type === 'growth_analysis_report') return Workflow;
+  if (card.type === 'growth_signal_grid') return FileText;
   return CheckCircle2;
 }
 
@@ -103,6 +108,52 @@ function stepNumber(card: RuntimeExtAppCard): number {
 
 function cardDescription(card: RuntimeExtAppCard): string {
   return String(card.description || card.subtitle || card.payload?.message || '').trim();
+}
+
+function artifactPayloadFromRecord(raw: unknown): ParsedArtifactPayload | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const content = String(record.content || '').trim();
+  const identifier = String(record.identifier || record.id || '').trim();
+  const title = String(record.title || identifier || 'Generated artifact').trim();
+  const type = String(record.type || 'text/markdown').trim();
+  if (!content && !identifier && !title) return null;
+  return {
+    id: String(record.id || identifier || '').trim() || undefined,
+    identifier: identifier || undefined,
+    title,
+    type,
+    content,
+  };
+}
+
+function artifactPayloadsFromCard(card: RuntimeExtAppCard): ParsedArtifactPayload[] {
+  const payloads = [
+    artifactPayloadFromRecord(card.payload?.markdownArtifact),
+    artifactPayloadFromRecord(card.payload?.gridArtifact),
+    artifactPayloadFromRecord(card.payload?.artifactPayload),
+  ].filter((payload): payload is ParsedArtifactPayload => Boolean(payload));
+  const seen = new Set<string>();
+  return payloads.filter((payload) => {
+    const key = `${payload.identifier || payload.id || payload.title}:${payload.type}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function queuedArtifactPayloadFromCard(card: RuntimeExtAppCard): ParsedArtifactPayload | null {
+  const workerType = String(card.payload?.workerType || '').trim().toLowerCase();
+  if (card.type !== 'worker_dispatch_progress' || workerType !== 'content skill graph') return null;
+  const topic = Array.isArray(card.payload?.keywords)
+    ? String((card.payload.keywords as unknown[])[0] || '').trim()
+    : '';
+  return {
+    identifier: String(card.payload?.taskId || card.cardId || 'growth-content-chain-pending').trim(),
+    title: topic ? `${topic} - Content Chain` : 'Content chain artifact',
+    type: 'text/markdown',
+    content: '',
+  };
 }
 
 function fallbackActions(card: RuntimeExtAppCard): ExtAppAction[] {
@@ -197,6 +248,41 @@ function CollapsibleSection({ section, children }: { section: ExtAppSection; chi
       </button>
       {expanded && children}
     </div>
+  );
+}
+
+function ArtifactPreviewCard({
+  artifact,
+  status,
+  onOpenArtifact,
+}: {
+  artifact: ParsedArtifactPayload;
+  status: RuntimeExtAppCard['status'];
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+}) {
+  const hasContent = Boolean(String(artifact.content || '').trim());
+  const isLoading = !hasContent && !isTerminalStatus(status);
+  const label = hasContent ? 'Open artifact' : isLoading ? 'Artifact queued' : 'Artifact pending';
+  const visibleType = hasContent ? String(artifact.type || '').trim() : '';
+  return (
+    <button
+      type="button"
+      onClick={() => onOpenArtifact?.(artifact)}
+      disabled={!onOpenArtifact}
+      className="group/artifact flex w-full items-center gap-3 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 text-left shadow-[var(--chat-shadow-sm)] transition-all hover:border-[hsl(var(--chat-accent,27_55%_63%))]/30 hover:shadow-[var(--chat-shadow-md)] disabled:cursor-default"
+    >
+      <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+        {isLoading ? <Loader2 className="h-[18px] w-[18px] animate-spin" /> : <FileText className="h-[18px] w-[18px]" />}
+      </div>
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-semibold text-foreground">{artifact.title || artifact.identifier || 'Generated artifact'}</p>
+        {visibleType ? <p className="truncate text-xs text-muted-foreground">{visibleType}</p> : null}
+      </div>
+      <span className="rounded-full bg-secondary px-2 py-1 text-[11px] font-medium text-muted-foreground">
+        {label}
+      </span>
+      {hasContent ? <ExternalLink className="h-4 w-4 text-muted-foreground opacity-0 transition-opacity group-hover/artifact:opacity-100" /> : null}
+    </button>
   );
 }
 
@@ -435,7 +521,13 @@ function SyncStatusBody({ card }: { card: RuntimeExtAppCard }) {
   );
 }
 
-function WorkerDispatchProgressBody({ card }: { card: RuntimeExtAppCard }) {
+function WorkerDispatchProgressBody({
+  card,
+  onOpenArtifact,
+}: {
+  card: RuntimeExtAppCard;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+}) {
   const workerType = String(card.payload?.workerType || '').trim();
   const taskId = String(card.payload?.taskId || '').trim();
   const output = String(card.payload?.output || '').trim();
@@ -465,7 +557,9 @@ function WorkerDispatchProgressBody({ card }: { card: RuntimeExtAppCard }) {
         ? 'text-rose-600'
         : card.status === 'in_progress'
           ? 'text-amber-600'
-          : 'text-slate-500';
+        : 'text-slate-500';
+  const artifactPayloads = artifactPayloadsFromCard(card);
+  const queuedArtifact = artifactPayloads.length === 0 ? queuedArtifactPayloadFromCard(card) : null;
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
@@ -478,6 +572,17 @@ function WorkerDispatchProgressBody({ card }: { card: RuntimeExtAppCard }) {
         {card.status === 'in_progress' ? <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-600" /> : null}
       </div>
       {statusText ? <p className="text-xs text-muted-foreground">{statusText}</p> : null}
+      {artifactPayloads.map((artifact) => (
+        <ArtifactPreviewCard
+          key={`${artifact.identifier || artifact.id || artifact.title}:${artifact.type}`}
+          artifact={artifact}
+          status={card.status}
+          onOpenArtifact={onOpenArtifact}
+        />
+      ))}
+      {queuedArtifact ? (
+        <ArtifactPreviewCard artifact={queuedArtifact} status={card.status} onOpenArtifact={onOpenArtifact} />
+      ) : null}
       {(keywords.length > 0 || lookbackLabel || resultCount > 0 || signalCount > 0) ? (
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           {keywords.length > 0 ? <span className="rounded-full bg-secondary px-2 py-1 text-foreground">{keywords.join(', ')}</span> : null}
@@ -495,7 +600,13 @@ function WorkerDispatchProgressBody({ card }: { card: RuntimeExtAppCard }) {
   );
 }
 
-function GrowthRadarResultsBody({ card }: { card: RuntimeExtAppCard }) {
+function GrowthRadarResultsBody({
+  card,
+  onOpenArtifact,
+}: {
+  card: RuntimeExtAppCard;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+}) {
   const platform = String(card.payload?.platform || '').trim();
   const lookbackLabel = String(card.payload?.lookbackLabel || '').trim();
   const signalCount = Number(card.payload?.signalCount || 0);
@@ -505,9 +616,18 @@ function GrowthRadarResultsBody({ card }: { card: RuntimeExtAppCard }) {
   const signalHighlights = Array.isArray(card.payload?.signalHighlights)
     ? (card.payload?.signalHighlights as Array<Record<string, unknown>>)
     : [];
+  const artifactPayloads = artifactPayloadsFromCard(card);
 
   return (
     <div className="space-y-3">
+      {artifactPayloads.map((artifact) => (
+        <ArtifactPreviewCard
+          key={`${artifact.identifier || artifact.id || artifact.title}:${artifact.type}`}
+          artifact={artifact}
+          status={card.status}
+          onOpenArtifact={onOpenArtifact}
+        />
+      ))}
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         {platform ? <span className="rounded-full bg-secondary px-2 py-1 text-foreground">{platform}</span> : null}
         {lookbackLabel ? <span className="rounded-full bg-secondary px-2 py-1">{lookbackLabel}</span> : null}
@@ -577,6 +697,66 @@ function GrowthRadarResultsBody({ card }: { card: RuntimeExtAppCard }) {
   );
 }
 
+function GrowthResearchBody({
+  card,
+  onOpenArtifact,
+}: {
+  card: RuntimeExtAppCard;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+}) {
+  const query = String(card.payload?.query || '').trim();
+  const rowCount = Number(card.payload?.rowCount || 0);
+  const topCompanies = Array.isArray(card.payload?.topCompanies)
+    ? (card.payload.topCompanies as Array<Record<string, unknown>>)
+    : [];
+  const artifactPayloads = artifactPayloadsFromCard(card);
+
+  return (
+    <div className="space-y-3">
+      {artifactPayloads.map((artifact) => (
+        <ArtifactPreviewCard
+          key={`${artifact.identifier || artifact.id || artifact.title}:${artifact.type}`}
+          artifact={artifact}
+          status={card.status}
+          onOpenArtifact={onOpenArtifact}
+        />
+      ))}
+      <div className="rounded-xl border border-border bg-background p-3">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <div className="text-sm font-semibold text-foreground">Signal Research</div>
+            <p className="mt-1 text-xs text-muted-foreground">{rowCount} companie(s) researched</p>
+          </div>
+          <span className="rounded-full bg-secondary px-2 py-1 text-xs text-foreground">Research</span>
+        </div>
+        {query ? <p className="mt-2 text-sm text-foreground">{query}</p> : null}
+      </div>
+      {topCompanies.length > 0 ? (
+        <div className="grid gap-2">
+          {topCompanies.slice(0, 4).map((item, index) => {
+            const name = String(item.companyName || `Company ${index + 1}`).trim();
+            const score = item.icpFitScore != null ? String(item.icpFitScore) : '';
+            const reasoning = String(item.fitReasoning || '').trim();
+            const website = String(item.website || '').trim();
+            return (
+              <div key={`${name}:${index}`} className="rounded-xl border border-border bg-background p-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-foreground">{name}</div>
+                    {website ? <div className="truncate text-xs text-muted-foreground">{website}</div> : null}
+                  </div>
+                  {score ? <span className="rounded-full bg-secondary px-2 py-1 text-xs text-foreground">ICP {score}</span> : null}
+                </div>
+                {reasoning ? <p className="mt-2 text-xs text-muted-foreground">{reasoning}</p> : null}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function GrowthExperimentSummaryBody({ card }: { card: RuntimeExtAppCard }) {
   const experimentName = String(card.payload?.experimentName || '').trim();
   const hypothesis = String(card.payload?.hypothesis || '').trim();
@@ -622,6 +802,85 @@ function GrowthExperimentSummaryBody({ card }: { card: RuntimeExtAppCard }) {
               </div>
             ))}
           </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function GrowthContentChainBody({
+  card,
+  onOpenArtifact,
+}: {
+  card: RuntimeExtAppCard;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+}) {
+  const topic = String(card.payload?.topic || '').trim();
+  const artifactName = String(card.payload?.artifactName || '').trim();
+  const artifactId = String(card.payload?.artifactId || '').trim();
+  const summary = String(card.payload?.summary || card.description || '').trim();
+  const markdownArtifact = card.payload?.markdownArtifact && typeof card.payload.markdownArtifact === 'object'
+    ? card.payload.markdownArtifact as Record<string, unknown>
+    : null;
+  const markdownTitle = String(markdownArtifact?.title || '').trim();
+  const platforms = Array.isArray(card.payload?.platforms)
+    ? (card.payload.platforms as unknown[]).map((item) => String(item || '').trim()).filter(Boolean)
+    : [];
+  const platformOutputs = Array.isArray(card.payload?.platformOutputs)
+    ? (card.payload.platformOutputs as Array<Record<string, unknown>>)
+    : [];
+  const artifactPayloads = artifactPayloadsFromCard(card);
+
+  return (
+    <div className="space-y-3">
+      {artifactPayloads.map((artifact) => (
+        <ArtifactPreviewCard
+          key={`${artifact.identifier || artifact.id || artifact.title}:${artifact.type}`}
+          artifact={artifact}
+          status={card.status}
+          onOpenArtifact={onOpenArtifact}
+        />
+      ))}
+      {(topic || artifactName || artifactId) ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          {topic ? <div className="text-sm font-semibold text-foreground">{topic}</div> : null}
+          {artifactName ? <p className="mt-1 text-xs text-muted-foreground">{artifactName}</p> : null}
+          {markdownArtifact ? (
+            <p className="mt-2 text-xs font-medium text-foreground">
+              Markdown artifact ready{markdownTitle ? `: ${markdownTitle}` : ''}
+            </p>
+          ) : null}
+          {artifactId ? <p className="mt-2 font-mono text-[11px] text-muted-foreground">{artifactId}</p> : null}
+        </div>
+      ) : null}
+      {summary ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          <p className="text-sm text-foreground">{summary}</p>
+        </div>
+      ) : null}
+      {platforms.length > 0 ? (
+        <div className="flex flex-wrap gap-2 text-xs">
+          {platforms.map((platform) => (
+            <span key={platform} className="rounded-full bg-secondary px-2 py-1 text-foreground">
+              {platform.replace(/_/g, ' ')}
+            </span>
+          ))}
+        </div>
+      ) : null}
+      {platformOutputs.length > 0 ? (
+        <div className="grid gap-2 sm:grid-cols-2">
+          {platformOutputs.map((item, index) => {
+            const platform = String(item.platform || `Platform ${index + 1}`).replace(/_/g, ' ').trim();
+            const title = String(item.title || '').trim();
+            const format = String(item.format || '').trim();
+            return (
+              <div key={`${platform}:${index}`} className="rounded-xl border border-border bg-background p-3">
+                <div className="text-[11px] uppercase tracking-wide text-muted-foreground">{platform}</div>
+                {title ? <div className="mt-1 text-sm font-medium text-foreground">{title}</div> : null}
+                {format ? <div className="mt-1 text-xs text-muted-foreground">{format}</div> : null}
+              </div>
+            );
+          })}
         </div>
       ) : null}
     </div>
@@ -706,11 +965,13 @@ function EmbeddedCardBody({
   onDraftChange,
   onPersistField,
   onSendPrompt,
+  onOpenArtifact,
 }: {
   card: RuntimeExtAppCard;
   onDraftChange: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
   onPersistField: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
   onSendPrompt?: (prompt: string) => void;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
 }) {
   const sections = Array.isArray(card.sections) ? card.sections : [];
   return (
@@ -718,8 +979,22 @@ function EmbeddedCardBody({
       {card.type === 'task_detail_edit' ? <TaskDetailEditBody card={card} /> : null}
       {card.type === 'batch_approval_summary' ? <BatchApprovalSummaryBody card={card} /> : null}
       {card.type === 'sync_status' ? <SyncStatusBody card={card} /> : null}
-      {card.type === 'worker_dispatch_progress' ? <WorkerDispatchProgressBody card={card} /> : null}
-      {card.type === 'growth_radar_results' ? <GrowthRadarResultsBody card={card} /> : null}
+      {card.type === 'worker_dispatch_progress' ? <WorkerDispatchProgressBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
+      {card.type === 'growth_content_chain' ? <GrowthContentChainBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
+      {card.type === 'growth_research' ? <GrowthResearchBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
+      {card.type === 'growth_radar_results' ? <GrowthRadarResultsBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
+      {card.type === 'growth_signal_grid' ? (
+        <div className="space-y-3">
+          {artifactPayloadsFromCard(card).map((artifact) => (
+            <ArtifactPreviewCard
+              key={`${artifact.identifier || artifact.id || artifact.title}:${artifact.type}`}
+              artifact={artifact}
+              status={card.status}
+              onOpenArtifact={onOpenArtifact}
+            />
+          ))}
+        </div>
+      ) : null}
       {card.type === 'growth_experiment_summary' ? <GrowthExperimentSummaryBody card={card} /> : null}
       {card.type === 'growth_segment_compare' ? <GrowthSegmentCompareBody card={card} /> : null}
       {card.type === 'growth_analysis_report' ? <GrowthAnalysisReportBody card={card} /> : null}
@@ -745,9 +1020,10 @@ interface SingleCardProps {
   onPersistField: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
   onAction: (card: RuntimeExtAppCard, action: ExtAppAction) => void;
   onSendPrompt?: (prompt: string) => void;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
 }
 
-function SingleCard({ card, busy, suppressActions = false, onDismiss, onDraftChange, onPersistField, onAction, onSendPrompt }: SingleCardProps) {
+function SingleCard({ card, busy, suppressActions = false, onDismiss, onDraftChange, onPersistField, onAction, onSendPrompt, onOpenArtifact }: SingleCardProps) {
   const Icon = cardIcon(card);
   const actions = fallbackActions(card);
   const description = cardDescription(card);
@@ -808,7 +1084,13 @@ function SingleCard({ card, busy, suppressActions = false, onDismiss, onDraftCha
       </div>
 
       <div className="mt-4">
-        <EmbeddedCardBody card={card} onDraftChange={onDraftChange} onPersistField={onPersistField} onSendPrompt={onSendPrompt} />
+        <EmbeddedCardBody
+          card={card}
+          onDraftChange={onDraftChange}
+          onPersistField={onPersistField}
+          onSendPrompt={onSendPrompt}
+          onOpenArtifact={onOpenArtifact}
+        />
       </div>
 
       {showActions ? (
@@ -844,9 +1126,10 @@ interface CardChainGroupProps {
   onPersistField: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
   onAction: (card: RuntimeExtAppCard, action: ExtAppAction) => void;
   onSendPrompt?: (prompt: string) => void;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
 }
 
-function CardChainGroup({ cards, chainId, busyKeys, onDismiss, onDraftChange, onPersistField, onAction, onSendPrompt }: CardChainGroupProps) {
+function CardChainGroup({ cards, chainId, busyKeys, onDismiss, onDraftChange, onPersistField, onAction, onSendPrompt, onOpenArtifact }: CardChainGroupProps) {
   const sortedCards = useMemo(() => [...cards].sort((a, b) => stepNumber(a) - stepNumber(b) || a.cardId.localeCompare(b.cardId)), [cards]);
   const activeIndex = useMemo(() => {
     const idx = sortedCards.findIndex((card) => !isTerminalStatus(card.status));
@@ -901,6 +1184,7 @@ function CardChainGroup({ cards, chainId, busyKeys, onDismiss, onDraftChange, on
                     onPersistField={onPersistField}
                     onAction={onAction}
                     onSendPrompt={onSendPrompt}
+                    onOpenArtifact={onOpenArtifact}
                   />
                 </div>
               </motion.div>
@@ -942,7 +1226,19 @@ function groupCardsByChain(cards: RuntimeExtAppCard[]): CardGroup[] {
   return groups;
 }
 
-export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: RuntimeExtAppCard[]; className?: string; onSendPrompt?: (prompt: string) => void }) {
+export function ExtAppCardHost({
+  cards,
+  className,
+  onSendPrompt,
+  onCardsChange,
+  onOpenArtifact,
+}: {
+  cards: RuntimeExtAppCard[];
+  className?: string;
+  onSendPrompt?: (prompt: string) => void;
+  onCardsChange?: (cards: RuntimeExtAppCard[]) => void;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+}) {
   const navigate = useNavigate();
   const { addToast } = useToast();
   const [localCards, setLocalCards] = useState<RuntimeExtAppCard[]>(cards);
@@ -960,6 +1256,16 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
       }
     }
     return Array.from(mapped.values());
+  };
+
+  const commitLocalCards = (
+    updater: (prev: RuntimeExtAppCard[]) => RuntimeExtAppCard[],
+  ): void => {
+    setLocalCards((prev) => {
+      const nextCards = updater(prev);
+      onCardsChange?.(nextCards);
+      return nextCards;
+    });
   };
 
   useEffect(() => {
@@ -988,7 +1294,7 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
   const replaceFromResponse = (card: RuntimeExtAppCard, response: CapabilityExecuteResponse) => {
     const nextCards = toRuntimeExtAppCards(response, card.scope);
     const key = runtimeCardKey(card);
-    setLocalCards((prev) => {
+    commitLocalCards((prev) => {
       const remaining = prev.filter((item) => runtimeCardKey(item) !== runtimeCardKey(card));
       const merged = nextCards.length > 0 ? mergeRuntimeExtAppCards(remaining, nextCards) : remaining;
       return applyCardLocks(merged, cardLocks);
@@ -1107,7 +1413,7 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
       applyUiActions(response);
       const key = runtimeCardKey(card);
       setCardLocks((prev) => ({ ...prev, [key]: null }));
-      setLocalCards((prev) => prev.filter((item) => runtimeCardKey(item) !== key));
+      commitLocalCards((prev) => prev.filter((item) => runtimeCardKey(item) !== key));
     } catch (error: any) {
       addToast(error?.response?.data?.detail || error?.message || 'Failed to dismiss card.', 'error');
     } finally {
@@ -1213,7 +1519,12 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
           };
           const key = runtimeCardKey(card);
           setCardLocks((prev) => ({ ...prev, [key]: completedCard }));
-          setLocalCards((prev) => applyCardLocks(prev.map((item) => (runtimeCardKey(item) === key ? completedCard : item)), { ...cardLocks, [key]: completedCard }));
+          commitLocalCards((prev) =>
+            applyCardLocks(
+              prev.map((item) => (runtimeCardKey(item) === key ? completedCard : item)),
+              { ...cardLocks, [key]: completedCard },
+            )
+          );
           addToast(response.result.data?.message || `${card.title} confirmed.`, 'success');
           return;
         }
@@ -1291,6 +1602,7 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
                 onPersistField={handlePersistField}
                 onAction={handleAction}
                 onSendPrompt={onSendPrompt}
+                onOpenArtifact={onOpenArtifact}
               />
             );
           }
@@ -1306,6 +1618,7 @@ export function ExtAppCardHost({ cards, className, onSendPrompt }: { cards: Runt
               onPersistField={handlePersistField}
               onAction={handleAction}
               onSendPrompt={onSendPrompt}
+              onOpenArtifact={onOpenArtifact}
             />
           );
         })}

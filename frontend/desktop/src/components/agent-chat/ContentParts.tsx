@@ -29,6 +29,7 @@ import remarkGfm from 'remark-gfm';
 import { normalizeMarkdownForDisplay, parseInlineContentBlocks, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
 import { buildWidgetSrcDoc } from './InlineArtifactWidget';
 import { ExtAppCardHost } from './ExtAppCardHost';
+import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 
 // ─── Sub-components ──────────────────────────────────────────────────
 
@@ -75,10 +76,14 @@ function ToolCallBlock({
   part,
   inlineCards,
   onSendPrompt,
+  onExtAppCardsChange,
+  onOpenArtifact,
 }: {
   part: ToolCallPart;
   inlineCards?: RuntimeExtAppCard[];
   onSendPrompt?: (prompt: string) => void;
+  onExtAppCardsChange?: (cards: RuntimeExtAppCard[]) => void;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
 }) {
   const hasInlineCards = Array.isArray(inlineCards) && inlineCards.length > 0;
   const [expanded, setExpanded] = React.useState(hasInlineCards);
@@ -123,7 +128,12 @@ function ToolCallBlock({
       </button>
       {expanded && hasInlineCards ? (
         <div className="border-t border-border/60 p-2">
-          <ExtAppCardHost cards={inlineCards!} onSendPrompt={onSendPrompt} />
+          <ExtAppCardHost
+            cards={inlineCards!}
+            onSendPrompt={onSendPrompt}
+            onCardsChange={onExtAppCardsChange}
+            onOpenArtifact={onOpenArtifact}
+          />
         </div>
       ) : expanded ? (
         <div className="border-t border-border/60 px-3 py-2 space-y-2">
@@ -280,10 +290,12 @@ function TextBlock({
   part,
   partIndex,
   onSendPrompt,
+  preserveTextFormatting,
 }: {
   part: TextPart;
   partIndex: number;
   onSendPrompt?: (prompt: string) => void;
+  preserveTextFormatting?: boolean;
 }) {
   const sanitizedText = React.useMemo(() => stripArtifactMarkupFromText(part.text), [part.text]);
   const blocks = React.useMemo(
@@ -320,6 +332,16 @@ function TextBlock({
           );
         }
         const showCursor = Boolean(part.streaming && blockIndex === blocks.length - 1);
+        if (preserveTextFormatting) {
+          return (
+            <div key={key} className="min-w-0 whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
+              {block.content}
+              {showCursor && (
+                <span className="ml-0.5 inline-block h-3 w-1 animate-pulse bg-foreground/60" />
+              )}
+            </div>
+          );
+        }
         return (
           <div key={key} className="chat-prose prose-sm min-w-0 max-w-none break-words">
             <ReactMarkdown remarkPlugins={[remarkGfm]}>
@@ -369,7 +391,10 @@ interface ContentPartsProps {
   className?: string;
   onSendPrompt?: (prompt: string) => void;
   extAppCards?: RuntimeExtAppCard[];
+  onExtAppCardsChange?: (cards: RuntimeExtAppCard[]) => void;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
   reasoningDurationSeconds?: number;
+  preserveTextFormatting?: boolean;
 }
 
 function resolveToolInvocationId(part: ToolCallPart): string {
@@ -388,12 +413,31 @@ function resolveToolInvocationId(part: ToolCallPart): string {
   return toolCallId;
 }
 
+function inlineCardsFromToolResult(result: unknown, invocationId: string): RuntimeExtAppCard[] {
+  if (!result || typeof result !== 'object') return [];
+  const record = result as Record<string, unknown>;
+  const rawCards = Array.isArray(record._extAppCards)
+    ? record._extAppCards
+    : Array.isArray(record.cards)
+      ? record.cards
+      : [];
+  return rawCards
+    .filter((card): card is Record<string, unknown> => Boolean(card && typeof card === 'object'))
+    .map((card) => ({
+      ...card,
+      invocationId: String(card.invocationId || invocationId).trim() || invocationId,
+    } as RuntimeExtAppCard));
+}
+
 export function ContentParts({
   parts,
   className,
   onSendPrompt,
   extAppCards = [],
+  onExtAppCardsChange,
+  onOpenArtifact,
   reasoningDurationSeconds,
+  preserveTextFormatting,
 }: ContentPartsProps) {
   if (!parts || parts.length === 0) return null;
 
@@ -403,7 +447,15 @@ export function ContentParts({
         const key = `part-${index}-${part.type}`;
         switch (part.type) {
           case 'text':
-            return <TextBlock key={key} part={part} partIndex={index} onSendPrompt={onSendPrompt} />;
+            return (
+              <TextBlock
+                key={key}
+                part={part}
+                partIndex={index}
+                onSendPrompt={onSendPrompt}
+                preserveTextFormatting={preserveTextFormatting}
+              />
+            );
           case 'widget':
             return <WidgetBlock key={key} part={part} partIndex={index} onSendPrompt={onSendPrompt} />;
           case 'reasoning':
@@ -426,19 +478,24 @@ export function ContentParts({
             );
           case 'tool_call': {
             const invocationId = resolveToolInvocationId(part);
-            const inlineCards = invocationId
+            const externalCards = invocationId
               ? extAppCards.filter(
                   (card) =>
                     card.invocationId === invocationId ||
                     String(part.toolCallId || '').includes(card.invocationId),
                 )
               : [];
+            const inlineCards = externalCards.length > 0
+              ? externalCards
+              : inlineCardsFromToolResult(part.result, invocationId);
             return (
               <ToolCallBlock
                 key={key}
                 part={part}
                 inlineCards={inlineCards.length > 0 ? inlineCards : undefined}
                 onSendPrompt={onSendPrompt}
+                onExtAppCardsChange={onExtAppCardsChange}
+                onOpenArtifact={onOpenArtifact}
               />
             );
           }

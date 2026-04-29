@@ -11,6 +11,7 @@ import { ReactArtifactSandbox } from './ReactArtifactSandbox';
 import { FinanceArtifactPanel } from './finance-artifacts/FinanceArtifactPanel';
 import { GridArtifactPanel } from './grid-artifacts/GridArtifactPanel';
 import { parseFinanceArtifactContent } from '@/lib/types/finance-artifacts';
+import { WORKBOOK_ARTIFACT_MIME } from '@/lib/types/workbook-artifacts';
 import { InlineArtifactWidget, isInlineWidgetArtifact } from '@/components/agent-chat/InlineArtifactWidget';
 import { PreviewIndicator } from '@/components/ui/preview-indicator';
 
@@ -127,6 +128,8 @@ function HtmlArtifactFrame({ content, title }: { content: string; title: string 
     if (!iframe) return;
 
     let resizeTimer: number | null = null;
+    let resizeObserver: ResizeObserver | null = null;
+    let animationFrame: number | null = null;
 
     const updateHeight = () => {
       try {
@@ -134,14 +137,38 @@ function HtmlArtifactFrame({ content, title }: { content: string; title: string 
         if (!doc) return;
         const bodyHeight = doc.body ? doc.body.scrollHeight : 0;
         const rootHeight = doc.documentElement ? doc.documentElement.scrollHeight : 0;
-        const nextHeight = Math.max(420, bodyHeight, rootHeight);
+        const nextHeight = Math.ceil(Math.max(420, bodyHeight, rootHeight)) + 2;
         setFrameHeight(nextHeight);
       } catch {
         setFrameHeight(420);
       }
     };
 
+    const scheduleHeightUpdate = () => {
+      if (animationFrame) {
+        window.cancelAnimationFrame(animationFrame);
+      }
+      animationFrame = window.requestAnimationFrame(updateHeight);
+    };
+
+    const attachResizeObserver = () => {
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+      try {
+        const doc = iframe.contentDocument;
+        const targets: Element[] = [];
+        if (doc?.documentElement) targets.push(doc.documentElement);
+        if (doc?.body) targets.push(doc.body);
+        if (!targets.length || typeof ResizeObserver === 'undefined') return;
+        resizeObserver = new ResizeObserver(scheduleHeightUpdate);
+        targets.forEach((target) => resizeObserver?.observe(target));
+      } catch {
+        // Cross-document access can fail for malformed artifacts; keep the fixed fallback height.
+      }
+    };
+
     const handleLoad = () => {
+      attachResizeObserver();
       updateHeight();
       if (resizeTimer) {
         window.clearTimeout(resizeTimer);
@@ -154,6 +181,10 @@ function HtmlArtifactFrame({ content, title }: { content: string; title: string 
 
     return () => {
       iframe.removeEventListener('load', handleLoad);
+      resizeObserver?.disconnect();
+      if (animationFrame) {
+        window.cancelAnimationFrame(animationFrame);
+      }
       if (resizeTimer) {
         window.clearTimeout(resizeTimer);
       }
@@ -166,8 +197,8 @@ function HtmlArtifactFrame({ content, title }: { content: string; title: string 
       srcDoc={content}
       sandbox="allow-same-origin allow-popups"
       className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))]"
-      style={{ display: 'block', height: `${frameHeight}px` }}
-      scrolling="auto"
+      style={{ display: 'block', height: `${frameHeight}px`, overflow: 'hidden' }}
+      scrolling="no"
       title={title}
     />
   );
@@ -255,6 +286,7 @@ export function ArtifactContent({
     (previewArtifact.type === 'application/vnd.stimulir.growth+json' ||
       previewArtifact.type === 'application/vnd.stimulir.engineering+json');
   const rendersGridArtifact = !showSource && previewArtifact.type === 'application/vnd.stimulir.grid+json';
+  const rendersWorkbookArtifact = !showSource && previewArtifact.type === WORKBOOK_ARTIFACT_MIME;
   const sanitizedSvg = useMemo(
     () => DOMPurify.sanitize(previewArtifact.content, { USE_PROFILES: { svg: true, svgFilters: true } }),
     [previewArtifact.content]
@@ -513,9 +545,10 @@ export function ArtifactContent({
             </div>
           )}
 
-          {rendersGridArtifact && (
+          {(rendersGridArtifact || rendersWorkbookArtifact) && (
             <GridArtifactPanel
               artifact={previewArtifact}
+              artifactKind={rendersWorkbookArtifact ? 'workbook' : 'grid'}
               onRepairArtifact={onRepairArtifact}
               onSaveArtifact={onSaveArtifact}
             />
@@ -531,6 +564,7 @@ export function ArtifactContent({
             'application/vnd.stimulir.growth+json',
             'application/vnd.stimulir.engineering+json',
             'application/vnd.stimulir.grid+json',
+            WORKBOOK_ARTIFACT_MIME,
           ].includes(
             previewArtifact.type
           ) && (
@@ -568,6 +602,8 @@ function getHumanReadableType(type: string): string {
       return 'Engineering widget';
     case 'application/vnd.stimulir.grid+json':
       return 'Grid workbook';
+    case WORKBOOK_ARTIFACT_MIME:
+      return 'Spreadsheet workbook';
     default:
       return type;
   }
@@ -594,6 +630,7 @@ function artifactFileExtension(type: string): string {
     case 'application/vnd.stimulir.engineering+json':
       return 'json';
     case 'application/vnd.stimulir.grid+json':
+    case WORKBOOK_ARTIFACT_MIME:
       return 'json';
     default:
       return 'txt';
@@ -615,6 +652,7 @@ function artifactMimeType(type: string): string {
     case 'application/vnd.stimulir.engineering+json':
       return 'application/json;charset=utf-8';
     case 'application/vnd.stimulir.grid+json':
+    case WORKBOOK_ARTIFACT_MIME:
       return 'application/json;charset=utf-8';
     default:
       return `${type};charset=utf-8`;
@@ -634,14 +672,22 @@ function parseGridForDownload(content: string): { headers: string[]; rows: unkno
     const parsed = JSON.parse(content);
     const model = parsed?.model;
     if (!model) return null;
-    if (model.kind === 'record' && Array.isArray(model.columns) && Array.isArray(model.rows)) {
+    const modelKind = model.kind === 'workbook' ? 'sheet' : model.kind;
+    const cellValue = (value: unknown): unknown => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+      const obj = value as Record<string, unknown>;
+      if ('value' in obj) return obj.value;
+      if ('v' in obj) return obj.v;
+      return value;
+    };
+    if (modelKind === 'record' && Array.isArray(model.columns) && Array.isArray(model.rows)) {
       const cols = model.columns as Array<Record<string, string>>;
       const headers = cols.map((c: Record<string, string>) => c.header || c.label || c.headerName || c.key || c.field || '');
       const fields = cols.map((c: Record<string, string>) => c.key || c.field || c.id || '');
       const rows = (model.rows as Array<Record<string, unknown>>).map((row: Record<string, unknown>) => fields.map((f: string) => row[f] ?? ''));
       return { headers, rows };
     }
-    if (model.kind === 'sheet') {
+    if (modelKind === 'sheet') {
       const sheet = (model.sheets || model.tabs || [])[0];
       if (!sheet) return null;
       const cols = (sheet.columns || model.columns || []) as Array<Record<string, string>>;
@@ -652,7 +698,15 @@ function parseGridForDownload(content: string): { headers: string[]; rows: unkno
       if (Array.isArray(sheet.rows)) {
         const fields = cols.map((c: Record<string, string>) => c.key || c.field || c.id || '');
         const rows = (sheet.rows as Array<Record<string, unknown>>).map((row: Record<string, unknown>) =>
-          Array.isArray(row) ? row : fields.map((f: string) => (row as Record<string, unknown>)[f] ?? '')
+          Array.isArray(row)
+            ? row.map(cellValue)
+            : fields.map((f: string) => {
+                const cells = (row as Record<string, unknown>).cells;
+                const cellMap = cells && typeof cells === 'object' && !Array.isArray(cells) ? cells as Record<string, unknown> : null;
+                const cellArray = Array.isArray(cells) ? cells : null;
+                const fieldIndex = fields.indexOf(f);
+                return cellValue(cellMap?.[f] ?? cellArray?.[fieldIndex] ?? (row as Record<string, unknown>)[f] ?? '');
+              })
         );
         return { headers, rows };
       }
@@ -686,7 +740,7 @@ function renderArtifactTextForClipboard(artifact: ArtifactRecord): string {
     })();
   }
 
-  if (artifact.type === 'application/vnd.stimulir.grid+json') {
+  if (artifact.type === 'application/vnd.stimulir.grid+json' || artifact.type === WORKBOOK_ARTIFACT_MIME) {
     return (() => {
       try {
         return JSON.stringify(JSON.parse(artifact.content || '{}'), null, 2);
@@ -1365,7 +1419,7 @@ export function ArtifactPane({
   );
   const hasPublishMenu = Boolean(onPublishAction && normalizedPublishActions.length > 0);
   const sourceExtension = artifactFileExtension(displayedArtifact.type);
-  const isGridArtifact = displayedArtifact.type === 'application/vnd.stimulir.grid+json';
+  const isGridArtifact = displayedArtifact.type === 'application/vnd.stimulir.grid+json' || displayedArtifact.type === WORKBOOK_ARTIFACT_MIME;
   const supportsOfficeExport = artifactSupportsOfficeExport(displayedArtifact.type);
   const docxAction = supportsOfficeExport
     ? normalizeArtifactActionControl(downloadActions?.docx, { visible: true, enabled: true })

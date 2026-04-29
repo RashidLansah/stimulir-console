@@ -25,6 +25,7 @@ SUPPORTED_ARTIFACT_TYPES = {
     "image/svg+xml",
     "application/vnd.ant.mermaid",
     "application/vnd.stimulir.grid+json",
+    "application/vnd.stimulir.workbook+json",
     "application/vnd.stimulir.finance+json",
     "application/vnd.stimulir.finance+json;v=1",
     "application/vnd.stimulir.growth+json",
@@ -34,6 +35,7 @@ SUPPORTED_ARTIFACT_TYPES = {
 }
 
 GRID_ARTIFACT_TYPE = "application/vnd.stimulir.grid+json"
+WORKBOOK_ARTIFACT_TYPE = "application/vnd.stimulir.workbook+json"
 FINANCE_TYPED_ARTIFACT_TYPE = "application/vnd.stimulir.finance+json"
 FINANCE_TYPED_ARTIFACT_TYPE_V1 = "application/vnd.stimulir.finance+json;v=1"
 GROWTH_TYPED_ARTIFACT_TYPE = "application/vnd.stimulir.growth+json"
@@ -54,18 +56,46 @@ def build_grid_artifact_authoring_contract(dataset_hint: str = "operational") ->
         "- Required top-level JSON fields: `type`, `schema_version`, `grid_id`, `model`.\n"
         f"- Use this for {hint} datasets when rows/columns are the intended UX.\n"
         "- `type` inside the JSON body must equal `application/vnd.stimulir.grid+json`.\n"
-        "- Prefer `model.kind = \"record\"`. Use `model.kind = \"sheet\"` only when workbook semantics or formulas are explicitly required.\n"
+        "- Prefer `model.kind = \"record\"` for ordinary operational tables. Use `model.kind = \"sheet\"` only when a non-financial table genuinely needs tabs.\n"
+        "- Financial models, forecasts, budgets, and three-statement workbooks MUST use `application/vnd.stimulir.workbook+json`, not this grid artifact type.\n"
         "- For ordinary tabular data, do NOT use `sheet`, `tabs`, `detail_sections`, formulas, or per-cell `A/B/C` workbook objects.\n"
-        "- `model.columns` MUST be an array of objects like `{ \"id\": \"metric\", \"label\": \"Metric\", \"type\": \"string\" }`. Never use a string array like `[\"Metric\", \"Value\"]`.\n"
-        "- `model.rows` MUST be an array of objects keyed by the declared column ids.\n"
-        "- Do not insert spacer rows, separator rows, comma rows, blank rows, or pseudo-header rows inside `model.rows`. Every row must represent real data.\n"
-        "- If multiple sections are needed, flatten them into a single `record` grid and add a `section` column.\n"
-        "- If the dataset mixes summary metrics and detail rows, add a `section` column instead of inserting a label row like `Open Invoice Details`.\n"
+        "- Sheet models should use `model.sheets` or `model.tabs`; each sheet may define `columns` and `rows`; formula cells should use `{ \"value\": <computed preview>, \"formula\": \"=Assumptions!B2*Revenue!C4\", \"format\": \"currency\" }`.\n"
+        "- Cross-sheet formulas should use spreadsheet-style references such as `=Revenue!B12-COGS!B8-SG&A!B19` and include computed preview `value` fields so the artifact renders before export.\n"
+        "- For `record` models, `model.columns` MUST be an array of objects like `{ \"id\": \"metric\", \"label\": \"Metric\", \"type\": \"string\" }`. Never use a string array like `[\"Metric\", \"Value\"]`.\n"
+        "- For `record` models, `model.rows` MUST be an array of objects keyed by the declared column ids.\n"
+        "- For ordinary `record` models, do not insert spacer rows, separator rows, comma rows, blank rows, or pseudo-header rows inside `model.rows`. Every row must represent real data.\n"
+        "- For ordinary `record` models with multiple sections, flatten them into a single grid and add a `section` column.\n"
+        "- For ordinary `record` models that mix summary metrics and detail rows, add a `section` column instead of inserting a label row like `Open Invoice Details`.\n"
         "- For interactive spreadsheet output, set `capabilities.editable = true`, `capabilities.sortable = true`, and `capabilities.filterable = true`.\n"
         "- Include `view`, `state`, `source`, and `delta` only when they add real value.\n"
         "- Do not stop early: close the root JSON object and then close the </antArtifact> tag. A truncated final `}` makes the artifact invalid.\n"
         "- Before sending, validate mentally that every array/object is closed and the JSON would parse with `JSON.parse(...)`.\n"
         "- If you cannot satisfy this exact shape, do not improvise a near-miss schema. Emit a different artifact type or repair the JSON first."
+    )
+
+
+def build_workbook_artifact_authoring_contract(dataset_hint: str = "financial model") -> str:
+    hint = str(dataset_hint or "financial model").strip()
+    return (
+        "Spreadsheet workbook artifact contract (do not repeat these rules in your answer):\n"
+        "- Use workbook artifacts for financial models, forecasts, budgets, pro formas, scenarios, and any spreadsheet that needs sheets plus formulas.\n"
+        "- Output exactly ONE <antArtifact identifier=\"...\" type=\"application/vnd.stimulir.workbook+json\" title=\"...\"> block.\n"
+        "- Required attributes: identifier, type, title (double-quoted).\n"
+        "- Always include the closing </antArtifact> tag.\n"
+        "- The body must be a raw JSON object. No prose, no markdown, no code fences.\n"
+        "- Required top-level JSON fields: `type`, `schema_version`, `workbook_id` or `grid_id`, `model`, and `capabilities`.\n"
+        f"- Use this for {hint} output when users need spreadsheet behaviour rather than a flat table.\n"
+        "- `type` inside the JSON body must equal `application/vnd.stimulir.workbook+json`.\n"
+        "- Use `model.kind = \"sheet\"` with `model.sheets`; do not use a flat `record` model.\n"
+        "- Financial models MUST include multiple sheets/subsheets such as Intro, Settings, Assumptions, Dashboard, Revenue, COGS, SG&A > Staff, SG&A, CAPEX, FS-Month, and FS-Annual when relevant.\n"
+        "- Every sheet must define `columns` as objects and `rows` as cell objects keyed by column ids/letters or arrays in the declared column order.\n"
+        "- Formula cells must use `{ \"value\": <computed preview>, \"formula\": \"=Assumptions!B2*Revenue!C4\", \"format\": \"currency\", \"editable\": false }`.\n"
+        "- Cross-sheet formulas should use spreadsheet-style references such as `=Revenue!B12-COGS!B12-'SG&A'!B19`.\n"
+        "- Input/assumption cells should be editable and should not contain formulas.\n"
+        "- Set `capabilities.editable = true`, `capabilities.formulas = true`, `capabilities.export = true`, `capabilities.sortable = false`, and `capabilities.filterable = false` unless sorting/filtering is genuinely useful.\n"
+        "- Include computed preview `value` fields for every formula cell so the workbook renders before export and recalculates after edits.\n"
+        "- Do not stop early: close the root JSON object and then close the </antArtifact> tag.\n"
+        "- Before sending, validate mentally that every array/object is closed and the JSON would parse with `JSON.parse(...)`."
     )
 
 
@@ -192,6 +222,8 @@ _PLANNING_XML_BLOCK_PATTERNS = (
     re.compile(r"<tool_intent_schema\b[^>]*>[\s\S]*?</tool_intent_schema>", re.IGNORECASE),
     re.compile(r"<tool_intents\b[^>]*>[\s\S]*?</tool_intents>", re.IGNORECASE),
     re.compile(r"<available_capabilities\b[^>]*>[\s\S]*?</available_capabilities>", re.IGNORECASE),
+    re.compile(r"<(?:minimax:)?tool_call\b[^>]*>[\s\S]*?</(?:minimax:)?tool_call>", re.IGNORECASE),
+    re.compile(r"(?:<invoke\b[^>]*>[\s\S]*?</invoke>\s*)+", re.IGNORECASE),
 )
 
 _PLANNING_JSON_BLOCK_PATTERNS = (
@@ -482,7 +514,7 @@ def normalize_artifact(raw: Dict[str, Any], fallback_title: str = "Generated art
     content = clean_artifact_body(str(raw.get("content") or ""))
     if artifact_type == "text/markdown":
         content = normalize_markdown_artifact_content(content)
-    elif artifact_type == GRID_ARTIFACT_TYPE:
+    elif artifact_type in {GRID_ARTIFACT_TYPE, WORKBOOK_ARTIFACT_TYPE}:
         content = _normalize_grid_artifact_content(content)
 
     return {
@@ -500,7 +532,7 @@ def artifact_is_valid(artifact_type: str, content: str) -> Tuple[bool, str]:
     if not body:
         return False, "empty"
 
-    if artifact_type == GRID_ARTIFACT_TYPE:
+    if artifact_type in {GRID_ARTIFACT_TYPE, WORKBOOK_ARTIFACT_TYPE}:
         try:
             payload = json.loads(body)
         except Exception:
@@ -509,19 +541,27 @@ def artifact_is_valid(artifact_type: str, content: str) -> Tuple[bool, str]:
         if not isinstance(payload, dict):
             return False, "json_not_object"
 
-        if str(payload.get("type") or GRID_ARTIFACT_TYPE).strip() != GRID_ARTIFACT_TYPE:
-            return False, "invalid_grid_type"
+        expected_type = WORKBOOK_ARTIFACT_TYPE if artifact_type == WORKBOOK_ARTIFACT_TYPE else GRID_ARTIFACT_TYPE
+        if str(payload.get("type") or expected_type).strip() != expected_type:
+            return False, "invalid_workbook_type" if artifact_type == WORKBOOK_ARTIFACT_TYPE else "invalid_grid_type"
         if not str(payload.get("schema_version") or "").strip():
             return False, "missing_fields:schema_version"
-        if not str(payload.get("grid_id") or "").strip():
-            return False, "missing_fields:grid_id"
+        artifact_id = str(payload.get("grid_id") or payload.get("workbook_id") or "").strip()
+        if not artifact_id:
+            return False, "missing_fields:workbook_id" if artifact_type == WORKBOOK_ARTIFACT_TYPE else "missing_fields:grid_id"
 
         model = payload.get("model")
         if not isinstance(model, dict):
             return False, "missing_fields:model"
 
         kind = str(model.get("kind") or "").strip()
+        if artifact_type == WORKBOOK_ARTIFACT_TYPE and kind == "workbook":
+            kind = "sheet"
+        if artifact_type == WORKBOOK_ARTIFACT_TYPE and kind != "sheet":
+            return False, "invalid_kind:workbook"
         if kind == "record":
+            if artifact_type == WORKBOOK_ARTIFACT_TYPE:
+                return False, "invalid_kind:workbook"
             columns = model.get("columns")
             rows = model.get("rows")
             if not isinstance(columns, list) or not columns:
@@ -719,8 +759,11 @@ def strip_artifact_markup_for_stream(content: str) -> str:
         lowered.rfind("</tool_intent_schema>"),
         lowered.rfind("</tool_intents>"),
         lowered.rfind("</available_capabilities>"),
+        lowered.rfind("</minimax:tool_call>"),
+        lowered.rfind("</tool_call>"),
+        lowered.rfind("</invoke>"),
     )
-    for marker in ("<tool_intent_schema", "<tool_intents", "<available_capabilities"):
+    for marker in ("<tool_intent_schema", "<tool_intents", "<available_capabilities", "<minimax:tool_call", "<tool_call", "<invoke"):
         last_partial = lowered.rfind(marker)
         if last_partial != -1 and last_partial > planning_last_close:
             cleaned = cleaned[:last_partial]
@@ -743,6 +786,12 @@ def strip_artifact_markup_for_stream(content: str) -> str:
             "</tool_intents",
             "<available_capabilities",
             "</available_capabilities",
+            "<minimax:tool_call",
+            "</minimax:tool_call",
+            "<tool_call",
+            "</tool_call",
+            "<invoke",
+            "</invoke",
         )
         if any(candidate.startswith(tail) for candidate in candidates):
             cleaned = cleaned[:last_lt]
@@ -751,6 +800,9 @@ def strip_artifact_markup_for_stream(content: str) -> str:
     cleaned = re.sub(r"</?tool_intent_schema[^>]*>", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"</?tool_intents[^>]*>", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"</?available_capabilities[^>]*>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</?(?:minimax:)?tool_call[^>]*>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</?invoke[^>]*>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</?parameter[^>]*>", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^\[Image\s+\d+\]\s*$", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return redact_uuids(cleaned)
@@ -1545,7 +1597,7 @@ def build_deterministic_task_fallback_artifact(
     parts.append(
         '<div style="margin-top:14px;padding:14px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff">'
         '<h2 style="margin:0 0 10px;font-size:14px">Next actions</h2>'
-        '<ul style="margin:0;padding-left:18px;color:#334155">'
+        "<ul style=\"margin:0;padding-left:18px;color:#334155\">"
         + "".join([f"<li>{_escape(a)}</li>" for a in actions[:6]])
         + "</ul>"
         "</div>"

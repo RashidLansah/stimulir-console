@@ -8,6 +8,8 @@ from app.api.v1.capabilities import _build_capability_result
     [
         "growth_lead_summary",
         "growth_empty_search",
+        "growth_content_chain",
+        "growth_research",
         "growth_signal_result",
         "engineering_pull_request_summary",
         "custom_future_card",

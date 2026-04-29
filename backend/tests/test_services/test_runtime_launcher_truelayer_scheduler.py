@@ -9,7 +9,13 @@ import pytest
 from app.services.runtime_launcher import start_runtime_tasks, stop_runtime_tasks
 
 
-def _disable_unrelated_scheduler_tasks(monkeypatch) -> None:
+def _disable_unrelated_scheduler_tasks(
+    monkeypatch,
+    adapter_dispatcher=None,
+    pending_confirmation_dispatcher=None,
+    pending_skill_execution_dispatcher=None,
+    degraded_skill_rechecker_dispatcher=None,
+) -> None:
     monkeypatch.setattr("app.services.runtime_launcher.settings.TRUELAYER_SYNC_SCHEDULER_ENABLED", False, raising=False)
     monkeypatch.setattr("app.services.runtime_launcher.settings.PLAID_SYNC_SCHEDULER_ENABLED", False, raising=False)
     monkeypatch.setattr("app.services.runtime_launcher.settings.TRUELAYER_CONSENT_REMINDER_ENABLED", False, raising=False)
@@ -23,6 +29,21 @@ def _disable_unrelated_scheduler_tasks(monkeypatch) -> None:
     # (SELECT FROM skill_executions WHERE reflection_status = 'pending') which hangs
     # on SQLite-in-memory + the thread-based pytest-timeout. Force-disable it here.
     monkeypatch.setattr("app.services.runtime_launcher.settings.SKILL_FEEDBACK_DISPATCHER_ENABLED", False, raising=False)
+    monkeypatch.setattr(
+        "app.services.runtime_launcher.settings.PENDING_CONFIRMATION_RESOLUTION_ENABLED",
+        False,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "app.services.runtime_launcher.settings.PENDING_SKILL_EXECUTION_RESOLUTION_ENABLED",
+        False,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "app.services.runtime_launcher.settings.DEGRADED_SKILL_RECHECKER_ENABLED",
+        False,
+        raising=False,
+    )
     # schedule_ticker has NO feature flag in runtime_launcher — it always starts when
     # run_scheduler is True. Its real impl queries scheduled_chats and then sleeps in
     # a way that does not cooperate with CancelledError during teardown, which caused
@@ -37,6 +58,68 @@ def _disable_unrelated_scheduler_tasks(monkeypatch) -> None:
     fake_schedule_module = types.ModuleType("app.services.schedule_choreo_worker")
     fake_schedule_module.start_schedule_ticker = _noop_schedule_ticker
     monkeypatch.setitem(sys.modules, "app.services.schedule_choreo_worker", fake_schedule_module)
+
+    async def _noop_adapter_dispatcher() -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise
+
+    fake_adapter_module = types.ModuleType("app.services.adaptive_execution_generation_worker")
+    fake_adapter_module.start_adapter_generation_dispatcher = adapter_dispatcher or _noop_adapter_dispatcher
+    monkeypatch.setitem(sys.modules, "app.services.adaptive_execution_generation_worker", fake_adapter_module)
+
+    async def _noop_pending_confirmation_dispatcher() -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise
+
+    fake_pending_confirmation_module = types.ModuleType("app.services.pending_confirmation_resolution")
+    fake_pending_confirmation_module.start_pending_confirmation_resolution_dispatcher = (
+        pending_confirmation_dispatcher or _noop_pending_confirmation_dispatcher
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "app.services.pending_confirmation_resolution",
+        fake_pending_confirmation_module,
+    )
+
+    async def _noop_pending_skill_execution_dispatcher() -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise
+
+    fake_pending_skill_execution_module = types.ModuleType(
+        "app.services.pending_skill_execution_resolution"
+    )
+    fake_pending_skill_execution_module.start_pending_skill_execution_resolution_dispatcher = (
+        pending_skill_execution_dispatcher or _noop_pending_skill_execution_dispatcher
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "app.services.pending_skill_execution_resolution",
+        fake_pending_skill_execution_module,
+    )
+
+    async def _noop_degraded_skill_rechecker_dispatcher() -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise
+
+    fake_degraded_skill_rechecker_module = types.ModuleType(
+        "app.services.degraded_skill_rechecker"
+    )
+    fake_degraded_skill_rechecker_module.start_degraded_skill_rechecker_dispatcher = (
+        degraded_skill_rechecker_dispatcher or _noop_degraded_skill_rechecker_dispatcher
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "app.services.degraded_skill_rechecker",
+        fake_degraded_skill_rechecker_module,
+    )
 
 
 def _inject_scheduler_module(monkeypatch, module_name: str, run_loop) -> None:
@@ -65,6 +148,130 @@ async def test_start_runtime_tasks_starts_truelayer_scheduler(monkeypatch):
     tasks = await start_runtime_tasks("scheduler")
     try:
         assert tasks.truelayer_sync_task is not None
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        await stop_runtime_tasks(tasks)
+
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_start_runtime_tasks_starts_adapter_generation_dispatcher(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _fake_adapter_dispatcher():
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    _disable_unrelated_scheduler_tasks(monkeypatch, adapter_dispatcher=_fake_adapter_dispatcher)
+
+    tasks = await start_runtime_tasks("scheduler")
+    try:
+        assert tasks.adapter_generation_dispatcher_task is not None
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        await stop_runtime_tasks(tasks)
+
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_start_runtime_tasks_starts_pending_confirmation_resolution_dispatcher(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _fake_pending_confirmation_dispatcher():
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    _disable_unrelated_scheduler_tasks(
+        monkeypatch,
+        pending_confirmation_dispatcher=_fake_pending_confirmation_dispatcher,
+    )
+    monkeypatch.setattr(
+        "app.services.runtime_launcher.settings.PENDING_CONFIRMATION_RESOLUTION_ENABLED",
+        True,
+        raising=False,
+    )
+
+    tasks = await start_runtime_tasks("scheduler")
+    try:
+        assert tasks.pending_confirmation_resolution_task is not None
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        await stop_runtime_tasks(tasks)
+
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_start_runtime_tasks_starts_degraded_skill_rechecker_dispatcher(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _fake_degraded_skill_rechecker_dispatcher():
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    _disable_unrelated_scheduler_tasks(
+        monkeypatch,
+        degraded_skill_rechecker_dispatcher=_fake_degraded_skill_rechecker_dispatcher,
+    )
+    monkeypatch.setattr(
+        "app.services.runtime_launcher.settings.DEGRADED_SKILL_RECHECKER_ENABLED",
+        True,
+        raising=False,
+    )
+
+    tasks = await start_runtime_tasks("scheduler")
+    try:
+        assert tasks.degraded_skill_rechecker_task is not None
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        await stop_runtime_tasks(tasks)
+
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_start_runtime_tasks_starts_pending_skill_execution_resolution_dispatcher(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _fake_pending_skill_execution_dispatcher():
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    _disable_unrelated_scheduler_tasks(
+        monkeypatch,
+        pending_skill_execution_dispatcher=_fake_pending_skill_execution_dispatcher,
+    )
+    monkeypatch.setattr(
+        "app.services.runtime_launcher.settings.PENDING_SKILL_EXECUTION_RESOLUTION_ENABLED",
+        True,
+        raising=False,
+    )
+
+    tasks = await start_runtime_tasks("scheduler")
+    try:
+        assert tasks.pending_skill_execution_resolution_task is not None
         await asyncio.wait_for(started.wait(), timeout=1)
     finally:
         await stop_runtime_tasks(tasks)

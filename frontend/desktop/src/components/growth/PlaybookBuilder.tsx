@@ -48,6 +48,7 @@ const FALLBACK_PROMPT_TEMPLATES = [
 interface PlaybookBuilderProps {
   onSelectPlaybook?: (playbook: GrowthPlaybook) => void;
   compact?: boolean;
+  inlineGenerate?: boolean;
 }
 
 interface PlaybookEditDraft {
@@ -139,7 +140,7 @@ const makePlaybookDraft = (playbook: GrowthPlaybook): PlaybookEditDraft => ({
   proof_points_text: toProofPointsText(playbook.proof_points),
 });
 
-export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookBuilderProps) {
+export function PlaybookBuilder({ onSelectPlaybook, compact = false, inlineGenerate = false }: PlaybookBuilderProps) {
   const { activeProfile, loading: businessLoading } = useBusiness();
   const { session, loading: authLoading } = useAuth();
   const [playbooks, setPlaybooks] = useState<GrowthPlaybook[]>([]);
@@ -453,19 +454,133 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
             Create and manage messaging playbooks for each ICP
           </p>
         </div>
-        <div className="flex w-full flex-col gap-2 sm:flex-row sm:justify-end lg:w-auto">
+        {!inlineGenerate ? (
+          <div className="flex w-full flex-col gap-2 sm:flex-row sm:justify-end lg:w-auto">
+            <button
+              onClick={() => setShowGenerateModal(true)}
+              className={cn(
+                "flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-purple-500 to-blue-500 font-medium text-white transition-colors hover:from-purple-600 hover:to-blue-600 sm:w-auto",
+                compact ? "px-3 py-1.5 text-sm" : "px-4 py-2"
+              )}
+            >
+              <Wand2 className="w-4 h-4" />
+              Generate
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      {inlineGenerate ? (
+        <div className="space-y-4 rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center gap-3">
+            <div className="rounded-lg bg-gradient-to-r from-purple-500/20 to-blue-500/20 p-2">
+              <Wand2 className="h-5 w-5 text-purple-500" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-foreground">Generate Playbook with AI</h3>
+              <p className="text-xs text-muted-foreground">Create value props, objection handlers, and sales messaging</p>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-foreground">Select ICP *</label>
+              <select
+                value={generateForm.icp_id}
+                onChange={(e) => setGenerateForm({ ...generateForm, icp_id: e.target.value })}
+                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
+              >
+                <option value="">Choose an ICP...</option>
+                {icps.map((icp) => (
+                  <option key={icp.id} value={icp.id}>{icp.name}</option>
+                ))}
+              </select>
+              {icps.length === 0 ? (
+                <p className="mt-1 text-xs text-amber-600">Create an ICP first in Lead Discovery</p>
+              ) : null}
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-foreground">Prompt Template</label>
+              <select
+                value={generateForm.selectedTemplateKey}
+                onChange={(e) => setGenerateForm({ ...generateForm, selectedTemplateKey: e.target.value })}
+                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
+              >
+                <option value="">No template (use defaults)</option>
+                {promptTemplates.length > 0 ? (
+                  <optgroup label="From Overlord">
+                    {promptTemplates.map((template) => (
+                      <option key={template.key} value={template.key}>{template.name}</option>
+                    ))}
+                  </optgroup>
+                ) : null}
+                <optgroup label="Quick Start Templates">
+                  {FALLBACK_PROMPT_TEMPLATES.map((template) => (
+                    <option key={template.key} value={template.key}>{template.name}</option>
+                  ))}
+                </optgroup>
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-foreground">Playbook Name</label>
+              <input
+                type="text"
+                placeholder="Auto-generated if empty"
+                value={generateForm.name}
+                onChange={(e) => setGenerateForm({ ...generateForm, name: e.target.value })}
+                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-foreground">Competitors</label>
+              <input
+                type="text"
+                placeholder="e.g., Competitor A, Competitor B"
+                value={generateForm.competitors}
+                onChange={(e) => setGenerateForm({ ...generateForm, competitors: e.target.value })}
+                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-foreground">Additional Context</label>
+              <textarea
+                placeholder="Add extra context, requirements, or instructions for the AI..."
+                value={generateForm.additionalContext}
+                onChange={(e) => setGenerateForm({ ...generateForm, additionalContext: e.target.value })}
+                rows={3}
+                className="w-full resize-none rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+            </div>
+          </div>
+
           <button
-            onClick={() => setShowGenerateModal(true)}
+            onClick={handleGeneratePlaybook}
+            disabled={generating || !generateForm.icp_id}
             className={cn(
-              "flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-purple-500 to-blue-500 font-medium text-white transition-colors hover:from-purple-600 hover:to-blue-600 sm:w-auto",
-              compact ? "px-3 py-1.5 text-sm" : "px-4 py-2"
+              "flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-white transition-colors",
+              generating || !generateForm.icp_id
+                ? "cursor-not-allowed bg-gray-400"
+                : "bg-gradient-to-r from-purple-500 to-blue-500 hover:from-purple-600 hover:to-blue-600"
             )}
           >
-            <Wand2 className="w-4 h-4" />
-            Generate
+            {generating ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Generating...
+              </>
+            ) : (
+              <>
+                <Sparkles className="h-4 w-4" />
+                Generate Playbook with AI
+              </>
+            )}
           </button>
         </div>
-      </div>
+      ) : null}
 
       {/* View Toggle */}
       <div className="flex flex-wrap items-center gap-2">
@@ -496,7 +611,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
       </div>
 
       {/* Generate with AI Modal */}
-      {showGenerateModal && (
+      {showGenerateModal && !inlineGenerate && (
         <div className="fixed inset-0 z-50 bg-transparent flex items-center justify-center p-4">
           <div className="bg-card border border-border rounded-xl p-5 sm:p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
             <div className="flex items-center gap-3 mb-4">
@@ -1118,7 +1233,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
               : 'Create your first playbook to define messaging sequences for your ICPs'
             }
           </p>
-          {viewMode !== 'archived' && (
+          {viewMode !== 'archived' && !inlineGenerate && (
             <button
               onClick={() => setShowGenerateModal(true)}
               className={cn(

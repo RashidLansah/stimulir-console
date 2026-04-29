@@ -13,7 +13,7 @@ import { ContextStudio as WorkspaceContextStudio, type ContextStudioPinnedItem }
 import { SetupFlowCards, type SetupFlowState } from '@/components/context-studio/SetupFlowCards';
 import { ExtAppCardHost } from '@/components/agent-chat/ExtAppCardHost';
 import apiClient from '@/lib/api/client';
-import { experimentsApi, growthOpsApi, leadsApi, signalsApi } from '@/lib/api/growth';
+import { experimentsApi, growthOpsApi, growthResearchApi, leadsApi, signalsApi } from '@/lib/api/growth';
 import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
 import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
@@ -295,8 +295,9 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
   const toolsIntended = useMemo(() => getToolsIntendedForOpsDomain(activeOpsDomain), [activeOpsDomain]);
   const growthAvailableTools = useMemo(() => {
     if (activeOpsDomain !== 'growth') return undefined;
-    const tools: Array<'growth_radar' | 'growth_experiment' | 'growth_apply_lead'> = [];
+    const tools: Array<'growth_radar' | 'growth_research' | 'growth_experiment' | 'growth_apply_lead'> = [];
     if (isWorkerActionable('growth_radar')) tools.push('growth_radar');
+    if (isWorkerActionable('growth_worker')) tools.push('growth_research');
     if (isWorkerActionable('market_simulation')) tools.push('growth_experiment');
     if (isWorkerActionable('growth_worker')) tools.push('growth_apply_lead');
     return tools;
@@ -774,7 +775,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
 
   const handleInvokeGrowthTool = useCallback(
     async (
-      tool: 'growth_radar' | 'growth_experiment' | 'growth_apply_lead',
+      tool: 'growth_radar' | 'growth_research' | 'growth_experiment' | 'growth_apply_lead',
       payload?: { pinnedItems?: ContextStudioPinnedItem[] }
     ) => {
       if (activeOpsDomain !== 'growth') return;
@@ -804,6 +805,29 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
         }
         await growthOpsApi.runRadar({ business_profile_id: activeProfile.id });
         addToast('Demand Radar triggered', 'success');
+        return;
+      }
+      if (tool === 'growth_research') {
+        if (!activeProfile?.id) {
+          addToast('Select a business profile before running Research', 'warning');
+          return;
+        }
+        const companies = (payload?.pinnedItems || [])
+          .map((item) => String(item.json?.company_name || item.json?.company || item.title || '').trim())
+          .filter(Boolean);
+        if (companies.length === 0) {
+          addToast('Describe the research brief in chat, or pin company/lead context before using @research.', 'info');
+          return;
+        }
+        await growthResearchApi.run(
+          {
+            companies,
+            maxResults: 10,
+            artifactName: 'Signal Research',
+          },
+          { businessProfileId: activeProfile.id }
+        );
+        addToast('Research triggered', 'success');
         return;
       }
       const drafts = await experimentsApi.list('draft');
@@ -1138,7 +1162,9 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
                   setSetupExtAppCards((prev) => mergeRuntimeExtAppCards(prev, cards));
                 }}
               />
-              {setupExtAppCards.length > 0 ? <ExtAppCardHost cards={setupExtAppCards} /> : null}
+              {setupExtAppCards.length > 0 ? (
+                <ExtAppCardHost cards={setupExtAppCards} onCardsChange={setSetupExtAppCards} />
+              ) : null}
             </>
           ) : undefined
         }

@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.database import get_async_session
 from app.models.engineering_ops import (
     EngineeringIntegrationConfig,
     EngineeringOpsLink,
@@ -111,10 +112,218 @@ class WorkspaceRepoContext:
     integration_owner_user_id: UUID | None = None
 
 
+def _uuid_or_none(value: Any) -> UUID | None:
+    try:
+        return UUID(str(value))
+    except Exception:
+        return None
+
+
+async def _rollback_safely(db: AsyncSession | None) -> None:
+    if db is None:
+        return
+    with contextlib.suppress(Exception):
+        await db.rollback()
+
+
+async def _update_skill_execution_outcome_durable(
+    db: AsyncSession | None,
+    *,
+    execution_id: Any,
+    outcome: str,
+    capability_keys: list[str] | None = None,
+    invocation_id: UUID | None = None,
+    execution_time_ms: int | None = None,
+) -> None:
+    execution_uuid = _uuid_or_none(execution_id)
+    if execution_uuid is None:
+        return
+
+    from app.services.skill_feedback import update_skill_execution_outcome
+
+    if db is not None:
+        try:
+            await update_skill_execution_outcome(
+                db,
+                execution_id=execution_uuid,
+                outcome=outcome,
+                capability_keys=capability_keys,
+                invocation_id=invocation_id,
+                execution_time_ms=execution_time_ms,
+                commit=True,
+            )
+            return
+        except Exception:
+            logger.debug(
+                "Failed to persist skill execution outcome for %s with request-scoped session",
+                execution_uuid,
+                exc_info=True,
+            )
+            await _rollback_safely(db)
+
+    try:
+        async with get_async_session() as fallback_db:
+            await update_skill_execution_outcome(
+                fallback_db,
+                execution_id=execution_uuid,
+                outcome=outcome,
+                capability_keys=capability_keys,
+                invocation_id=invocation_id,
+                execution_time_ms=execution_time_ms,
+                commit=True,
+            )
+    except Exception:
+        logger.warning(
+            "Failed to persist skill execution outcome for %s with fallback session",
+            execution_uuid,
+            exc_info=True,
+        )
+
+
+async def _bind_skill_execution_invocation_durable(
+    db: AsyncSession | None,
+    *,
+    execution_id: Any,
+    invocation_id: UUID,
+    capability_keys: list[str] | None = None,
+) -> None:
+    execution_uuid = _uuid_or_none(execution_id)
+    if execution_uuid is None:
+        return
+
+    from app.services.skill_feedback import bind_skill_execution_invocation
+
+    if db is not None:
+        try:
+            await bind_skill_execution_invocation(
+                db,
+                execution_id=execution_uuid,
+                invocation_id=invocation_id,
+                capability_keys=capability_keys,
+                commit=True,
+            )
+            return
+        except Exception:
+            logger.debug(
+                "Failed to bind skill execution %s with request-scoped session",
+                execution_uuid,
+                exc_info=True,
+            )
+            await _rollback_safely(db)
+
+    try:
+        async with get_async_session() as fallback_db:
+            await bind_skill_execution_invocation(
+                fallback_db,
+                execution_id=execution_uuid,
+                invocation_id=invocation_id,
+                capability_keys=capability_keys,
+                commit=True,
+            )
+    except Exception:
+        logger.warning(
+            "Failed to bind skill execution %s with fallback session",
+            execution_uuid,
+            exc_info=True,
+        )
+
+
+def _active_skill_output_format(context: dict[str, Any] | None) -> str:
+    active_skill = (context or {}).get("_active_skill")
+    if not isinstance(active_skill, dict):
+        return ""
+    return str(active_skill.get("output_format") or "").strip().lower()
+
+
+def _result_requires_confirmation(result: Any) -> bool:
+    if not isinstance(result, dict):
+        return False
+    if result.get("requiresConfirmation"):
+        return True
+    cards = result.get("cards")
+    if not isinstance(cards, list):
+        return False
+    return any(
+        isinstance(card, dict) and str(card.get("type") or "").strip() == "pending_confirmation"
+        for card in cards
+    )
+
+
+async def _persist_stream_skill_terminal_outcome(
+    db: AsyncSession | None,
+    *,
+    execution_id: UUID | None,
+    active_skill_output_format: str,
+    skill_activated: bool,
+    content_emitted: bool,
+    non_text_output_emitted: bool,
+    execution_time_ms: int | None = None,
+) -> str | None:
+    if execution_id is None:
+        return None
+
+    if active_skill_output_format == "tool_intents":
+        if skill_activated:
+            return None
+        await _update_skill_execution_outcome_durable(
+            db,
+            execution_id=execution_id,
+            outcome="no_tool_intent",
+            execution_time_ms=execution_time_ms,
+        )
+        return "no_tool_intent"
+
+    if not content_emitted and not non_text_output_emitted:
+        return None
+
+    await _update_skill_execution_outcome_durable(
+        db,
+        execution_id=execution_id,
+        outcome="completed",
+        execution_time_ms=execution_time_ms,
+    )
+    return "completed"
+
+
+async def _persist_post_stream_capability_result(
+    db: AsyncSession | None,
+    *,
+    execution_id: UUID | None,
+    capability_key: str,
+    invocation: Any,
+    result: dict[str, Any] | Any,
+    execution_time_ms: int | None = None,
+) -> str | None:
+    if execution_id is None:
+        return None
+
+    invocation_id = getattr(invocation, "id", None)
+    if _result_requires_confirmation(result) and invocation_id is not None:
+        await _bind_skill_execution_invocation_durable(
+            db,
+            execution_id=execution_id,
+            invocation_id=invocation_id,
+            capability_keys=[capability_key],
+        )
+        return "pending_confirmation"
+
+    tool_success = bool(result.get("success")) if isinstance(result, dict) else True
+    await _update_skill_execution_outcome_durable(
+        db,
+        execution_id=execution_id,
+        outcome="completed" if tool_success else "failed",
+        capability_keys=[capability_key],
+        invocation_id=invocation_id,
+        execution_time_ms=execution_time_ms,
+    )
+    return "completed" if tool_success else "failed"
+
+
 _GITHUB_REPO_URL_RE = re.compile(
     r"https?://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?(?:[/?#].*)?(?=$|[\s)\]>])",
     re.IGNORECASE,
 )
+_URL_RE = re.compile(r"https?://[^\s<>()\"']+", re.IGNORECASE)
 _LINEAR_IDENTIFIER_RE = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
 _EMAIL_HEADER_LINE_RE = re.compile(r"^(to|cc|bcc|subject)\s*:\s*(.+)$", re.IGNORECASE)
 _EMAIL_ADDRESS_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
@@ -281,6 +490,22 @@ def _growth_status_update_payload(
                 phase_name="queued",
                 worker_type="Experiment Runner",
             )
+        if safe_key == "generate_growth_content_chain":
+            return _payload(
+                "Content Skill Graph",
+                "Dispatching the content-chain worker",
+                status_family="worker",
+                phase_name="queued",
+                worker_type="Content Skill Graph",
+            )
+        if safe_key == "run_growth_research":
+            return _payload(
+                "Research",
+                "Dispatching Signal Research",
+                status_family="worker",
+                phase_name="queued",
+                worker_type="Research",
+            )
         return None
 
     if safe_phase == "result":
@@ -300,7 +525,7 @@ def _growth_status_update_payload(
             return _payload("Lead created", f"Qualified the signal and created {lead_name}", status_family="pipeline", phase_name="completed")
         if safe_key == "dismiss_growth_signal":
             return _payload("Signal dismissed", "Removed the signal from the active queue", status_family="analysis", phase_name="completed")
-        if safe_key in {"run_growth_radar", "run_growth_radar_search", "run_growth_experiment"}:
+        if safe_key in {"run_growth_radar", "run_growth_radar_search", "run_growth_research", "run_growth_experiment", "generate_growth_content_chain"}:
             worker_result = safe_result_data.get("result") or {}
             worker_message = str(worker_result.get("message") or "").strip()
             default_message = "Growth worker queued successfully"
@@ -316,7 +541,15 @@ def _growth_status_update_payload(
                 )
                 or None
             )
-            worker_type = "Experiment Runner" if safe_key == "run_growth_experiment" else "Demand Radar"
+            worker_type = (
+                "Experiment Runner"
+                if safe_key == "run_growth_experiment"
+                else "Content Skill Graph"
+                if safe_key == "generate_growth_content_chain"
+                else "Research"
+                if safe_key == "run_growth_research"
+                else "Demand Radar"
+            )
             return _payload(
                 "Worker queued",
                 worker_message or default_message,
@@ -328,13 +561,21 @@ def _growth_status_update_payload(
         return None
 
     if safe_phase == "error":
-        if safe_key in {"run_growth_radar", "run_growth_radar_search", "run_growth_experiment"}:
+        if safe_key in {"run_growth_radar", "run_growth_radar_search", "run_growth_research", "run_growth_experiment", "generate_growth_content_chain"}:
             return _payload(
                 "Worker dispatch failed",
                 str(error or "Growth worker execution failed").strip(),
                 status_family="error",
                 phase_name="failed",
-                worker_type="Experiment Runner" if safe_key == "run_growth_experiment" else "Demand Radar",
+                worker_type=(
+                    "Experiment Runner"
+                    if safe_key == "run_growth_experiment"
+                    else "Content Skill Graph"
+                    if safe_key == "generate_growth_content_chain"
+                    else "Research"
+                    if safe_key == "run_growth_research"
+                    else "Demand Radar"
+                ),
             )
         if safe_key.startswith("list_growth_") or safe_key.startswith("get_growth_") or safe_key.endswith("_growth_signal"):
             return _payload(
@@ -371,7 +612,7 @@ class StreamChunker:
 
     def __init__(self, sse_fn):
         self._sse = sse_fn  # function to serialize an SSE event dict → str
-        self._mode: str = "idle"  # idle | prose | widget | artifact
+        self._mode: str = "idle"  # idle | prose | widget | artifact | tool_call
         self._chunk_idx: int = 0
         self._buffer: str = ""
         self._widget_tag: str = "div"  # tag name of the current widget root
@@ -388,8 +629,9 @@ class StreamChunker:
     def flush(self) -> list[str]:
         """Flush remaining buffer at end of stream."""
         events: list[str] = []
-        if self._mode == "artifact":
-            # Artifact never closed — discard silently (post-stream finalization handles it)
+        if self._mode in {"artifact", "tool_call"}:
+            # Artifact/tool-call markup is processed post-stream. Never leak it
+            # as visible prose if the provider ends without a closing tag.
             self._buffer = ""
             return events
         if self._mode == "widget" and self._buffer.strip():
@@ -437,6 +679,11 @@ class StreamChunker:
                 consumed = self._drain_artifact(events)
                 if not consumed:
                     break
+
+            elif self._mode == "tool_call":
+                consumed = self._drain_tool_call(events)
+                if not consumed:
+                    break
         return events
 
     def _drain_prose(self, events: list[str]) -> bool:
@@ -453,6 +700,17 @@ class StreamChunker:
             self._chunk_idx += 1
             self._mode = "artifact"
             self._buffer = self._buffer[artifact_match.start():]
+            return True
+
+        tool_call_match = re.search(r"<(?:minimax:)?tool_call\b|<invoke\b", self._buffer, re.IGNORECASE)
+        if tool_call_match:
+            prose = self._buffer[: tool_call_match.start()]
+            if prose.strip():
+                events.append(self._sse({"type": "content", "content": prose}))
+            events.append(self._sse({"type": "chunk_end", "chunk_id": f"c-{self._chunk_idx}"}))
+            self._chunk_idx += 1
+            self._mode = "tool_call"
+            self._buffer = self._buffer[tool_call_match.start():]
             return True
 
         # Look for widget start: blank line followed by <div style= or <svg style=
@@ -477,8 +735,9 @@ class StreamChunker:
                 return True
 
         # No widget or artifact transition found — emit safe prose
-        # Hold back enough tail to detect partial `<antArtifact` or `\n\n<div style=`
-        hold = 20
+        # Hold back enough tail to detect partial artifact, widget, or provider
+        # tool-call tags before they leak into visible prose.
+        hold = 32
         safe = len(self._buffer) - hold
         if safe > 0:
             emit = self._buffer[:safe]
@@ -526,6 +785,29 @@ class StreamChunker:
         self._mode = "prose"
         events.append(self._sse({"type": "chunk_start", "chunk_id": f"c-{self._chunk_idx}", "chunk_type": "prose"}))
         return True
+
+    def _drain_tool_call(self, events: list[str]) -> bool:
+        """Silently absorb provider tool-call markup.
+
+        MiniMax can emit XML-ish `<minimax:tool_call><invoke ...>` blocks
+        in the text stream. The post-stream interceptor parses and executes
+        them; the chunker only prevents raw tags from rendering in chat.
+        """
+        close_match = re.search(r"</(?:minimax:)?tool_call\s*>", self._buffer, re.IGNORECASE)
+        if close_match:
+            self._buffer = self._buffer[close_match.end():]
+            self._mode = "prose"
+            events.append(self._sse({"type": "chunk_start", "chunk_id": f"c-{self._chunk_idx}", "chunk_type": "prose"}))
+            return True
+
+        invoke_matches = list(re.finditer(r"</invoke\s*>", self._buffer, re.IGNORECASE))
+        if self._buffer.lstrip().lower().startswith("<invoke") and invoke_matches:
+            self._buffer = self._buffer[invoke_matches[-1].end():]
+            self._mode = "prose"
+            events.append(self._sse({"type": "chunk_start", "chunk_id": f"c-{self._chunk_idx}", "chunk_type": "prose"}))
+            return True
+
+        return False
 
     @staticmethod
     def _find_balanced_close(html: str, tag_name: str) -> int:
@@ -1377,10 +1659,70 @@ class WorkspaceToolRuntimeOrchestrator:
 
         return None
 
+    @staticmethod
+    def _coerce_minimax_tool_parameter(value: str) -> Any:
+        text = html.unescape(str(value or "")).strip()
+        if not text:
+            return ""
+        try:
+            return json.loads(text)
+        except Exception:
+            return text
+
+    @classmethod
+    def _extract_minimax_tool_call_block(cls, text: str) -> tuple[list[dict[str, Any]], tuple[int, int] | None]:
+        if not text or ("<invoke" not in text.lower() and "<minimax:tool_call" not in text.lower()):
+            return [], None
+
+        block_match = re.search(
+            r"<(?:minimax:)?tool_call\b[^>]*>[\s\S]*?</(?:minimax:)?tool_call\s*>",
+            text,
+            re.IGNORECASE,
+        )
+        if block_match:
+            block = block_match.group(0)
+            span = block_match.span()
+        else:
+            invoke_matches = list(re.finditer(r"<invoke\b[^>]*>[\s\S]*?</invoke\s*>", text, re.IGNORECASE))
+            if not invoke_matches:
+                return [], None
+            span = (invoke_matches[0].start(), invoke_matches[-1].end())
+            block = text[span[0] : span[1]]
+
+        intents: list[dict[str, Any]] = []
+        for invoke_match in re.finditer(r"<invoke\b([^>]*)>([\s\S]*?)</invoke\s*>", block, re.IGNORECASE):
+            attrs = invoke_match.group(1) or ""
+            body = invoke_match.group(2) or ""
+            name_match = re.search(r"\bname\s*=\s*(['\"])(.*?)\1", attrs, re.IGNORECASE)
+            tool_name = html.unescape(name_match.group(2)).strip() if name_match else ""
+            if not tool_name:
+                continue
+            args: dict[str, Any] = {}
+            for param_match in re.finditer(
+                r"<parameter\b([^>]*)>([\s\S]*?)</parameter\s*>",
+                body,
+                re.IGNORECASE,
+            ):
+                param_attrs = param_match.group(1) or ""
+                param_name_match = re.search(r"\bname\s*=\s*(['\"])(.*?)\1", param_attrs, re.IGNORECASE)
+                param_name = html.unescape(param_name_match.group(2)).strip() if param_name_match else ""
+                if not param_name:
+                    continue
+                args[param_name] = cls._coerce_minimax_tool_parameter(param_match.group(2) or "")
+
+            operation = "query" if re.match(r"^(query|list|get|search)_", tool_name, re.IGNORECASE) else "action"
+            intents.append({"tool": tool_name, "operation": operation, "args": args})
+
+        return intents, span if intents else None
+
     def _extract_stream_tool_intent_block(
         self,
         text: str,
     ) -> tuple[list[dict[str, Any]], tuple[int, int] | None]:
+        minimax_intents, minimax_span = self._extract_minimax_tool_call_block(text)
+        if minimax_intents:
+            return minimax_intents, minimax_span
+
         if not text or '"tool_intents"' not in text:
             return [], None
 
@@ -1578,6 +1920,39 @@ class WorkspaceToolRuntimeOrchestrator:
         return visible, '\n'.join(reasoning_parts)
 
     @staticmethod
+    def _strip_provider_tool_call_markup(content: str) -> str:
+        text = str(content or "")
+        if not text:
+            return ""
+        text = re.sub(
+            r"<(?:minimax:)?tool_call\b[^>]*>[\s\S]*?</(?:minimax:)?tool_call\s*>",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"(?:<invoke\b[^>]*>[\s\S]*?</invoke\s*>\s*)+",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        lowered = text.lower()
+        partial_starts = [
+            lowered.rfind("<minimax:tool_call"),
+            lowered.rfind("<tool_call"),
+            lowered.rfind("<invoke"),
+        ]
+        last_partial = max(partial_starts)
+        last_close = max(
+            lowered.rfind("</minimax:tool_call>"),
+            lowered.rfind("</tool_call>"),
+            lowered.rfind("</invoke>"),
+        )
+        if last_partial != -1 and last_partial > last_close:
+            text = text[:last_partial]
+        return text
+
+    @staticmethod
     def _render_html_preview_text(content: str) -> str:
         import re
 
@@ -1682,6 +2057,49 @@ class WorkspaceToolRuntimeOrchestrator:
             if isinstance(content, str) and content.strip():
                 return content.strip()
         return ""
+
+    @staticmethod
+    def _extract_prompt_urls(text: str) -> list[str]:
+        urls: list[str] = []
+        seen: set[str] = set()
+        for match in _URL_RE.findall(str(text or "")):
+            normalized = str(match or "").strip().rstrip(".,;:!?)]}\"'")
+            if not normalized:
+                continue
+            key = normalized.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            urls.append(normalized)
+        return urls
+
+    @classmethod
+    def _repair_growth_content_chain_args(
+        cls,
+        *,
+        tool_key: str,
+        args: dict[str, Any],
+        messages: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if str(tool_key or "").strip() != "generate_growth_content_chain":
+            return args
+        latest_user_prompt = cls._latest_user_message(messages)
+        prompt_urls = cls._extract_prompt_urls(latest_user_prompt)
+        if not prompt_urls:
+            return args
+
+        current_source_url = str(
+            args.get("source_url")
+            or args.get("sourceUrl")
+            or ""
+        ).strip()
+        if current_source_url and current_source_url in latest_user_prompt:
+            return args
+
+        repaired = dict(args)
+        repaired["source_url"] = prompt_urls[0]
+        repaired.pop("sourceUrl", None)
+        return repaired
 
     @staticmethod
     def _looks_like_send_email_follow_through(prompt: str) -> bool:
@@ -1797,6 +2215,7 @@ class WorkspaceToolRuntimeOrchestrator:
             return "", []
         # Strip <think> tags — reasoning should not appear in visible content
         raw_content, _ = self._strip_think_tags(raw_content)
+        raw_content = self._strip_provider_tool_call_markup(raw_content)
         if not raw_content.strip():
             return "", []
 
@@ -1918,6 +2337,21 @@ class WorkspaceToolRuntimeOrchestrator:
         if reasoning_started:
             yield {"type": "reasoning_done", "data": {}}
         yield {"type": "turn.ended", "data": {}}
+
+    @staticmethod
+    def _coding_runtime_loaded_status(*, domain: str, coding_intent: str) -> tuple[str, str]:
+        normalized_domain = str(domain or "").strip().lower()
+        normalized_intent = str(coding_intent or "").strip().lower()
+
+        if normalized_domain == "growth":
+            if normalized_intent == "growth_analysis":
+                return "Runtime Loaded", "Growth Analysis Runtime"
+            return "Runtime Loaded", f"Growth Workspace Runtime + {normalized_intent or 'general'}"
+
+        if normalized_domain == "engineering":
+            return "Skill Loaded", f"Developer Worker Runtime + {normalized_intent or 'repo_orientation'}"
+
+        return "Runtime Loaded", f"Workspace Runtime + {normalized_intent or 'general'}"
 
     async def _iter_coding_runtime_events(
         self,
@@ -2103,11 +2537,15 @@ class WorkspaceToolRuntimeOrchestrator:
                             ),
                         },
                     }
+            status_label, status_detail = self._coding_runtime_loaded_status(
+                domain=domain,
+                coding_intent=coding_intent,
+            )
             yield {
                 "type": "status_update",
                 "data": {
-                    "label": "Skill Loaded",
-                    "detail": f"Developer Worker Runtime + {coding_intent or 'repo_orientation'}",
+                    "label": status_label,
+                    "detail": status_detail,
                 },
             }
             yield {
@@ -2494,10 +2932,16 @@ class WorkspaceToolRuntimeOrchestrator:
                     raw_intents = recovered_intents
                 for idx, intent in enumerate(raw_intents):
                     raw_tool_name = str(intent["tool"]).strip()
+                    normalized_tool_name = normalize_capability_key(raw_tool_name) or raw_tool_name
+                    call_args = self._repair_growth_content_chain_args(
+                        tool_key=normalized_tool_name,
+                        args=dict(intent.get("args") or {}),
+                        messages=messages,
+                    )
                     tool_calls.append({
                         "id": f"call_{tool_turn_count}_{idx}",
-                        "name": normalize_capability_key(raw_tool_name) or raw_tool_name,
-                        "arguments": intent.get("args") or {},
+                        "name": normalized_tool_name,
+                        "arguments": call_args,
                     })
 
                 if tool_calls and intent_span:
@@ -2516,17 +2960,13 @@ class WorkspaceToolRuntimeOrchestrator:
             if not tool_calls:
                 # Track skill feedback: no tool_intent produced despite skill activation
                 _skill_exec_id = (context or {}).get("_skill_execution_id")
-                if _skill_exec_id and db:
-                    try:
-                        from app.services.skill_feedback import update_skill_execution_outcome
-                        await update_skill_execution_outcome(
-                            db, execution_id=__import__("uuid").UUID(_skill_exec_id),
-                            outcome="no_tool_intent",
-                            execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
-                            commit=True,
-                        )
-                    except Exception:
-                        pass
+                if _skill_exec_id:
+                    await _update_skill_execution_outcome_durable(
+                        db,
+                        execution_id=_skill_exec_id,
+                        outcome="no_tool_intent",
+                        execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                    )
                 if text_content:
                     final_content, recovered_artifacts = self._finalize_stream_content(
                         text_content,
@@ -2621,24 +3061,13 @@ class WorkspaceToolRuntimeOrchestrator:
                         cards = result.get("cards", [])
                         invocation_id = confirmation_info.get("invocationId", str(invocation.id) if invocation else "")
                         _skill_exec_id = (context or {}).get("_skill_execution_id")
-                        if _skill_exec_id and invocation and db:
-                            try:
-                                from app.services.skill_feedback import bind_skill_execution_invocation
-
-                                await bind_skill_execution_invocation(
-                                    db,
-                                    execution_id=__import__("uuid").UUID(_skill_exec_id),
-                                    invocation_id=invocation.id,
-                                    capability_keys=[capability_key],
-                                    commit=True,
-                                )
-                            except Exception:
-                                logger.debug(
-                                    "Failed to bind skill execution %s to pending invocation %s",
-                                    _skill_exec_id,
-                                    invocation_id,
-                                    exc_info=True,
-                                )
+                        if _skill_exec_id and invocation:
+                            await _bind_skill_execution_invocation_durable(
+                                db,
+                                execution_id=_skill_exec_id,
+                                invocation_id=invocation.id,
+                                capability_keys=[capability_key],
+                            )
                         # Emit as tool_call_result so frontend can extract cards
                         yield self._sse({
                             "type": "tool_call_result",
@@ -2667,23 +3096,14 @@ class WorkspaceToolRuntimeOrchestrator:
 
                     # Track skill feedback: tool_intent produced and executed
                     _skill_exec_id = (context or {}).get("_skill_execution_id")
-                    if _skill_exec_id and db:
-                        try:
-                            from app.services.skill_feedback import update_skill_execution_outcome
-                            await update_skill_execution_outcome(
-                                db,
-                                execution_id=__import__("uuid").UUID(_skill_exec_id),
-                                outcome="completed" if tool_success else "failed",
-                                capability_keys=[capability_key],
-                                invocation_id=invocation.id if invocation else None,
-                                commit=True,
-                            )
-                        except Exception:
-                            logger.debug(
-                                "Failed to persist skill execution outcome for %s",
-                                _skill_exec_id,
-                                exc_info=True,
-                            )
+                    if _skill_exec_id:
+                        await _update_skill_execution_outcome_durable(
+                            db,
+                            execution_id=_skill_exec_id,
+                            outcome="completed" if tool_success else "failed",
+                            capability_keys=[capability_key],
+                            invocation_id=invocation.id if invocation else None,
+                        )
 
                     # Extract ext-app cards from capability result for frontend persistence
                     _cards = result.get("cards", []) if isinstance(result, dict) else []
@@ -2730,24 +3150,14 @@ class WorkspaceToolRuntimeOrchestrator:
                     })
                     tool_success = False
                     _skill_exec_id = (context or {}).get("_skill_execution_id")
-                    if _skill_exec_id and db:
-                        try:
-                            from app.services.skill_feedback import update_skill_execution_outcome
-
-                            await update_skill_execution_outcome(
-                                db,
-                                execution_id=__import__("uuid").UUID(_skill_exec_id),
-                                outcome="failed",
-                                capability_keys=[capability_key],
-                                execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
-                                commit=True,
-                            )
-                        except Exception:
-                            logger.debug(
-                                "Failed to persist failed skill outcome for %s",
-                                _skill_exec_id,
-                                exc_info=True,
-                            )
+                    if _skill_exec_id:
+                        await _update_skill_execution_outcome_durable(
+                            db,
+                            execution_id=_skill_exec_id,
+                            outcome="failed",
+                            capability_keys=[capability_key],
+                            execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                        )
                     yield self._sse({
                         "type": "tool_call_result",
                         "tool_call_id": _tool_call_id,
@@ -2783,24 +3193,14 @@ class WorkspaceToolRuntimeOrchestrator:
                     })
                     tool_success = False
                     _skill_exec_id = (context or {}).get("_skill_execution_id")
-                    if _skill_exec_id and db:
-                        try:
-                            from app.services.skill_feedback import update_skill_execution_outcome
-
-                            await update_skill_execution_outcome(
-                                db,
-                                execution_id=__import__("uuid").UUID(_skill_exec_id),
-                                outcome="failed",
-                                capability_keys=[capability_key],
-                                execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
-                                commit=True,
-                            )
-                        except Exception:
-                            logger.debug(
-                                "Failed to persist unexpected skill failure for %s",
-                                _skill_exec_id,
-                                exc_info=True,
-                            )
+                    if _skill_exec_id:
+                        await _update_skill_execution_outcome_durable(
+                            db,
+                            execution_id=_skill_exec_id,
+                            outcome="failed",
+                            capability_keys=[capability_key],
+                            execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                        )
                     yield self._sse({
                         "type": "tool_call_result",
                         "tool_call_id": _tool_call_id,
@@ -2991,6 +3391,11 @@ class WorkspaceToolRuntimeOrchestrator:
                 return self._sse({"type": event_type, **_active_skill})
             return None
 
+        def _display_runtime_selection(lane: str, label: str) -> tuple[str, str]:
+            if lane == "direct" and _active_skill_id:
+                return "skill", (_active_skill_name or _active_skill_id or "Skill")
+            return lane, label
+
         async def _record_adaptive_failure(failure_code: str, failure_detail: str) -> None:
             if not adaptive_selection or not adaptive_selection.policy_id or not adaptive_selection.manifest_id:
                 return
@@ -3009,6 +3414,8 @@ class WorkspaceToolRuntimeOrchestrator:
                     skill_execution_id=_skill_execution_id,
                 )
 
+        stream_started_at = time.monotonic()
+
         if adaptive_direct_lane or use_workspace_coding_runtime or not decision.use_sandbox:
             # ----------------------------------------------------------
             # Chat runtime lane:
@@ -3021,13 +3428,17 @@ class WorkspaceToolRuntimeOrchestrator:
             # post-stream tool_intent interception.
             # ----------------------------------------------------------
             lane_label = "code-runtime" if use_workspace_coding_runtime else "direct"
-            active_stream_lane = lane_label
+            display_lane, display_label = _display_runtime_selection(
+                lane_label,
+                "Code Runtime" if use_workspace_coding_runtime else "Direct",
+            )
+            active_stream_lane = display_lane
             active_runtime_kind = "coding_runtime" if use_workspace_coding_runtime else lane_label
             if adaptive_selection:
                 yield self._adaptive_lifecycle_event(phase="selected", selection=adaptive_selection)
             yield self._runtime_selected_event(
-                lane=lane_label,
-                label="Code Runtime" if use_workspace_coding_runtime else "Direct",
+                lane=display_lane,
+                label=display_label,
             )
             yield self._sse({"type": "phase", "phase": "analyzing"})
             _skill_matched_event = _build_skill_event("skill_matched")
@@ -3283,9 +3694,10 @@ class WorkspaceToolRuntimeOrchestrator:
                         raise
 
                     if fallback_to_direct:
-                        active_stream_lane = "direct"
+                        display_lane, display_label = _display_runtime_selection("direct", "Direct")
+                        active_stream_lane = display_lane
                         active_runtime_kind = "direct"
-                        yield self._runtime_selected_event(lane="direct", label="Direct")
+                        yield self._runtime_selected_event(lane=display_lane, label=display_label)
                         event_source = self._iter_direct_llm_events(
                             prompt=prompt,
                             system_prompt=direct_system_prompt,
@@ -3452,6 +3864,11 @@ class WorkspaceToolRuntimeOrchestrator:
                                 if _args is None and isinstance(_intent.get("arguments"), dict):
                                     _args = _intent.get("arguments")
                                 _args = _args or {}
+                                _args = self._repair_growth_content_chain_args(
+                                    tool_key=_key,
+                                    args=dict(_args),
+                                    messages=messages,
+                                )
                                 try:
                                     _defn = get_capability_definition(_key)
 
@@ -3481,6 +3898,14 @@ class WorkspaceToolRuntimeOrchestrator:
                                         confirmed=False,
                                     )
                                     await db.commit()
+                                    await _persist_post_stream_capability_result(
+                                        db,
+                                        execution_id=_skill_execution_id,
+                                        capability_key=_key,
+                                        invocation=_inv,
+                                        result=_result,
+                                        execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                                    )
 
                                     # Emit ext-app cards if the capability produced any
                                     _cards = _result.get("cards") or [] if isinstance(_result, dict) else []
@@ -3522,6 +3947,13 @@ class WorkspaceToolRuntimeOrchestrator:
                                             yield self._sse({"type": "status_update", **_growth_result_status})
 
                                 except CapabilityExecutionError as _exc:
+                                    await _update_skill_execution_outcome_durable(
+                                        db,
+                                        execution_id=_skill_execution_id,
+                                        outcome="failed",
+                                        capability_keys=[_key],
+                                        execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                                    )
                                     yield self._sse({
                                         "type": "tool_call_error",
                                         "tool_name": _key,
@@ -3536,6 +3968,13 @@ class WorkspaceToolRuntimeOrchestrator:
                                         if _growth_error_status:
                                             yield self._sse({"type": "status_update", **_growth_error_status})
                                 except Exception as _exc:
+                                    await _update_skill_execution_outcome_durable(
+                                        db,
+                                        execution_id=_skill_execution_id,
+                                        outcome="failed",
+                                        capability_keys=[_key],
+                                        execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                                    )
                                     logger.error("Post-stream action failed for %s: %s", _key, _exc, exc_info=True)
                                     yield self._sse({
                                         "type": "tool_call_error",
@@ -3554,14 +3993,24 @@ class WorkspaceToolRuntimeOrchestrator:
                 except ValueError:
                     pass  # No valid tool_intents in response — normal prose
 
-            if _active_skill_id and not _skill_activation_emitted:
-                logger.info(
-                    "[skill-flow] no_tool_intent skill=%s name=%s lane=%s domain=%s",
-                    _active_skill_id or "?",
-                    _active_skill_name or "?",
-                    active_stream_lane,
-                    domain,
+            if _active_skill_id:
+                persisted_outcome = await _persist_stream_skill_terminal_outcome(
+                    db,
+                    execution_id=_skill_execution_id,
+                    active_skill_output_format=_active_skill_output_format(context),
+                    skill_activated=_skill_activation_emitted,
+                    content_emitted=content_emitted,
+                    non_text_output_emitted=non_text_output_emitted,
+                    execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
                 )
+                if persisted_outcome == "no_tool_intent":
+                    logger.info(
+                        "[skill-flow] no_tool_intent skill=%s name=%s lane=%s domain=%s",
+                        _active_skill_id or "?",
+                        _active_skill_name or "?",
+                        active_stream_lane,
+                        domain,
+                    )
 
             yield self._sse({"type": "done"})
             return
@@ -4257,6 +4706,11 @@ class WorkspaceToolRuntimeOrchestrator:
                                 if _args is None and isinstance(_intent.get("arguments"), dict):
                                     _args = _intent.get("arguments")
                                 _args = _args or {}
+                                _args = self._repair_growth_content_chain_args(
+                                    tool_key=_key,
+                                    args=dict(_args),
+                                    messages=messages,
+                                )
                                 try:
                                     get_capability_definition(_key)
                                     runtime_tool_action_count += 1
@@ -4279,6 +4733,14 @@ class WorkspaceToolRuntimeOrchestrator:
                                         confirmed=False,
                                     )
                                     await db.commit()
+                                    await _persist_post_stream_capability_result(
+                                        db,
+                                        execution_id=_skill_execution_id,
+                                        capability_key=_key,
+                                        invocation=_inv,
+                                        result=_result,
+                                        execution_time_ms=int((time.monotonic() - run_started_at) * 1000),
+                                    )
 
                                     _cards = _result.get("cards") or [] if isinstance(_result, dict) else []
                                     if _cards:
@@ -4310,6 +4772,13 @@ class WorkspaceToolRuntimeOrchestrator:
                                         }
                                     )
                                 except CapabilityExecutionError as _exc:
+                                    await _update_skill_execution_outcome_durable(
+                                        db,
+                                        execution_id=_skill_execution_id,
+                                        outcome="failed",
+                                        capability_keys=[_key],
+                                        execution_time_ms=int((time.monotonic() - run_started_at) * 1000),
+                                    )
                                     yield self._sse(
                                         {
                                             "type": "tool_call_error",
@@ -4319,6 +4788,13 @@ class WorkspaceToolRuntimeOrchestrator:
                                         }
                                     )
                                 except Exception as _exc:
+                                    await _update_skill_execution_outcome_durable(
+                                        db,
+                                        execution_id=_skill_execution_id,
+                                        outcome="failed",
+                                        capability_keys=[_key],
+                                        execution_time_ms=int((time.monotonic() - run_started_at) * 1000),
+                                    )
                                     logger.error("Post-stream capability failed for %s: %s", _key, _exc, exc_info=True)
                                     yield self._sse(
                                         {
@@ -4330,6 +4806,25 @@ class WorkspaceToolRuntimeOrchestrator:
                                     )
                 except ValueError:
                     pass
+
+            if _active_skill_id:
+                persisted_outcome = await _persist_stream_skill_terminal_outcome(
+                    db,
+                    execution_id=_skill_execution_id,
+                    active_skill_output_format=_active_skill_output_format(context),
+                    skill_activated=_skill_activation_emitted,
+                    content_emitted=content_emitted,
+                    non_text_output_emitted=non_text_output_emitted,
+                    execution_time_ms=int((time.monotonic() - run_started_at) * 1000),
+                )
+                if persisted_outcome == "no_tool_intent":
+                    logger.info(
+                        "[skill-flow] no_tool_intent skill=%s name=%s lane=%s domain=%s",
+                        _active_skill_id or "?",
+                        _active_skill_name or "?",
+                        active_source_kind,
+                        domain,
+                    )
 
             run_duration_seconds = max(time.monotonic() - run_started_at, 0.0)
             total_tool_actions = deterministic_tool_action_count + runtime_tool_action_count

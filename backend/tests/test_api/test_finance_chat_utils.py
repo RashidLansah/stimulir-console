@@ -3,11 +3,14 @@
 import app.services.context_studio_artifacts as csa
 
 from app.api.v1.finance_chat import (
+    ChatMessage,
     _artifact_is_valid,
     _artifact_generation_validity,
     _artifact_required,
     _build_artifact_only_chat_summary,
     _build_grid_artifact_retry_suffix,
+    _build_user_prompt_context_from_messages,
+    _financial_modeling_setup_contract,
     _build_structured_finance_chat_commentary,
     _build_trace_kwargs,
     _clean_artifact_body,
@@ -78,6 +81,52 @@ def test_build_trace_kwargs_maps_finance_ops_domain_and_defaults():
 def test_artifact_not_required_for_quick_answer_even_in_reporting_context():
     required = _artifact_required({"operation_type": "reporting"}, "quick answer")
     assert required is False
+
+
+def test_financial_model_followup_assumptions_require_workbook_after_start_fresh_selection():
+    policy_context = _build_user_prompt_context_from_messages(
+        [
+            ChatMessage(role="user", content="can we work on financial model for Stimulir"),
+            ChatMessage(role="assistant", content="Use existing baseline or Start fresh"),
+            ChatMessage(
+                role="user",
+                content=(
+                    "Start fresh financial model. Do not use existing revenue or accounting "
+                    "transactions as the baseline."
+                ),
+            ),
+        ]
+    )
+    assumptions = (
+        "Stimulir 24-month projection assumptions:\n"
+        "Revenue grows 8% per month from GBP 50k MRR, gross margin is 72%, "
+        "headcount grows from 5 to 10, average salary is GBP 80k, marketing is "
+        "10% of revenue, fixed costs are GBP 8k, starting cash is GBP 150k, "
+        "and include base, bull, and bear scenarios."
+    )
+
+    assert _artifact_required({}, assumptions, policy_context) is True
+    assert _preferred_artifact_type({}, assumptions, policy_context) == csa.WORKBOOK_ARTIFACT_TYPE
+
+    contract = _financial_modeling_setup_contract(assumptions, policy_context)
+    assert "do not generate a workbook artifact in this turn" not in contract
+    assert "generate the workbook now" in contract
+
+
+def test_financial_model_policy_context_ignores_assistant_widget_options():
+    full_prompt_context = _build_user_prompt_context_from_messages(
+        [
+            ChatMessage(role="user", content="can we work on financial model for Stimulir"),
+            ChatMessage(
+                role="assistant",
+                content="<button>Use existing baseline</button><button>Start fresh</button>",
+            ),
+        ]
+    )
+
+    assert "Start fresh" not in full_prompt_context
+    assert _artifact_required({}, "What should I pick?", full_prompt_context) is False
+    assert _preferred_artifact_type({}, "What should I pick?", full_prompt_context) == "text/markdown"
 
 
 def test_artifact_not_required_for_trivial_chat_in_reporting_context():
@@ -253,11 +302,15 @@ def test_artifact_is_valid_rejects_mixed_summary_and_detail_rows_without_section
 def test_grid_retry_helpers_target_truncation_and_schema_failures():
     assert _should_retry_grid_artifact_generation("invalid_json", csa.GRID_ARTIFACT_TYPE) is True
     assert _should_retry_grid_artifact_generation("placeholder_rows", csa.GRID_ARTIFACT_TYPE) is True
+    assert _should_retry_grid_artifact_generation("missing_fields:workbook_id", csa.WORKBOOK_ARTIFACT_TYPE) is True
     assert _should_retry_grid_artifact_generation("invalid_json", "text/markdown") is False
 
     suffix = _build_grid_artifact_retry_suffix("invalid_json")
     assert "Validation failure: invalid_json." in suffix
     assert "Close the root JSON object completely" in suffix
+    workbook_suffix = _build_grid_artifact_retry_suffix("missing_fields:workbook_id", csa.WORKBOOK_ARTIFACT_TYPE)
+    assert "spreadsheet workbook artifact" in workbook_suffix
+    assert "application/vnd.stimulir.workbook+json" in workbook_suffix
 
 
 def test_artifact_generation_validity_rejects_read_only_grid_for_interactive_flow():
@@ -269,6 +322,42 @@ def test_artifact_generation_validity_rejects_read_only_grid_for_interactive_flo
 
     assert ok is False
     assert reason == "editable_false"
+
+
+def test_artifact_generation_validity_requires_financial_model_workbook_sheets():
+    ok, reason = _artifact_generation_validity(
+        csa.WORKBOOK_ARTIFACT_TYPE,
+        '{"type":"application/vnd.stimulir.workbook+json","schema_version":"1.0","workbook_id":"financial-model","model":{"kind":"record","columns":[{"id":"metric","label":"Metric","type":"string"},{"id":"value","label":"Value","type":"number"}],"rows":[{"metric":"Revenue","value":1000}]},"capabilities":{"editable":true,"formulas":true}}',
+        preferred_artifact_type=csa.WORKBOOK_ARTIFACT_TYPE,
+        require_financial_workbook=True,
+    )
+
+    assert ok is False
+    assert reason == "invalid_kind:workbook"
+
+
+def test_artifact_generation_validity_requires_financial_model_cross_sheet_formulas():
+    ok, reason = _artifact_generation_validity(
+        csa.WORKBOOK_ARTIFACT_TYPE,
+        '{"type":"application/vnd.stimulir.workbook+json","schema_version":"1.0","workbook_id":"financial-model","model":{"kind":"sheet","sheets":[{"id":"assumptions","name":"Assumptions","columns":[{"key":"A","header":"Driver"}],"rows":[{"cells":{"A":{"value":"Growth"}}}]},{"id":"fs_month","name":"FS-Month","columns":[{"key":"A","header":"Metric"}],"rows":[{"cells":{"A":{"value":"Revenue"}}}]}]},"capabilities":{"editable":true,"formulas":true}}',
+        preferred_artifact_type=csa.WORKBOOK_ARTIFACT_TYPE,
+        require_financial_workbook=True,
+    )
+
+    assert ok is False
+    assert reason == "missing_fields:cross_sheet_formulas"
+
+
+def test_artifact_generation_validity_accepts_financial_model_workbook_sheets():
+    ok, reason = _artifact_generation_validity(
+        csa.WORKBOOK_ARTIFACT_TYPE,
+        '{"type":"application/vnd.stimulir.workbook+json","schema_version":"1.0","workbook_id":"financial-model","model":{"kind":"sheet","sheets":[{"id":"assumptions","name":"Assumptions","columns":[{"key":"A","header":"Driver"},{"key":"B","header":"Value","type":"number"}],"rows":[{"cells":{"A":{"value":"Growth"},"B":{"value":0.08}}}]},{"id":"fs_month","name":"FS-Month","columns":[{"key":"A","header":"Metric"},{"key":"B","header":"Apr 2026","type":"currency"}],"rows":[{"cells":{"A":{"value":"Revenue"},"B":{"value":10800,"formula":"=Revenue!B12*(1+Assumptions!B2)","format":"currency"}}}]}]},"capabilities":{"editable":true,"formulas":true}}',
+        preferred_artifact_type=csa.WORKBOOK_ARTIFACT_TYPE,
+        require_financial_workbook=True,
+    )
+
+    assert ok is True
+    assert reason == "ok"
 
 
 def test_preferred_artifact_type_uses_html_for_chart_requests():

@@ -8,6 +8,7 @@ export type IntendedToolTag =
   | 'accounting'
   | 'developer_worker'
   | 'radar'
+  | 'research'
   | 'leads'
   | 'experiment_lab'
   | 'companies_house';
@@ -17,7 +18,7 @@ export function getToolsIntendedForOpsDomain(opsDomain: OpsDomain): IntendedTool
     return ['linear', 'github', 'notion', 'google_workspace', 'developer_worker'];
   }
   if (opsDomain === 'growth') {
-    return ['radar', 'leads', 'experiment_lab', 'developer_worker', 'notion', 'google_workspace'];
+    return ['radar', 'research', 'leads', 'experiment_lab', 'developer_worker', 'notion', 'google_workspace'];
   }
   if (opsDomain === 'legal') {
     return ['companies_house', 'notion', 'google_workspace', 'developer_worker'];

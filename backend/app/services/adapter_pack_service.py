@@ -434,6 +434,8 @@ def _execution_weight(execution: SkillExecution) -> float:
         "completed": 1.0,
         "corrected": 0.8,
         "failed": 0.6,
+        "superseded": 0.5,
+        "abandoned": 0.3,
         "no_tool_intent": 0.4,
         "dismissed": 0.2,
     }.get(execution.outcome, 0.5)

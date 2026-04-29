@@ -82,9 +82,12 @@ class HybrieD2LClient:
         execution_mode: str | None = None,
         preferred_peer_id: str | None = None,
     ) -> HybrieD2LInternalizeResult:
+        # HybrIE's internalization endpoint only supports the local lane today.
+        # Peer selection is handled by the target base URL and/or peer hint
+        # header, not by the execution_mode body field.
         payload: dict[str, Any] = {
             "document_text": document_text,
-            "execution_mode": str(execution_mode or "local").strip() or "local",
+            "execution_mode": "local",
             "pin": bool(pin),
         }
         if name:

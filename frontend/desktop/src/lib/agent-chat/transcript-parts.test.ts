@@ -102,4 +102,55 @@ describe('transcript-parts', () => {
       streaming: false,
     });
   });
+
+  it('strips provider tool-call markup from restored reasoning and text parts', () => {
+    const hydrated = hydrateMessageTranscript(
+      makeMessage({
+        content: 'Baseline ready.\n<minimax:tool_call><invoke name="query_stripe_charges"><parameter name="limit">50</parameter></invoke></minimax:tool_call>',
+        contentParts: [
+          {
+            type: 'reasoning',
+            text: '<minimax:tool_call><invoke name="query_stripe_balance"></invoke></minimax:tool_call>',
+            streaming: true,
+          },
+          {
+            type: 'text',
+            text: 'Baseline ready.\n<invoke name="query_stripe_invoices"><parameter name="limit">25</parameter></invoke>',
+            streaming: true,
+          },
+        ],
+      }),
+    );
+
+    const parts = hydrated.contentParts || [];
+    expect(parts).toHaveLength(1);
+    expect(parts[0]?.type).toBe('text');
+    expect(String((parts[0] as { text?: string })?.text || '').trim()).toBe('Baseline ready.');
+  });
+
+  it('strips bare and escaped MiniMax tool-call markup restored from persisted transcripts', () => {
+    const hydrated = hydrateMessageTranscript(
+      makeMessage({
+        content: 'Done.\nminimax:tool_call<invoke name="query_stripe_balance"></invoke> <invoke name="query_stripe_charges"><parameter name="limit">50</parameter></invoke> </minimax:tool_call>',
+        contentParts: [
+          {
+            type: 'reasoning',
+            text: 'minimax:tool_call<invoke name="query_stripe_balance"></invoke> <invoke name="query_stripe_charges"></invoke>',
+            streaming: true,
+          },
+          {
+            type: 'text',
+            text: 'Done.\n&lt;invoke name="query_stripe_invoices"&gt;&lt;parameter name="limit"&gt;25&lt;/parameter&gt;&lt;/invoke&gt;',
+            streaming: true,
+          },
+        ],
+      }),
+    );
+
+    const parts = hydrated.contentParts || [];
+    expect(JSON.stringify(parts)).not.toContain('minimax:tool_call');
+    expect(JSON.stringify(parts)).not.toContain('query_stripe');
+    expect(parts).toHaveLength(1);
+    expect(String((parts[0] as { text?: string })?.text || '').trim()).toBe('Done.');
+  });
 });

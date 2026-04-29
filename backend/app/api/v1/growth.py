@@ -24,7 +24,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Body, Header, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_, func, desc
+from sqlalchemy import and_, or_, func, desc, update, cast, String
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -687,6 +687,11 @@ RADAR_WORKER_TASK_TYPES = (
     GrowthTaskType.ADHOC_RADAR_SEARCH.value,
 )
 
+SIGNAL_WORKER_TASK_TYPES = (
+    *RADAR_WORKER_TASK_TYPES,
+    GrowthTaskType.COMPANY_RESEARCH.value,
+)
+
 class BrowserContextStatusResponse(BaseModel):
     """Response for browser context availability check."""
     platform: str
@@ -946,6 +951,32 @@ class ArtifactGenerateRequest(BaseModel):
     name: Optional[str] = None
     context: Optional[str] = None  # Additional context for generation
     lead_context: Optional[dict] = None  # Snapshot of lead data at generation time
+
+
+class ContentChainGenerateRequest(BaseModel):
+    topic: str = Field(..., min_length=1)
+    angle: Optional[str] = None
+    audience: Optional[str] = None
+    anchor: Optional[str] = None
+    platforms: Optional[List[str]] = None
+    source_title: Optional[str] = None
+    source_url: Optional[str] = None
+    source_material: Optional[str] = None
+    additional_context: Optional[str] = None
+    artifact_name: Optional[str] = None
+    simulate: bool = True
+
+
+class CompanyResearchRequest(BaseModel):
+    query: Optional[str] = Field(None, description="Company research or discovery brief")
+    companies: Optional[List[str]] = Field(None, description="Specific company names to research")
+    target_urls: Optional[List[str]] = Field(None, description="Specific company URLs to research")
+    icp_context: Optional[str] = Field(None, description="ICP criteria used to score company fit")
+    max_results: int = Field(50, ge=1, le=50)
+    artifact_name: Optional[str] = None
+    use_browser: bool = True
+    browser_enrichment_limit: int = Field(5, ge=0, le=10)
+    browser_timeout_seconds: int = Field(90, ge=15, le=300)
 
 class ArtifactUpdate(BaseModel):
     name: Optional[str] = None
@@ -2443,14 +2474,24 @@ def _growth_worker_card_phase(task: GrowthWorkerTask) -> tuple[str, str]:
     if status == GrowthTaskStatus.RUNNING.value and isinstance(progress, dict):
         progress_phase = str(progress.get("phase") or "").strip().lower()
         progress_status = str(progress.get("status_text") or "").strip()
-        if progress_phase in {"running", "partial_result", "synthesizing"}:
-            return progress_phase, progress_status or "Worker is actively running the search"
+        if progress_phase in {
+            "running",
+            "partial_result",
+            "synthesizing",
+            "loading_skill_graph",
+            "generating_content",
+            "loading_skill",
+            "discovering",
+            "researching",
+            "storing_artifact",
+        }:
+            return progress_phase, progress_status or "Worker is actively running"
     if status == GrowthTaskStatus.PENDING.value:
         return "queued", "Queued for worker pickup"
     if status == GrowthTaskStatus.LEASED.value:
         return "leased", "Worker claimed the task and is preparing execution"
     if status == GrowthTaskStatus.RUNNING.value:
-        return "running", "Worker is actively running the search"
+        return "running", "Worker is actively running"
     if status == GrowthTaskStatus.COMPLETED.value:
         return "completed", "Worker completed successfully"
     if status == GrowthTaskStatus.CANCELLED.value:
@@ -2561,28 +2602,384 @@ def _growth_experiment_payload(task: GrowthWorkerTask, experiment: GrowthExperim
     }
 
 
+def _is_content_chain_task(task: GrowthWorkerTask, config: dict[str, Any]) -> bool:
+    from app.services.growth_content_skill_graph import CONTENT_CHAIN_SKILL_ID
+
+    return (
+        task.task_type == GrowthTaskType.ARTIFACT_GENERATION.value
+        and str(config.get("skill_id") or config.get("worker_skill") or "").strip() == CONTENT_CHAIN_SKILL_ID
+    )
+
+
+def _is_company_research_task(task: GrowthWorkerTask, config: dict[str, Any]) -> bool:
+    return task.task_type == GrowthTaskType.COMPANY_RESEARCH.value
+
+
+def _growth_content_chain_payload(task: GrowthWorkerTask, artifact: GrowthArtifact | None) -> dict[str, Any]:
+    from app.services.growth_content_skill_graph import build_content_chain_markdown_artifact
+
+    config = dict(task.config or {})
+    result_payload = dict(task.result or {})
+    content = getattr(artifact, "content", None)
+    content_payload = dict(content or {}) if isinstance(content, dict) else {}
+    artifact_id = str(getattr(artifact, "id", "") or task.artifact_id or result_payload.get("artifact_id") or "").strip()
+    artifact_name = str(getattr(artifact, "name", "") or result_payload.get("artifact_name") or "Content chain").strip()
+    raw_platforms = content_payload.get("platforms") or result_payload.get("platforms") or config.get("platforms") or []
+    platforms = [str(item).strip() for item in raw_platforms if str(item).strip()] if isinstance(raw_platforms, list) else []
+    raw_outputs = content_payload.get("platform_outputs") or result_payload.get("platform_outputs") or []
+    platform_outputs = [
+        {
+            "platform": str(item.get("platform") or "").strip(),
+            "title": _truncate_card_text(str(item.get("title") or item.get("hook") or ""), 90),
+            "format": str(item.get("format") or "").replace("_", " ").strip().title(),
+        }
+        for item in raw_outputs
+        if isinstance(item, dict)
+    ][:8]
+    summary = str(content_payload.get("summary") or result_payload.get("summary") or "").strip()
+    markdown_artifact = None
+    if content_payload:
+        markdown_artifact = build_content_chain_markdown_artifact(
+            content_payload,
+            title=artifact_name,
+            identifier=f"growth-content-chain-{artifact_id or task.id}",
+        )
+    return {
+        "taskId": str(task.id),
+        "artifactId": artifact_id or None,
+        "artifactName": artifact_name,
+        "artifactType": str(getattr(artifact, "artifact_type", "") or result_payload.get("artifact_type") or "content_chain").strip(),
+        "topic": str(content_payload.get("topic") or result_payload.get("topic") or config.get("topic") or "").strip(),
+        "summary": _truncate_card_text(summary, 220),
+        "phase": "completed",
+        "skillId": str(content_payload.get("skill_id") or result_payload.get("skill_id") or config.get("skill_id") or "").strip(),
+        "platforms": platforms,
+        "platformCount": len(platforms),
+        "platformOutputs": platform_outputs,
+        "markdownArtifact": markdown_artifact,
+    }
+
+
+def _growth_company_research_payload(task: GrowthWorkerTask, artifact: GrowthArtifact | None) -> dict[str, Any]:
+    from app.services.growth_company_research import (
+        COMPANY_RESEARCH_ARTIFACT_TYPE,
+        COMPANY_RESEARCH_SKILL_ID,
+        build_company_research_html_artifact,
+    )
+    from app.services.growth_grid_artifacts import build_growth_company_research_grid_artifact
+
+    config = dict(task.config or {})
+    result_payload = dict(task.result or {})
+    content = getattr(artifact, "content", None)
+    content_payload = dict(content or {}) if isinstance(content, dict) else {}
+    artifact_id = str(getattr(artifact, "id", "") or task.artifact_id or result_payload.get("artifact_id") or "").strip()
+    artifact_name = str(getattr(artifact, "name", "") or result_payload.get("artifact_name") or "Company research").strip()
+    query = str(content_payload.get("query") or result_payload.get("query") or config.get("query") or "").strip()
+    rows = [
+        row
+        for row in (content_payload.get("companies") or [])
+        if isinstance(row, dict)
+    ]
+    row_count = int(content_payload.get("row_count") or result_payload.get("row_count") or len(rows) or 0)
+    grid_artifact = content_payload.get("grid_artifact")
+    if not isinstance(grid_artifact, dict) and rows:
+        grid_artifact = build_growth_company_research_grid_artifact(
+            rows,
+            title=f"{artifact_name} - Grid",
+            identifier=f"growth-company-research-grid-{task.id}",
+        )
+    html_artifact = content_payload.get("artifact_payload") or content_payload.get("html_artifact")
+    if not isinstance(html_artifact, dict) and content_payload:
+        html_artifact = build_company_research_html_artifact(
+            content_payload,
+            title=artifact_name,
+            identifier=f"growth-company-research-html-{task.id}",
+        )
+    top_companies = [
+        {
+            "companyName": _truncate_card_text(str(row.get("company_name") or ""), 80),
+            "website": str(row.get("website") or "").strip(),
+            "icpFitScore": row.get("icp_fit_score"),
+            "fitReasoning": _truncate_card_text(str(row.get("icp_fit_reasoning") or ""), 120),
+        }
+        for row in rows[:5]
+    ]
+    return {
+        "taskId": str(task.id),
+        "artifactId": artifact_id or None,
+        "artifactName": artifact_name,
+        "artifactType": str(getattr(artifact, "artifact_type", "") or result_payload.get("artifact_type") or COMPANY_RESEARCH_ARTIFACT_TYPE).strip(),
+        "query": query,
+        "summary": _truncate_card_text(str(content_payload.get("summary") or result_payload.get("summary") or ""), 220),
+        "phase": "completed",
+        "skillId": str(content_payload.get("skill_id") or result_payload.get("skill_id") or COMPANY_RESEARCH_SKILL_ID).strip(),
+        "rowCount": row_count,
+        "topCompanies": top_companies,
+        "gridArtifact": grid_artifact,
+        "artifactPayload": html_artifact,
+    }
+
+
+def _growth_company_research_pending_artifacts(
+    task: GrowthWorkerTask,
+    *,
+    query: str,
+    config: dict[str, Any],
+) -> dict[str, dict[str, str]]:
+    from app.services.growth_company_research import HTML_ARTIFACT_TYPE
+    from app.services.growth_grid_artifacts import GRID_ARTIFACT_TYPE
+
+    task_id = str(task.id)
+    artifact_name = str(config.get("artifact_name") or config.get("artifactName") or "").strip()
+    base_title = artifact_name or f"{query or 'Company Research'} - Research"
+    return {
+        "gridArtifact": {
+            "id": f"growth-company-research-grid-{task_id}",
+            "identifier": f"growth-company-research-grid-{task_id}",
+            "title": f"{base_title} - Grid",
+            "type": GRID_ARTIFACT_TYPE,
+            "content": "",
+        },
+        "artifactPayload": {
+            "id": f"growth-company-research-html-{task_id}",
+            "identifier": f"growth-company-research-html-{task_id}",
+            "title": base_title,
+            "type": HTML_ARTIFACT_TYPE,
+            "content": "",
+        },
+    }
+
+
+def _growth_worker_capability_keys_for_task(task: GrowthWorkerTask) -> tuple[str, ...]:
+    if task.task_type == GrowthTaskType.COMPANY_RESEARCH.value:
+        return ("run_growth_research",)
+    if task.task_type == GrowthTaskType.ARTIFACT_GENERATION.value:
+        config = dict(task.config or {})
+        if _is_content_chain_task(task, config):
+            return ("generate_growth_content_chain",)
+    return ()
+
+
+async def _mark_stale_growth_worker_task_if_needed(
+    db: AsyncSession,
+    task: GrowthWorkerTask,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    status = str(task.status or "").strip().lower()
+    if status != GrowthTaskStatus.RUNNING.value:
+        return False
+
+    from app.services.growth_worker_executor import GrowthWorkerExecutor
+    from app.models.capability_invocation import CapabilityInvocation
+
+    current_time = now or datetime.utcnow()
+    timeout_seconds = GrowthWorkerExecutor._task_running_timeout_seconds(task)
+    started_at = task.started_at or task.leased_at or task.updated_at or task.created_at
+    if not started_at or started_at >= current_time - timedelta(seconds=timeout_seconds):
+        return False
+
+    reason = f"Task timed out after {timeout_seconds}s in RUNNING state"
+    task.status = GrowthTaskStatus.FAILED.value
+    task.last_error = reason
+    task.completed_at = current_time
+    task.lease_id = None
+    task.leased_by = None
+    task.lease_expires_at = None
+    task.updated_at = current_time
+
+    capability_keys = _growth_worker_capability_keys_for_task(task)
+    if capability_keys:
+        task_id = str(task.id)
+        await db.execute(
+            update(CapabilityInvocation)
+            .where(
+                CapabilityInvocation.capability_key.in_(capability_keys),
+                CapabilityInvocation.status.in_(("pending", "running", "pending_confirmation")),
+                cast(CapabilityInvocation.result, String).contains(task_id),
+            )
+            .values(
+                status="failed",
+                error=reason,
+                completed_at=current_time,
+                updated_at=current_time,
+            )
+        )
+    return True
+
+
 def _growth_worker_runtime_card(
     task: GrowthWorkerTask,
     *,
     signal_models: list[DemandSignal] | None = None,
     experiment: GrowthExperiment | None = None,
+    artifact: GrowthArtifact | None = None,
 ) -> dict[str, Any]:
     phase, status_text = _growth_worker_card_phase(task)
     config = dict(task.config or {})
     result_payload = dict(task.result or {})
     progress = result_payload.get("progress") if isinstance(result_payload.get("progress"), dict) else {}
     keywords = [str(item).strip() for item in (config.get("keywords") or []) if str(item).strip()]
-    lookback_window = normalize_lookback_window(str(config.get("lookback_window") or "").strip() or "30d")
-    lookback_label = _lookback_label(lookback_window)
-    platform_label = str(task.platform or config.get("platform") or "market").replace("_", " ").strip().title()
     task_id = str(task.id)
+    is_content_chain_task = _is_content_chain_task(task, config)
+    is_company_research_task = _is_company_research_task(task, config)
+    lookback_window = normalize_lookback_window(str(config.get("lookback_window") or "").strip() or "30d")
+    lookback_label = "" if is_content_chain_task or is_company_research_task else _lookback_label(lookback_window)
+    platform_label = str(task.platform or config.get("platform") or "market").replace("_", " ").strip().title()
     signal_count = int(task.signals_captured or progress.get("stored_count") or 0)
-    result_count = int(progress.get("result_count") or signal_count or 0)
+    completed_platforms = [
+        str(item).strip()
+        for item in (progress.get("completed_platforms") or [])
+        if str(item).strip()
+    ] if isinstance(progress.get("completed_platforms"), list) else []
+    failed_platforms = [
+        str(item).strip()
+        for item in (progress.get("failed_platforms") or [])
+        if str(item).strip()
+    ] if isinstance(progress.get("failed_platforms"), list) else []
+    completed_platform_count = int(progress.get("completed_platform_count") or len(completed_platforms) or 0)
+    current_platform = str(progress.get("current_platform") or "").strip()
+    result_count = (
+        int(progress.get("platform_count") or len(config.get("platforms") or []) or 0)
+        if is_content_chain_task
+        else int(progress.get("result_count") or signal_count or 0)
+    )
     signal_ids = [str(item).strip() for item in (result_payload.get("signal_ids") or []) if str(item).strip()]
 
+    if phase == "completed" and is_content_chain_task:
+        content_payload = _growth_content_chain_payload(task, artifact)
+        topic = str(content_payload.get("topic") or "Content chain").strip()
+        platform_outputs = [
+            item
+            for item in (content_payload.get("platformOutputs") or [])
+            if isinstance(item, dict)
+        ]
+        return {
+            "cardId": f"growth-worker-progress:{task_id}",
+            "type": "growth_content_chain",
+            "status": "complete",
+            "title": "Content chain ready",
+            "subtitle": "Content Skill Graph",
+            "description": (
+                str(content_payload.get("summary") or "").strip()
+                or f"Generated {content_payload.get('platformCount') or 0} platform-native draft(s) for {topic}."
+            ),
+            "payload": content_payload,
+            "sections": [
+                {
+                    "id": f"growth-content-chain-summary:{task_id}",
+                    "title": "Content chain",
+                    "kind": "summary",
+                    "items": [
+                        {"label": "Topic", "value": topic},
+                        {"label": "Platforms", "value": ", ".join(content_payload.get("platforms") or []) or "N/A"},
+                        {"label": "Artifact", "value": str(content_payload.get("artifactName") or "N/A")},
+                        {"label": "Markdown", "value": "Ready" if content_payload.get("markdownArtifact") else "N/A"},
+                        {"label": "Skill", "value": str(content_payload.get("skillId") or "N/A")},
+                    ],
+                },
+                *(
+                    [
+                        {
+                            "id": f"growth-content-chain-outputs:{task_id}",
+                            "title": "Platform outputs",
+                            "kind": "summary",
+                            "items": [
+                                {
+                                    "label": str(item.get("platform") or "Platform").replace("_", " ").title(),
+                                    "value": " · ".join(
+                                        part
+                                        for part in [
+                                            str(item.get("format") or "").strip(),
+                                            str(item.get("title") or "").strip(),
+                                        ]
+                                        if part
+                                    )
+                                    or "Draft ready",
+                                }
+                                for item in platform_outputs
+                            ],
+                        }
+                    ]
+                    if platform_outputs
+                    else []
+                ),
+            ],
+            "actions": [],
+        }
+
+    if phase == "completed" and is_company_research_task:
+        research_payload = _growth_company_research_payload(task, artifact)
+        top_companies = [
+            item
+            for item in (research_payload.get("topCompanies") or [])
+            if isinstance(item, dict)
+        ]
+        return {
+            "cardId": f"growth-worker-progress:{task_id}",
+            "type": "growth_research",
+            "status": "complete",
+            "title": "Research ready",
+            "subtitle": "Signal · Research",
+            "description": (
+                str(research_payload.get("summary") or "").strip()
+                or f"Researched {research_payload.get('rowCount') or 0} target companie(s)."
+            ),
+            "payload": research_payload,
+            "sections": [
+                {
+                    "id": f"growth-research-summary:{task_id}",
+                    "title": "Research summary",
+                    "kind": "summary",
+                    "items": [
+                        {"label": "Query", "value": str(research_payload.get("query") or "N/A")},
+                        {"label": "Companies", "value": str(research_payload.get("rowCount") or 0)},
+                        {"label": "Artifact", "value": str(research_payload.get("artifactName") or "N/A")},
+                        {"label": "Grid", "value": "Ready" if research_payload.get("gridArtifact") else "N/A"},
+                        {"label": "HTML report", "value": "Ready" if research_payload.get("artifactPayload") else "N/A"},
+                        {"label": "Skill", "value": str(research_payload.get("skillId") or "N/A")},
+                    ],
+                },
+                *(
+                    [
+                        {
+                            "id": f"growth-research-companies:{task_id}",
+                            "title": "Top companies",
+                            "kind": "summary",
+                            "items": [
+                                {
+                                    "label": str(item.get("companyName") or "Company"),
+                                    "value": " · ".join(
+                                        part
+                                        for part in [
+                                            f"ICP {item.get('icpFitScore')}" if item.get("icpFitScore") is not None else "",
+                                            str(item.get("fitReasoning") or "").strip(),
+                                        ]
+                                        if part
+                                    )
+                                    or "Research ready",
+                                }
+                                for item in top_companies
+                            ],
+                        }
+                    ]
+                    if top_companies
+                    else []
+                ),
+            ],
+            "actions": [],
+        }
+
     if phase == "completed" and task.task_type == GrowthTaskType.ADHOC_RADAR_SEARCH.value:
+        from app.services.growth_grid_artifacts import build_growth_signals_grid_artifact
+
         signal_highlights = _growth_signal_highlights(signal_models or [])
         no_results = signal_count <= 0
+        grid_artifact = build_growth_signals_grid_artifact(
+            signal_models or [],
+            title=f"Demand Radar Signals - {platform_label}",
+            identifier=f"growth-radar-signals-{task_id}",
+        )
         return {
             "cardId": f"growth-worker-progress:{task_id}",
             "type": "growth_radar_results",
@@ -2610,6 +3007,7 @@ def _growth_worker_runtime_card(
                 "signalCount": signal_count,
                 "signalIds": signal_ids,
                 "signalHighlights": signal_highlights,
+                "gridArtifact": grid_artifact,
             },
             "sections": [
                 {
@@ -2705,38 +3103,82 @@ def _growth_worker_runtime_card(
     card_status = "active"
     if phase in {"leased", "running", "partial_result", "synthesizing"}:
         card_status = "in_progress"
+    elif phase in {"loading_skill_graph", "generating_content", "loading_skill", "discovering", "researching", "storing_artifact"}:
+        card_status = "in_progress"
     elif phase == "completed":
         card_status = "complete"
     elif phase == "failed":
         card_status = "failed"
 
+    worker_type = (
+        "Content Skill Graph"
+        if is_content_chain_task
+        else "Research"
+        if is_company_research_task
+        else "Demand Radar"
+    )
+    card_title = (
+        "Content chain generation dispatched"
+        if is_content_chain_task
+        else "Research dispatched"
+        if is_company_research_task
+        else "Ad hoc radar search dispatched"
+    )
+    content_topic = str(config.get("topic") or result_payload.get("topic") or "").strip()
+    research_query = str(config.get("query") or result_payload.get("query") or "").strip()
     description = str(task.last_error or "").strip() if phase == "failed" else status_text
-    if phase != "failed" and keywords and description:
+    if is_content_chain_task and phase != "failed" and content_topic and description:
+        normalized_description = description.lower()
+        if content_topic.lower() not in normalized_description:
+            description = f"{description} for {content_topic}."
+    elif is_company_research_task and phase != "failed" and research_query and description:
+        normalized_description = description.lower()
+        if research_query.lower()[:80] not in normalized_description:
+            description = f"{description} for {research_query}."
+    elif phase != "failed" and keywords and description:
         normalized_description = description.lower()
         if not any(keyword.lower() in normalized_description for keyword in keywords):
             description = f"{description} for {', '.join(keywords)}."
+
+    pending_research_artifacts = (
+        _growth_company_research_pending_artifacts(task, query=research_query, config=config)
+        if is_company_research_task and phase != "failed"
+        else {}
+    )
 
     return {
         "cardId": f"growth-worker-progress:{task_id}",
         "type": "worker_dispatch_progress",
         "status": card_status,
-        "title": "Ad hoc radar search dispatched",
+        "title": card_title,
         "subtitle": "Growth worker",
         "description": description,
         "payload": {
-            "workerType": "Demand Radar",
+            "workerType": worker_type,
             "taskId": task_id,
             "phase": phase,
             "statusText": status_text,
             "platform": str(task.platform or "").strip().lower(),
-            "keywords": keywords,
-            "lookbackWindow": lookback_window,
+            "keywords": (
+                [content_topic]
+                if is_content_chain_task and content_topic
+                else [research_query]
+                if is_company_research_task and research_query
+                else keywords
+            ),
+            "lookbackWindow": "" if is_content_chain_task or is_company_research_task else lookback_window,
             "lookbackLabel": lookback_label,
             "attemptCount": int(task.attempt_count or 0),
             "maxAttempts": int(task.max_attempts or 0),
-            "resultCount": result_count,
+            "resultCount": result_count if is_company_research_task else 0 if is_content_chain_task else result_count,
+            "platformCount": result_count if is_content_chain_task else 0,
+            "completedPlatformCount": completed_platform_count if is_content_chain_task else 0,
+            "completedPlatforms": completed_platforms if is_content_chain_task else [],
+            "failedPlatforms": failed_platforms if is_content_chain_task else [],
+            "currentPlatform": current_platform if is_content_chain_task else "",
             "signalCount": signal_count,
             "output": str(task.last_error or "").strip() if phase == "failed" else "",
+            **pending_research_artifacts,
         },
         "sections": [
             {
@@ -2744,10 +3186,35 @@ def _growth_worker_runtime_card(
                 "title": "Worker status",
                 "kind": "summary",
                 "items": [
-                    {"label": "Platform", "value": platform_label},
+                    {"label": "Platform", "value": "Multi Platform" if is_content_chain_task else "Signal" if is_company_research_task else platform_label},
                     {"label": "Phase", "value": phase.replace("_", " ").title()},
-                    {"label": "Lookback", "value": lookback_label},
-                    {"label": "Results seen", "value": str(result_count)},
+                    *(
+                        [
+                            {"label": "Platforms requested", "value": str(result_count)},
+                            *(
+                                [{"label": "Platforms completed", "value": f"{completed_platform_count} / {result_count}"}]
+                                if completed_platform_count or completed_platforms
+                                else []
+                            ),
+                            *(
+                                [{"label": "Current platform", "value": current_platform.replace("_", " ").title()}]
+                                if current_platform
+                                else []
+                            ),
+                        ]
+                        if is_content_chain_task
+                        else [
+                            {"label": "Query", "value": _truncate_card_text(research_query, 100) or "N/A"},
+                            {"label": "Companies seen", "value": str(result_count)},
+                            {"label": "Grid", "value": "Queued" if phase != "failed" else "N/A"},
+                            {"label": "HTML report", "value": "Queued" if phase != "failed" else "N/A"},
+                        ]
+                        if is_company_research_task
+                        else [
+                            {"label": "Lookback", "value": lookback_label},
+                            {"label": "Results seen", "value": str(result_count)},
+                        ]
+                    ),
                     {"label": "Attempt", "value": f"{int(task.attempt_count or 0)} / {int(task.max_attempts or 0)}"},
                 ],
             }
@@ -4962,6 +5429,118 @@ async def regenerate_playbook_section(
         raise HTTPException(status_code=500, detail=f"Regeneration failed: {str(e)}")
 
 
+async def queue_content_chain_request(
+    *,
+    request: ContentChainGenerateRequest,
+    business_profile_id: UUID,
+    current_user: dict,
+) -> Dict[str, Any]:
+    topic = str(request.topic or "").strip()
+    if not topic:
+        raise HTTPException(status_code=422, detail="topic is required")
+
+    from app.services.growth_content_skill_graph import normalize_content_platforms
+    from app.services.growth_worker_executor import create_content_chain_task, start_growth_worker
+
+    queue_result = await create_content_chain_task(
+        request=request,
+        business_profile_id=business_profile_id,
+        created_by=str(current_user.get("email") or current_user.get("sub") or "").strip() or None,
+    )
+    try:
+        await start_growth_worker()
+    except Exception as exc:
+        logger.warning("Failed to auto-start growth worker for content chain task: %s", exc)
+
+    platforms = normalize_content_platforms(request.platforms)
+    return {
+        "success": True,
+        "message": f"Queued Content Skill Graph for {len(platforms)} platform(s)",
+        "task_id": str(queue_result.get("task_id")),
+        "task_ids": [str(item) for item in (queue_result.get("task_ids") or [])],
+        "topic": topic,
+        "platforms": platforms,
+        "platform_count": len(platforms),
+        "skill_id": str(queue_result.get("skill_id") or ""),
+    }
+
+
+@router.post("/content-chain/generate")
+async def queue_content_chain_generation(
+    request: ContentChainGenerateRequest,
+    current_user: dict = Depends(superadmin_only),
+):
+    """Queue a Content Skill Graph artifact generation task."""
+    business_profile_id = _scoped_business_profile_id(current_user)
+    return await queue_content_chain_request(
+        request=request,
+        business_profile_id=business_profile_id,
+        current_user=current_user,
+    )
+
+
+async def queue_company_research_request(
+    *,
+    request: CompanyResearchRequest,
+    business_profile_id: UUID,
+    current_user: dict,
+) -> Dict[str, Any]:
+    query = str(request.query or "").strip()
+    companies = [str(item).strip() for item in (request.companies or []) if str(item).strip()]
+    target_urls = [str(item).strip() for item in (request.target_urls or []) if str(item).strip()]
+    if not query and not companies and not target_urls:
+        raise HTTPException(status_code=422, detail="query, companies, or target_urls is required")
+    known_seed_count = len(companies) + len(target_urls)
+    from app.services.growth_company_research import is_serper_api_key_configured
+
+    if query and known_seed_count < int(request.max_results or 50) and not is_serper_api_key_configured():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "SERPER_API_KEY is not configured for Growth Research discovery. "
+                "Add SERPER_API_KEY to the backend environment or the backend/growth secret before running discovery queries."
+            ),
+        )
+
+    from app.services.growth_worker_executor import create_company_research_task, start_growth_worker
+
+    queue_result = await create_company_research_task(
+        request=request,
+        business_profile_id=business_profile_id,
+        created_by=str(current_user.get("email") or current_user.get("sub") or "").strip() or None,
+    )
+    try:
+        await start_growth_worker()
+    except Exception as exc:
+        logger.warning("Failed to auto-start growth worker for Research task: %s", exc)
+
+    return {
+        "success": True,
+        "message": f"Queued Research for up to {int(queue_result.get('max_results') or request.max_results)} companie(s)",
+        "task_id": str(queue_result.get("task_id")),
+        "task_ids": [str(item) for item in (queue_result.get("task_ids") or [])],
+        "query": query,
+        "companies": companies,
+        "target_urls": target_urls,
+        "max_results": int(queue_result.get("max_results") or request.max_results),
+        "skill_id": str(queue_result.get("skill_id") or ""),
+    }
+
+
+@router.post("/research/generate")
+async def queue_company_research_generation(
+    request: CompanyResearchRequest,
+    current_user: dict = Depends(superadmin_only),
+):
+    """Queue a Growth Research artifact generation task under Signal."""
+    business_profile_id = _scoped_business_profile_id(current_user)
+    return await queue_company_research_request(
+        request=request,
+        business_profile_id=business_profile_id,
+        current_user=current_user,
+    )
+
+
 @router.get("/artifacts", response_model=List[ArtifactResponse])
 async def list_artifacts(
     playbook_id: Optional[UUID] = None,
@@ -6796,12 +7375,14 @@ async def get_growth_ops_worker_tasks(
     business_profile_id = _scoped_business_profile_id(current_user)
     task_type_map = {
         "radar": list(RADAR_WORKER_TASK_TYPES),
+        "signal": list(SIGNAL_WORKER_TASK_TYPES),
+        "research": [GrowthTaskType.COMPANY_RESEARCH.value],
         "experiment": ["experiment_run"],
         "monitor": ["growth_overview_update", "overview_update", "monitor_update"],
     }
     task_types = task_type_map.get(worker_key)
     if not task_types:
-        raise HTTPException(status_code=400, detail="Invalid worker. Expected one of: radar, experiment, monitor")
+        raise HTTPException(status_code=400, detail="Invalid worker. Expected one of: signal, radar, research, experiment, monitor")
 
     query = select(GrowthWorkerTask).where(
         and_(
@@ -6815,6 +7396,12 @@ async def get_growth_ops_worker_tasks(
     query = query.order_by(desc(GrowthWorkerTask.updated_at), desc(GrowthWorkerTask.created_at)).limit(limit)
     result = await db.execute(query)
     tasks = result.scalars().all()
+
+    stale_changed = False
+    for task in tasks:
+        stale_changed = await _mark_stale_growth_worker_task_if_needed(db, task) or stale_changed
+    if stale_changed:
+        await db.commit()
 
     payload: List[Dict[str, Any]] = []
     for task in tasks:
@@ -6970,8 +7557,12 @@ async def get_growth_worker_task_card(
     if task is None:
         raise HTTPException(status_code=404, detail="Growth worker task not found")
 
+    if await _mark_stale_growth_worker_task_if_needed(db, task):
+        await db.commit()
+
     signal_models: list[DemandSignal] = []
     experiment: GrowthExperiment | None = None
+    artifact: GrowthArtifact | None = None
     if str(task.status or "").strip().lower() == GrowthTaskStatus.COMPLETED.value:
         result_payload = dict(task.result or {})
         if task.task_type == GrowthTaskType.ADHOC_RADAR_SEARCH.value:
@@ -7001,6 +7592,16 @@ async def get_growth_worker_task_card(
                 )
             )
             experiment = experiment_result.scalar_one_or_none()
+        elif task.task_type in {GrowthTaskType.ARTIFACT_GENERATION.value, GrowthTaskType.COMPANY_RESEARCH.value} and task.artifact_id:
+            artifact_result = await db.execute(
+                select(GrowthArtifact).where(
+                    and_(
+                        GrowthArtifact.id == task.artifact_id,
+                        GrowthArtifact.business_profile_id == business_profile_id,
+                    )
+                )
+            )
+            artifact = artifact_result.scalar_one_or_none()
 
     return GrowthWorkerTaskCardResponse(
         success=True,
@@ -7010,6 +7611,7 @@ async def get_growth_worker_task_card(
             task,
             signal_models=signal_models,
             experiment=experiment,
+            artifact=artifact,
         ),
     )
 
@@ -9296,6 +9898,14 @@ def _growth_requires_advanced_analysis_runtime(user_prompt: str, context: Dict[s
     )
     explicit_runtime = any(term in normalized for term in explicit_runtime_terms)
     rich_search = any(term in normalized for term in rich_search_terms)
+    active_skill = (context or {}).get("_active_skill") if isinstance(context, dict) else None
+    active_skill_output_format = (
+        str(active_skill.get("output_format") or "").strip().lower()
+        if isinstance(active_skill, dict)
+        else ""
+    )
+    if active_skill_output_format == "tool_intents":
+        return explicit_runtime
     return explicit_runtime or (profile["multi_step"] and rich_search)
 
 
@@ -9830,6 +10440,10 @@ async def chat_completion_stream(
                     chat_session_id=str((request.context or {}).get("sessionId", "") or ""),
                 )
                 billing_context["_skill_execution_id"] = str(_skill_exec.id)
+                # Streaming responses can outlive the request-scoped DB dependency.
+                # Persist the activation before returning the stream so the
+                # feedback dispatcher can later observe the outcome update.
+                await db.commit()
             except Exception as _rec_exc:
                 logger.debug("Skill execution recording failed: %s", _rec_exc)
     except Exception as _skill_exc:

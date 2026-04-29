@@ -7,8 +7,31 @@ import type {
   ToolCallPart,
 } from '@/lib/types/agent-chat';
 
+function stripProviderToolCallMarkup(value: string): string {
+  return String(value || '')
+    .replace(/&lt;minimax:tool_call\b[\s\S]*?&lt;\/minimax:tool_call&gt;/gi, '')
+    .replace(/&lt;tool_call\b[\s\S]*?&lt;\/tool_call&gt;/gi, '')
+    .replace(/(?:\s*&lt;invoke\b[\s\S]*?&lt;\/invoke&gt;\s*)+/gi, '')
+    .replace(/<minimax:tool_call\b[^>]*>[\s\S]*?<\/minimax:tool_call>/gi, '')
+    .replace(/<tool_call\b[^>]*>[\s\S]*?<\/tool_call>/gi, '')
+    .replace(/(?:\s*<invoke\b[^>]*>[\s\S]*?<\/invoke>\s*)+/gi, '')
+    .replace(/\bminimax:tool_call\b\s*(?:<invoke\b[^>]*>[\s\S]*?<\/invoke>\s*)+(?:<\/minimax:tool_call>)?/gi, '')
+    .replace(/\btool_call\b\s*(?:<invoke\b[^>]*>[\s\S]*?<\/invoke>\s*)+(?:<\/tool_call>)?/gi, '')
+    .replace(/&lt;\/?(?:minimax:tool_call|tool_call|invoke|parameter)[\s\S]*?&gt;/gi, '')
+    .replace(/<\/?minimax:tool_call[^>]*>/gi, '')
+    .replace(/<\/?tool_call[^>]*>/gi, '')
+    .replace(/<\/?invoke[^>]*>/gi, '')
+    .replace(/<\/?parameter[^>]*>/gi, '')
+    .replace(/\bminimax:tool_call\b/gi, '')
+    .replace(/\n{3,}/g, '\n\n');
+}
+
 function sanitizeContentText(value: string | undefined): string {
-  return stripArtifactMarkupFromText(String(value || ''));
+  return stripProviderToolCallMarkup(stripArtifactMarkupFromText(String(value || '')));
+}
+
+function sanitizePlanningText(value: string | undefined): string {
+  return stripProviderToolCallMarkup(String(value || ''));
 }
 
 function escapeArtifactAttribute(value: string): string {
@@ -56,13 +79,13 @@ function restoreArtifactMarkupFromMetadata(message: ChatMessage): string {
 function cloneContentPart(part: ContentPart): ContentPart | null {
   switch (part.type) {
     case 'text': {
-      const text = String(part.text || '');
+      const text = sanitizeContentText(part.text);
       if (!text.trim() && !part.streaming) return null;
       return { ...part, text };
     }
     case 'reasoning':
     case 'analysis': {
-      const text = String(part.text || '');
+      const text = sanitizePlanningText(part.text);
       if (!text.trim()) return null;
       return { ...part, text };
     }

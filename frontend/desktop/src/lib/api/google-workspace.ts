@@ -1,6 +1,9 @@
 import apiClient from './client';
 import type { OpsDomainTag } from './notion-tools';
 
+const GOOGLE_WORKSPACE_STATUS_TIMEOUT_MS = 30_000;
+const GOOGLE_WORKSPACE_PUBLISH_TIMEOUT_MS = 120_000;
+
 export interface GoogleWorkspaceStatusResponse {
   connected: boolean;
   ready: boolean;
@@ -47,6 +50,7 @@ export const googleWorkspaceApi = {
   status: async (businessProfileId: string): Promise<GoogleWorkspaceStatusResponse> => {
     const res = await apiClient.get('/api/v1/google-workspace/status', {
       params: { business_profile_id: businessProfileId },
+      timeout: GOOGLE_WORKSPACE_STATUS_TIMEOUT_MS,
     });
     return res.data;
   },
@@ -54,14 +58,18 @@ export const googleWorkspaceApi = {
   publishDoc: async (
     req: PublishGoogleWorkspaceArtifactRequest
   ): Promise<PublishGoogleDocResponse> => {
-    const res = await apiClient.post('/api/v1/google-workspace/artifacts/publish-doc', req);
+    const res = await apiClient.post('/api/v1/google-workspace/artifacts/publish-doc', req, {
+      timeout: GOOGLE_WORKSPACE_PUBLISH_TIMEOUT_MS,
+    });
     return res.data;
   },
 
   publishSheet: async (
     req: PublishGoogleWorkspaceArtifactRequest
   ): Promise<PublishGoogleSheetResponse> => {
-    const res = await apiClient.post('/api/v1/google-workspace/artifacts/publish-sheet', req);
+    const res = await apiClient.post('/api/v1/google-workspace/artifacts/publish-sheet', req, {
+      timeout: GOOGLE_WORKSPACE_PUBLISH_TIMEOUT_MS,
+    });
     return res.data;
   },
 };

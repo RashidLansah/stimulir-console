@@ -24,6 +24,7 @@ describe('getToolsIntendedForOpsDomain', () => {
   it('returns growth tool tags', () => {
     expect(getToolsIntendedForOpsDomain('growth')).toEqual([
       'radar',
+      'research',
       'leads',
       'experiment_lab',
       'developer_worker',

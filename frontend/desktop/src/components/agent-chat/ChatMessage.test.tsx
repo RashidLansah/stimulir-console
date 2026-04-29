@@ -278,6 +278,39 @@ describe('ChatMessage', () => {
       expect(screen.getByText('world')).toBeTruthy();
     });
 
+    it('preserves literal line breaks and indentation in user queries', () => {
+      const content = [
+        'Use existing baseline for the Stimulir financial model.',
+        '',
+        'Pull connected data:',
+        '  - Stripe revenue',
+        '  - Accounting transactions',
+      ].join('\n');
+      const { container } = render(<ChatMessage message={makeMessage({ role: 'user', content })} />);
+      const preserved = container.querySelector('.whitespace-pre-wrap');
+
+      expect(preserved?.textContent).toBe(content);
+      expect(container.querySelector('.chat-prose')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull();
+    });
+
+    it('collapses long user queries behind a show more control', () => {
+      const content = Array.from(
+        { length: 12 },
+        (_, index) => `Line ${index + 1}: preserve this exact financial-model prompt detail.`
+      ).join('\n');
+      const { container } = render(<ChatMessage message={makeMessage({ role: 'user', content })} />);
+      const preserved = container.querySelector('.whitespace-pre-wrap');
+
+      expect(preserved?.textContent).toBe(content);
+      expect(container.querySelector('.max-h-32')).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
+
+      expect(screen.getByRole('button', { name: 'Show less' })).toBeTruthy();
+      expect(container.querySelector('.max-h-32')).toBeNull();
+    });
+
     it('applies chat-prose class to content area', () => {
       const { container } = render(<ChatMessage message={makeMessage()} />);
       const prose = container.querySelector('.chat-prose');
@@ -325,6 +358,39 @@ describe('ChatMessage', () => {
       expect(screen.getByTitle('Interactive widget')).toBeTruthy();
       expect(screen.getByText('Here is the current close view.')).toBeTruthy();
       expect(screen.getByText('Review the flagged queue next.')).toBeTruthy();
+    });
+
+    it('normalizes financial-model baseline widgets into card CTA layout', () => {
+      const baselineWidgetHtml = `
+        <div style="max-width:100%;padding:14px;border:1px solid #dbe2ea;border-radius:12px;background:#f8fafc;">
+          <h3>Choose your baseline</h3>
+          <button onclick="sendPrompt('Use existing baseline — pull Stripe revenue and workspace data')" style="display:block;width:100%;margin-top:8px;">Use existing baseline — pull Stripe revenue and workspace data</button>
+          <button onclick="sendPrompt('Start fresh — enter assumptions without using connected data')" style="display:block;width:100%;margin-top:8px;">Start fresh — enter assumptions without using connected data</button>
+          <p>Use actual Stripe revenue and accounting data as the baseline for this financial model.</p>
+        </div>
+      `;
+
+      render(
+        <ChatMessage
+          message={makeMessage({
+            content: baselineWidgetHtml,
+            contentParts: [
+              {
+                type: 'text',
+                text: baselineWidgetHtml,
+              },
+            ],
+          })}
+        />
+      );
+
+      const iframe = screen.getByTitle('Interactive widget');
+      const srcDoc = iframe.getAttribute('srcdoc') || '';
+      expect(srcDoc).toContain('data-stimulir-widget="financial-model-baseline-choice"');
+      expect(srcDoc).toContain('stimulir-choice-card-primary');
+      expect(srcDoc).toContain('How should I seed the model?');
+      expect(srcDoc).toContain('Use existing baseline — pull Stripe revenue and workspace data');
+      expect(srcDoc).toContain('Start fresh — enter assumptions without using connected data');
     });
 
     it('renders visible prose when legacy content exists but contentParts only contains an empty reasoning placeholder', () => {
@@ -401,6 +467,7 @@ describe('ChatMessage', () => {
         />
       );
       expect(screen.getByText('Generated artifact')).toBeTruthy();
+      expect(screen.queryByText('text/html')).toBeNull();
     });
 
     it('renders streaming fallback artifact card even before artifact markup arrives', () => {
@@ -412,6 +479,14 @@ describe('ChatMessage', () => {
         />
       );
       expect(screen.getByText('Generated artifact')).toBeTruthy();
+      expect(screen.queryByText('text/markdown')).toBeNull();
+    });
+
+    it('shows the final artifact type after artifact content is available', () => {
+      const content = `<antArtifact identifier="grid" title="Financial model" type="application/vnd.stimulir.grid+json">{"type":"application/vnd.stimulir.grid+json"}</antArtifact>`;
+      render(<ChatMessage message={makeMessage({ content })} onOpenArtifact={vi.fn()} />);
+      expect(screen.getByText('Financial model')).toBeTruthy();
+      expect(screen.getByText('application/vnd.stimulir.grid+json')).toBeTruthy();
     });
 
     it('renders interactive widget artifacts inline without artifact cards or artifact-only notices', () => {
@@ -502,6 +577,39 @@ describe('ChatMessage', () => {
       );
 
       expect(screen.getByTestId('ext-app-host').textContent).toContain('Connect Linear:inv-123');
+      expect(screen.queryByText('Result')).toBeNull();
+    });
+
+    it('renders persisted ext-app cards from tool call results without external card state', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            contentParts: [
+              {
+                type: 'tool_call',
+                toolCallId: 'generate_growth_content_chain',
+                name: 'generate_growth_content_chain',
+                args: {},
+                status: 'completed',
+                result: {
+                  _invocationId: 'inv-growth',
+                  _extAppCards: [
+                    {
+                      cardId: 'growth-content-chain',
+                      type: 'growth_content_chain',
+                      status: 'complete',
+                      title: 'Content chain ready',
+                      payload: { artifactId: 'artifact-1' },
+                    },
+                  ],
+                },
+              },
+            ],
+          })}
+        />
+      );
+
+      expect(screen.getByTestId('ext-app-host').textContent).toContain('Content chain ready:inv-growth');
       expect(screen.queryByText('Result')).toBeNull();
     });
 
