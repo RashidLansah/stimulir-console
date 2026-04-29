@@ -20,6 +20,7 @@ function makeStatus(overrides: Partial<HybrieRuntimeStatus> = {}): HybrieRuntime
     version: '0.1.26',
     requiredVersion: '0.1.26',
     needsUpdate: false,
+    businessProfileId: null,
     readiness: {
       mountRoot: '/tmp/mount',
       mountReady: true,

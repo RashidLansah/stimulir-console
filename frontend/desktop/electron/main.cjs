@@ -14,7 +14,7 @@ const VOICE_RUNTIME_STATE_VERSION = 1;
 const VOICE_TRANSCRIBE_TIMEOUT_MS = 90_000;
 const VOICE_TRANSCRIBE_MODEL = process.env.STIMULIR_VOICE_MODEL || 'tiny.en';
 const HYBRIE_RUNTIME_STATE_FILE = 'state.json';
-const HYBRIE_RUNTIME_STATE_VERSION = 2;
+const HYBRIE_RUNTIME_STATE_VERSION = 3;
 const HYBRIE_SERVER_PORT = 9099;
 const HYBRIE_LOCAL_HOST_ALIAS =
   String(process.env.HYBRIE_LOCAL_HOST_ALIAS || process.env.HYBRIE_LOCAL_MOUNT_ALIAS || 'hybrie').trim() ||
@@ -23,6 +23,7 @@ const HYBRIE_INFERENCE_API_BIND = '127.0.0.1:8019';
 const HYBRIE_LEGACY_SERVER_PORTS = [9090];
 const HYBRIE_LEGACY_INFERENCE_API_PORTS = [8001];
 const HYBRIE_D2L_MODEL_ID = 'Qwen/Qwen3-4B-Instruct-2507';
+const HYBRIE_D2L_BASE_MODEL_DIRNAME = 'qwen3-4b-instruct-2507';
 const HYBRIE_HEALTH_TIMEOUT_MS = 15_000;
 const HYBRIE_NODE_ID_TIMEOUT_MS = 15_000;
 const HYBRIE_NODE_ID_POLL_MS = 500;
@@ -77,6 +78,8 @@ let hybrieServerProcess = null;
 let hybrieServerStartedAt = 0;
 let hybrieCapacityProfileCache = { value: null, expiresAt: 0 };
 let hybrieCapacityProfilePromise = null;
+let hybrieBaseModelBootstrapPromise = null;
+let hybrieNativeCheckpointBootstrapPromise = null;
 const localDevSessions = new Map();
 const localDevActions = new Map();
 const managedAuthWindows = new Map();
@@ -368,7 +371,7 @@ function getHybrieD2LBaseModelDir() {
     return explicit;
   }
 
-  return path.join(getHybrieMountRoot(), 'models', 'public', 'qwen3-4b-instruct-2507');
+  return path.join(getHybrieMountRoot(), 'models', 'public', HYBRIE_D2L_BASE_MODEL_DIRNAME);
 }
 
 function getHybrieRuntimeCacheRoot() {
@@ -456,10 +459,38 @@ function getHybrieD2LModelCacheDir() {
   return explicit || getHybrieCanonicalD2LModelCacheDir();
 }
 
-function getHybrieD2LArtifactRoot() {
-  return String(
-    process.env.HYBRIE_D2L_ARTIFACT_ROOT || path.join(getHybrieMountRoot(), 'd2l-artifacts')
-  ).trim();
+const HYBRIE_BUSINESS_PROFILE_SEGMENT_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+function normalizeHybrieBusinessProfileId(value) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return null;
+  if (!HYBRIE_BUSINESS_PROFILE_SEGMENT_RE.test(raw)) return null;
+  return raw;
+}
+
+function getHybriePersistedBusinessProfileIdSync() {
+  try {
+    const raw = fs.readFileSync(getHybrieRuntimeStatePath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    return normalizeHybrieBusinessProfileId(parsed?.businessProfileId);
+  } catch (_error) {
+    return null;
+  }
+}
+
+function getHybrieD2LArtifactRoot(businessProfileId = null) {
+  const explicit = String(process.env.HYBRIE_D2L_ARTIFACT_ROOT || '').trim();
+  if (explicit) {
+    return explicit;
+  }
+
+  const root = path.join(getHybrieMountRoot(), 'd2l-artifacts');
+  const scopedBusinessProfileId =
+    normalizeHybrieBusinessProfileId(businessProfileId) || getHybriePersistedBusinessProfileIdSync();
+  if (!scopedBusinessProfileId) {
+    return root;
+  }
+  return path.join(root, 'tenants', scopedBusinessProfileId);
 }
 
 function getHybrieD2LNativeCheckpointDir() {
@@ -485,6 +516,49 @@ function getHybrieD2LNativeCheckpointDir() {
 
 function getHybrieStorageLocalCacheDir() {
   return String(process.env.HYBRIE_LOCAL_CACHE_DIR || path.join(getHybrieMountRoot(), 'models')).trim();
+}
+
+function getHybrieBaseModelRequiredPaths(modelDir) {
+  return {
+    config: path.join(modelDir, 'config.json'),
+    tokenizerConfig: path.join(modelDir, 'tokenizer_config.json'),
+    tokenizer: path.join(modelDir, 'tokenizer.json'),
+    modelWeights: path.join(modelDir, 'model.safetensors'),
+    modelIndex: path.join(modelDir, 'model.safetensors.index.json'),
+  };
+}
+
+function isHybrieBaseModelReadySync(modelDir = getHybrieD2LBaseModelDir()) {
+  if (!modelDir) {
+    return false;
+  }
+
+  const requiredPaths = getHybrieBaseModelRequiredPaths(modelDir);
+  try {
+    fs.accessSync(requiredPaths.config, fs.constants.R_OK);
+    const hasTokenizer = [requiredPaths.tokenizerConfig, requiredPaths.tokenizer].some((target) => {
+      try {
+        fs.accessSync(target, fs.constants.R_OK);
+        return true;
+      } catch (_error) {
+        return false;
+      }
+    });
+    if (!hasTokenizer) {
+      return false;
+    }
+
+    return [requiredPaths.modelWeights, requiredPaths.modelIndex].some((target) => {
+      try {
+        fs.accessSync(target, fs.constants.R_OK);
+        return true;
+      } catch (_error) {
+        return false;
+      }
+    });
+  } catch (_error) {
+    return false;
+  }
 }
 
 function getHybrieLocalRuntimeGrpcEndpoint() {
@@ -1805,6 +1879,7 @@ async function readHybrieRuntimeState() {
     endpointId: null,
     hostname: null,
     desiredEnabled: null,
+    businessProfileId: null,
   };
 
   try {
@@ -1822,6 +1897,7 @@ async function readHybrieRuntimeState() {
       endpointId: typeof parsed.endpointId === 'string' ? parsed.endpointId : null,
       hostname: typeof parsed.hostname === 'string' ? parsed.hostname : null,
       desiredEnabled: typeof parsed.desiredEnabled === 'boolean' ? parsed.desiredEnabled : null,
+      businessProfileId: normalizeHybrieBusinessProfileId(parsed.businessProfileId),
     };
   } catch (_error) {
     return defaults;
@@ -1839,6 +1915,7 @@ async function writeHybrieRuntimeState(nextState) {
     endpointId: nextState.endpointId || null,
     hostname: nextState.hostname || null,
     desiredEnabled: typeof nextState.desiredEnabled === 'boolean' ? nextState.desiredEnabled : null,
+    businessProfileId: normalizeHybrieBusinessProfileId(nextState.businessProfileId),
   };
   await fs.promises.mkdir(getHybrieRuntimeRoot(), { recursive: true });
   await fs.promises.mkdir(path.dirname(getHybrieRuntimeStatePath()), { recursive: true });
@@ -2200,17 +2277,45 @@ async function isHybrieNativeCheckpointReady() {
   }
 }
 
+async function isHybrieBaseModelReady() {
+  const modelDir = getHybrieD2LBaseModelDir();
+  const requiredPaths = getHybrieBaseModelRequiredPaths(modelDir);
+
+  try {
+    await fs.promises.access(requiredPaths.config, fs.constants.R_OK);
+    const hasTokenizer = await Promise.any([
+      fs.promises.access(requiredPaths.tokenizerConfig, fs.constants.R_OK),
+      fs.promises.access(requiredPaths.tokenizer, fs.constants.R_OK),
+    ])
+      .then(() => true)
+      .catch(() => false);
+    if (!hasTokenizer) {
+      return false;
+    }
+
+    return await Promise.any([
+      fs.promises.access(requiredPaths.modelWeights, fs.constants.R_OK),
+      fs.promises.access(requiredPaths.modelIndex, fs.constants.R_OK),
+    ])
+      .then(() => true)
+      .catch(() => false);
+  } catch (_error) {
+    return false;
+  }
+}
+
 async function collectHybrieRuntimeReadiness() {
   const base = defaultHybrieRuntimeReadiness();
-  const [mountReady, nativeCheckpointReady] = await Promise.all([
+  const [mountReady, baseModelReady, nativeCheckpointReady] = await Promise.all([
     isMountActive(base.mountRoot),
+    isHybrieBaseModelReady(),
     isHybrieNativeCheckpointReady(),
   ]);
   return {
     ...base,
     mountReady,
     nativeCheckpointReady,
-    d2lReady: mountReady && nativeCheckpointReady,
+    d2lReady: mountReady && baseModelReady && nativeCheckpointReady,
   };
 }
 
@@ -2241,15 +2346,71 @@ async function ensureHybrieMountReady() {
   await fs.promises.mkdir(getHybrieD2LModelCacheDir(), { recursive: true });
   await fs.promises.mkdir(getHybrieStorageLocalCacheDir(), { recursive: true });
 
-  if (!fs.existsSync(getHybrieD2LBaseModelDir())) {
-    throw new Error(`HybrIE D2L base model dir is missing: ${getHybrieD2LBaseModelDir()}`);
-  }
+  await ensureHybrieBaseModelReady();
 
   return mountRoot;
 }
 
+async function ensureHybrieBaseModelReady() {
+  if (await isHybrieBaseModelReady()) {
+    return getHybrieD2LBaseModelDir();
+  }
+
+  if (hybrieBaseModelBootstrapPromise) {
+    await hybrieBaseModelBootstrapPromise;
+    if (!(await isHybrieBaseModelReady())) {
+      throw new Error(
+        `HybrIE D2L base model dir is still missing required files at ${getHybrieD2LBaseModelDir()}.`
+      );
+    }
+    return getHybrieD2LBaseModelDir();
+  }
+
+  const scriptPath = resolveHybrieScriptPath('bootstrap-base-model.sh');
+  if (!scriptPath) {
+    throw new Error(
+      'HybrIE base model bootstrap script is unavailable. Install the updated hybrie-runtime bundle or provision the base model manually.'
+    );
+  }
+
+  hybrieBaseModelBootstrapPromise = runBashScript(scriptPath, [], {
+    timeout: 90 * 60_000,
+    env: buildHybrieProcessEnv({
+      HYBRIE_MOUNT_ROOT: getHybrieMountRoot(),
+      HYBRIE_HF_BUCKET: getHybrieHfBucket(),
+      HYBRIE_D2L_BASE_MODEL_DIR: getHybrieD2LBaseModelDir(),
+      HYBRIE_D2L_BASE_MODEL_ID: HYBRIE_D2L_MODEL_ID,
+      HYBRIE_D2L_BASE_MODEL_SOURCE_DIR: String(process.env.HYBRIE_D2L_BASE_MODEL_SOURCE_DIR || '').trim(),
+    }),
+  });
+
+  try {
+    await hybrieBaseModelBootstrapPromise;
+  } finally {
+    hybrieBaseModelBootstrapPromise = null;
+  }
+
+  if (!(await isHybrieBaseModelReady())) {
+    throw new Error(
+      `HybrIE D2L base model dir is still missing required files at ${getHybrieD2LBaseModelDir()}.`
+    );
+  }
+
+  return getHybrieD2LBaseModelDir();
+}
+
 async function ensureHybrieNativeCheckpointReady() {
   if (await isHybrieNativeCheckpointReady()) {
+    return getHybrieD2LNativeCheckpointDir();
+  }
+
+  if (hybrieNativeCheckpointBootstrapPromise) {
+    await hybrieNativeCheckpointBootstrapPromise;
+    if (!(await isHybrieNativeCheckpointReady())) {
+      throw new Error(
+        `HybrIE native adapter checkpoint is still missing at ${getHybrieD2LNativeCheckpointDir()}.`
+      );
+    }
     return getHybrieD2LNativeCheckpointDir();
   }
 
@@ -2260,7 +2421,7 @@ async function ensureHybrieNativeCheckpointReady() {
     );
   }
 
-  await runBashScript(scriptPath, [], {
+  hybrieNativeCheckpointBootstrapPromise = runBashScript(scriptPath, [], {
     timeout: 45 * 60_000,
     env: buildHybrieProcessEnv({
       HYBRIE_MOUNT_ROOT: getHybrieMountRoot(),
@@ -2269,6 +2430,12 @@ async function ensureHybrieNativeCheckpointReady() {
       HYBRIE_D2L_NATIVE_CHECKPOINT_DIR: getHybrieD2LNativeCheckpointDir(),
     }),
   });
+
+  try {
+    await hybrieNativeCheckpointBootstrapPromise;
+  } finally {
+    hybrieNativeCheckpointBootstrapPromise = null;
+  }
 
   if (!(await isHybrieNativeCheckpointReady())) {
     throw new Error(
@@ -2550,6 +2717,7 @@ function buildHybrieRuntimeStatus(state, overrides = {}) {
     version,
     requiredVersion,
     needsUpdate,
+    businessProfileId: state.businessProfileId || null,
     readiness,
     approvedAt: state.approvedAt || null,
     installedAt: state.installedAt || null,
@@ -4243,13 +4411,17 @@ ipcMain.handle('desktop:hybrie-prepare', async () => {
   }
 });
 
-ipcMain.handle('desktop:hybrie-start', async () => {
+ipcMain.handle('desktop:hybrie-start', async (_event, payload) => {
   try {
     let state = await readHybrieRuntimeState();
+    const requestedBusinessProfileId = normalizeHybrieBusinessProfileId(payload?.businessProfileId);
+    const nextBusinessProfileId = requestedBusinessProfileId || state.businessProfileId || null;
+    const shouldRebindArtifactScope = nextBusinessProfileId !== (state.businessProfileId || null);
     state = await writeHybrieRuntimeState({
       ...state,
       desiredEnabled: true,
       lastError: null,
+      businessProfileId: nextBusinessProfileId,
     });
     let status = await getHybrieRuntimeStatus();
     if (!status.installed && status.approved) {
@@ -4263,6 +4435,7 @@ ipcMain.handle('desktop:hybrie-start', async () => {
       !status.desiredEnabled ||
       !status.readiness?.mountReady ||
       !status.readiness?.d2lReady ||
+      shouldRebindArtifactScope ||
       (!status.endpointId && !isHybrieServerInStartupGrace());
     await startHybrieServer({ forceRestart: shouldReconcileRuntime });
     return await getHybrieRuntimeStatus();

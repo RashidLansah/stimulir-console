@@ -82,6 +82,7 @@ export interface HybrieRuntimeStatus {
   version: string | null
   requiredVersion: string | null
   needsUpdate: boolean
+  businessProfileId: string | null
   readiness: HybrieRuntimeReadiness
   approvedAt: string | null
   installedAt: string | null
@@ -140,6 +141,7 @@ function unsupportedStatus(): HybrieRuntimeStatus {
     version: null,
     requiredVersion: null,
     needsUpdate: false,
+    businessProfileId: null,
     readiness: defaultReadiness(),
     approvedAt: null,
     installedAt: null,
@@ -187,10 +189,10 @@ export async function prepareHybrieDependencies(): Promise<HybrieRuntimeStatus> 
   return normalizeHybrieStatus(await fn())
 }
 
-export async function startHybrie(): Promise<HybrieRuntimeStatus> {
+export async function startHybrie(options?: { businessProfileId?: string | null }): Promise<HybrieRuntimeStatus> {
   const fn = (window as any).electron?.startHybrie
   if (!fn) return unsupportedStatus()
-  return normalizeHybrieStatus(await fn())
+  return normalizeHybrieStatus(await fn(options ?? {}))
 }
 
 export async function stopHybrie(): Promise<HybrieRuntimeStatus> {

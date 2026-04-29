@@ -11,6 +11,7 @@ DOC_TO_LORA_REPO="SakanaAI/doc-to-lora"
 DOC_TO_LORA_CHECKPOINT_PATH="qwen_4b_d2l/checkpoint-20000/pytorch_model.bin"
 
 TMP_DOWNLOAD_DIR=""
+BOOTSTRAP_LOCK_DIR=""
 
 log() {
   printf '[INFO] %s\n' "$*" >&2
@@ -28,6 +29,9 @@ command_exists() {
 cleanup() {
   if [[ -n "${TMP_DOWNLOAD_DIR}" && -d "${TMP_DOWNLOAD_DIR}" ]]; then
     rm -rf "${TMP_DOWNLOAD_DIR}"
+  fi
+  if [[ -n "${BOOTSTRAP_LOCK_DIR}" && -d "${BOOTSTRAP_LOCK_DIR}" ]]; then
+    rm -rf "${BOOTSTRAP_LOCK_DIR}"
   fi
 }
 
@@ -102,6 +106,26 @@ native_checkpoint_dir() {
 native_checkpoint_ready() {
   local target_dir="$1"
   [[ -r "${target_dir}/metadata.json" && -r "${target_dir}/model.safetensors" ]]
+}
+
+acquire_checkpoint_lock() {
+  local target_dir="$1"
+  local lock_dir="${target_dir}.bootstrap.lock"
+  local waited=0
+
+  while ! mkdir "${lock_dir}" 2>/dev/null; do
+    if native_checkpoint_ready "${target_dir}"; then
+      return 1
+    fi
+    waited=$((waited + 2))
+    if (( waited > 7200 )); then
+      die "Timed out waiting for another native checkpoint bootstrap to finish for ${target_dir}"
+    fi
+    sleep 2
+  done
+
+  BOOTSTRAP_LOCK_DIR="${lock_dir}"
+  return 0
 }
 
 find_existing_legacy_checkpoint() {
@@ -179,6 +203,16 @@ main() {
 
   local target_dir
   target_dir="$(native_checkpoint_dir)"
+  if native_checkpoint_ready "${target_dir}"; then
+    log "Native adapter checkpoint already present at ${target_dir}"
+    return
+  fi
+
+  if ! acquire_checkpoint_lock "${target_dir}"; then
+    log "Native adapter checkpoint became ready while waiting on another bootstrap at ${target_dir}"
+    return
+  fi
+
   if native_checkpoint_ready "${target_dir}"; then
     log "Native adapter checkpoint already present at ${target_dir}"
     return

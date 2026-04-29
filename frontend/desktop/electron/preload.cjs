@@ -29,7 +29,7 @@ contextBridge.exposeInMainWorld('electron', {
   getHybrieStatus: () => ipcRenderer.invoke('desktop:hybrie-status'),
   approveHybrieInstall: () => ipcRenderer.invoke('desktop:hybrie-approve-install'),
   prepareHybrieDependencies: () => ipcRenderer.invoke('desktop:hybrie-prepare'),
-  startHybrie: () => ipcRenderer.invoke('desktop:hybrie-start'),
+  startHybrie: (payload) => ipcRenderer.invoke('desktop:hybrie-start', payload),
   stopHybrie: () => ipcRenderer.invoke('desktop:hybrie-stop'),
   getHybrieHealth: () => ipcRenderer.invoke('desktop:hybrie-health'),
   getHybriePeers: () => ipcRenderer.invoke('desktop:hybrie-peers'),
