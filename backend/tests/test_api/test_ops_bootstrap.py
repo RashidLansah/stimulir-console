@@ -101,7 +101,7 @@ def test_ops_bootstrap_falls_back_when_cached_profile_scope_is_stale():
     assert body["task_page"]["items"] == []
 
 
-def test_build_empty_state_prompts_returns_seven_domain_examples_for_active_profiles():
+def test_build_empty_state_prompts_returns_up_to_nine_domain_examples_for_active_profiles():
     prompts = ops._build_empty_state_prompts(
         ops_domain="engineering",
         profiles=[
@@ -116,6 +116,7 @@ def test_build_empty_state_prompts_returns_seven_domain_examples_for_active_prof
 
     labels = [prompt.label for prompt in prompts]
 
+    assert len(prompts) <= 9
     assert len(prompts) == 7
     assert labels == [
         "PR review queue",

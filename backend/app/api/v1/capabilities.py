@@ -55,8 +55,8 @@ class CapabilityScope(BaseModel):
 
     def model_post_init(self, __context: Any) -> None:
         resolved = self.opsWorkspace or self.opsDomain or "finance_ops"
-        object.__setattr__(self, "opsWorkspace", resolved)
-        object.__setattr__(self, "opsDomain", resolved)
+        self.opsWorkspace = resolved
+        self.opsDomain = resolved
 
 
 class CapabilityDefinitionOut(BaseModel):

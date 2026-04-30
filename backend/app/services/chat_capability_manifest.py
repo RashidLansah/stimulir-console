@@ -6,6 +6,8 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.ops_domains import resolve_ops_workspace_payload
+
 logger = logging.getLogger(__name__)
 
 
@@ -69,13 +71,10 @@ def build_capability_scope(
     if resolved_surface_mode not in {"chat", "govern"}:
         resolved_surface_mode = "govern" if "govern" in resolved_surface_mode else "chat"
 
-    resolved_ops_workspace = (
-        str(
-            ops_domain
-            or _read_text("ops_workspace", "opsWorkspace", "ops_domain", "opsDomain", "workspace_domain", "workspaceDomain", "domain")
-            or ""
-        ).strip()
-        or "finance_ops"
+    _, resolved_ops_workspace = resolve_ops_workspace_payload(
+        ops_domain,
+        _read_text("ops_workspace", "opsWorkspace", "ops_domain", "opsDomain", "workspace_domain", "workspaceDomain", "domain"),
+        default="finance",
     )
 
     return {

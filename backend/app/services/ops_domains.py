@@ -64,11 +64,13 @@ def ops_tag_to_workspace(value: Optional[str], *, default: str | None = None) ->
     return normalize_ops_workspace(value) or default
 
 
-def resolve_ops_workspace_payload(*values: Optional[str], default: str = "finance") -> tuple[str, str]:
+def resolve_ops_workspace_payload(*values: Optional[str], default: str | None = "finance") -> tuple[str, str]:
     """Resolve mixed old/new workspace inputs into short workspace and ops tag."""
     for value in values:
-        workspace = normalize_ops_workspace(value)
+        workspace = ops_tag_to_workspace(value)
         if workspace:
             return workspace, workspace_to_ops_tag(workspace, default="finance_ops") or "finance_ops"
-    workspace = normalize_ops_workspace(default) or "finance"
+    if default is None:
+        return "", ""
+    workspace = ops_tag_to_workspace(default, default="finance") or "finance"
     return workspace, workspace_to_ops_tag(workspace, default="finance_ops") or "finance_ops"

@@ -2275,7 +2275,7 @@ function ChatInputArea({
         </div>
       )}
 
-	      <div className="mx-auto max-w-3xl">
+              <div className="mx-auto max-w-3xl">
         {!isMobilePlatform ? (
             <div className="mb-2 flex min-h-7 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px]">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -2307,29 +2307,29 @@ function ChatInputArea({
               </div>
             </div>
           ) : null}
-	        <div className="relative">
-	          {!isMobilePlatform && toolsDrawerOpen && composerRect && toolsDrawerPlacement
-	            ? createPortal(
-	                <>
-	                  <div
-	                    className="fixed inset-0 z-[1090] bg-black/10"
-	                    onMouseDown={closeToolsDrawer}
-	                  />
-		                  <div
-		                    className="z-[1100] flex flex-col overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]"
-	                    style={{
-	                      position: 'fixed',
-	                      left: Math.max(12, composerRect.left),
-	                      width: Math.min(composerRect.width, window.innerWidth - 24),
-	                      ...(layoutStyle === 'floating'
-	                        ? { top: toolsDrawerPlacement.top }
-	                        : { bottom: toolsDrawerPlacement.bottom }),
-	                      maxHeight: toolsDrawerPlacement.maxHeight,
-	                    }}
-	                    onMouseDown={(e) => e.stopPropagation()}
-	                  >
-	                    <div className="flex items-start justify-between gap-3 border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
-	                      <div className="min-w-0">
+                <div className="relative">
+                  {!isMobilePlatform && toolsDrawerOpen && composerRect && toolsDrawerPlacement
+                    ? createPortal(
+                        <>
+                          <div
+                            className="fixed inset-0 z-[1090] bg-black/10"
+                            onMouseDown={closeToolsDrawer}
+                          />
+                                  <div
+                                    className="z-[1100] flex flex-col overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]"
+                            style={{
+                              position: 'fixed',
+                              left: Math.max(12, composerRect.left),
+                              width: Math.min(composerRect.width, window.innerWidth - 24),
+                              ...(layoutStyle === 'floating'
+                                ? { top: toolsDrawerPlacement.top }
+                                : { bottom: toolsDrawerPlacement.bottom }),
+                              maxHeight: toolsDrawerPlacement.maxHeight,
+                            }}
+                            onMouseDown={(e) => e.stopPropagation()}
+                          >
+                            <div className="flex items-start justify-between gap-3 border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
+                              <div className="min-w-0">
                           {toolsDrawerPanel === 'tasks' ? (
                             <>
                               <div className="flex items-center gap-2 text-[12px] font-bold text-foreground">
@@ -2366,22 +2366,22 @@ function ChatInputArea({
                             </>
                           ) : (
                             <>
-	                            <div className="text-[12px] font-bold text-foreground">Tools</div>
-	                            <div className="mt-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                                    <div className="text-[12px] font-bold text-foreground">Tools</div>
+                                    <div className="mt-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
                               Type to filter, click to insert. Attach photos, PDFs, and documents.
-	                            </div>
+                                    </div>
                             </>
                           )}
-	                      </div>
-	                      <button
-	                        type="button"
-	                        onClick={closeToolsDrawer}
-	                        className="inline-flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
-	                        aria-label="Close tools"
-	                      >
-	                        <X className="h-4 w-4" />
-	                      </button>
-	                    </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={closeToolsDrawer}
+                                className="inline-flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                                aria-label="Close tools"
+                              >
+                                <X className="h-4 w-4" />
+                              </button>
+                            </div>
                         {toolsDrawerPanel === 'tasks' ? (
                           taskPickerBody
                         ) : toolsDrawerPanel === 'workspaces' ? (
@@ -2393,7 +2393,7 @@ function ChatInputArea({
                                 ref={toolsSearchRef}
                                 value={toolsDrawerQuery}
                                 onChange={(e) => setToolsDrawerQuery(e.target.value)}
-	                                placeholder="Search tools or context (e.g. task, workspace, developer, google, notion)"
+                                        placeholder="Search tools or context (e.g. task, workspace, developer, google, notion)"
                                 className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[14px] outline-none"
                               />
                             </div>
@@ -2437,7 +2437,7 @@ function ChatInputArea({
                                 </button>
                               </div>
                             </div>
-	                          <div className="min-h-0 flex-1 overflow-y-auto">
+                                  <div className="min-h-0 flex-1 overflow-y-auto">
                                 {showWorkspacePickerEntry ? (
                                   <button
                                     type="button"
@@ -2484,46 +2484,46 @@ function ChatInputArea({
                                     </div>
                                   </button>
                                 ) : null}
-	                            {toolsDrawerSuggestions.length === 0 && !showTaskPickerEntry && !showWorkspacePickerEntry ? (
-	                              <div className="px-3 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
-	                            ) : (
-	                              toolsDrawerSuggestions.map((suggestion: { key: string; label: string; command: string; description?: string; icon?: ReactNode; onSelect: () => void }) => (
-	                                <button
-	                                  key={suggestion.key}
-	                                  type="button"
-	                                  onMouseDown={(e) => e.preventDefault()}
-	                                  onClick={() => {
-	                                    suggestion.onSelect();
-	                                    closeToolsDrawer();
-	                                  }}
-	                                  className="flex w-full items-center gap-3 px-3 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
-	                                >
-	                                  <div className="flex-shrink-0">{suggestion.icon}</div>
-	                                  <div className="min-w-0 flex-1">
-	                                    <div className="flex items-center justify-between gap-2">
-	                                      <div className="truncate text-sm font-semibold text-foreground">{suggestion.label}</div>
-	                                      <div className="font-mono text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">{suggestion.command}</div>
-	                                    </div>
-	                                    {suggestion.description ? (
-	                                      <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">{suggestion.description}</div>
-	                                    ) : null}
-	                                  </div>
-	                                </button>
-	                              ))
-	                            )}
-	                          </div>
+                                    {toolsDrawerSuggestions.length === 0 && !showTaskPickerEntry && !showWorkspacePickerEntry ? (
+                                      <div className="px-3 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
+                                    ) : (
+                                      toolsDrawerSuggestions.map((suggestion: { key: string; label: string; command: string; description?: string; icon?: ReactNode; onSelect: () => void }) => (
+                                        <button
+                                          key={suggestion.key}
+                                          type="button"
+                                          onMouseDown={(e) => e.preventDefault()}
+                                          onClick={() => {
+                                            suggestion.onSelect();
+                                            closeToolsDrawer();
+                                          }}
+                                          className="flex w-full items-center gap-3 px-3 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
+                                        >
+                                          <div className="flex-shrink-0">{suggestion.icon}</div>
+                                          <div className="min-w-0 flex-1">
+                                            <div className="flex items-center justify-between gap-2">
+                                              <div className="truncate text-sm font-semibold text-foreground">{suggestion.label}</div>
+                                              <div className="font-mono text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">{suggestion.command}</div>
+                                            </div>
+                                            {suggestion.description ? (
+                                              <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">{suggestion.description}</div>
+                                            ) : null}
+                                          </div>
+                                        </button>
+                                      ))
+                                    )}
+                                  </div>
                           </>
                         )}
-	                  </div>
-	                </>,
-	                document.body
-	              )
-	            : null}
+                          </div>
+                        </>,
+                        document.body
+                      )
+                    : null}
 
-	          {!isMobilePlatform && suggestionsOpen && composerRect
-	            ? createPortal(
-	                <div
-	                  className="z-[1000] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]"
+                  {!isMobilePlatform && suggestionsOpen && composerRect
+                    ? createPortal(
+                        <div
+                          className="z-[1000] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]"
                   style={{
                     position: 'fixed',
                     left: Math.max(12, composerRect.left),
@@ -2591,57 +2591,57 @@ function ChatInputArea({
             : null}
 
           <div
-	            ref={composerRef}
-	            className={cn(
-	              "flex flex-col rounded-2xl border bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]",
-	              scheduleFlag
-	                ? "border-[hsl(var(--chat-accent,27_55%_63%))]/50"
-	                : "border-[hsl(var(--chat-border,30_15%_90%))]"
-	            )}
-	          >
-	            {/* Schedule flag badge */}
-	            {scheduleFlag ? (
-	              <div className="flex items-center gap-2 px-4 pt-3 pb-1">
-	                <span className="inline-flex items-center gap-1.5 rounded-lg bg-[hsl(var(--chat-accent,27_55%_63%))]/10 px-2.5 py-1 text-xs font-medium text-[hsl(var(--chat-accent,27_55%_63%))]">
-	                  <Timer className="h-3 w-3" />
-	                  Schedule
-	                </span>
-	                <span className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/60">
-	                  Describe what to schedule and the interval
-	                </span>
-	                <button
-	                  type="button"
-	                  onClick={() => onScheduleFlagChange?.(false)}
-	                  className="ml-auto inline-flex h-5 w-5 items-center justify-center rounded-md text-[hsl(var(--chat-muted,30_10%_55%))]/60 hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
-	                  aria-label="Remove schedule flag"
-	                >
-	                  <X className="h-3 w-3" />
-	                </button>
-	              </div>
-	            ) : null}
-	            <div className={cn("flex items-end gap-3 px-4", scheduleFlag ? "pb-3 pt-1" : "py-3")}>
-	            {canOpenTools ? (
-	              <button
-	                type="button"
-	                onClick={() => {
-	                  if (toolsDrawerOpen) {
-	                    closeToolsDrawer();
-	                    return;
-	                  }
-	                  openToolsDrawer();
-	                }}
-	                className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
-	                aria-label="Open tools"
-	                title="Tools"
-	              >
-	                <Plus className="h-4 w-4" />
-	              </button>
-	            ) : null}
+                    ref={composerRef}
+                    className={cn(
+                      "flex flex-col rounded-2xl border bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]",
+                      scheduleFlag
+                        ? "border-[hsl(var(--chat-accent,27_55%_63%))]/50"
+                        : "border-[hsl(var(--chat-border,30_15%_90%))]"
+                    )}
+                  >
+                    {/* Schedule flag badge */}
+                    {scheduleFlag ? (
+                      <div className="flex items-center gap-2 px-4 pt-3 pb-1">
+                        <span className="inline-flex items-center gap-1.5 rounded-lg bg-[hsl(var(--chat-accent,27_55%_63%))]/10 px-2.5 py-1 text-xs font-medium text-[hsl(var(--chat-accent,27_55%_63%))]">
+                          <Timer className="h-3 w-3" />
+                          Schedule
+                        </span>
+                        <span className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/60">
+                          Describe what to schedule and the interval
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onScheduleFlagChange?.(false)}
+                          className="ml-auto inline-flex h-5 w-5 items-center justify-center rounded-md text-[hsl(var(--chat-muted,30_10%_55%))]/60 hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+                          aria-label="Remove schedule flag"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ) : null}
+                    <div className={cn("flex items-end gap-3 px-4", scheduleFlag ? "pb-3 pt-1" : "py-3")}>
+                    {canOpenTools ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (toolsDrawerOpen) {
+                            closeToolsDrawer();
+                            return;
+                          }
+                          openToolsDrawer();
+                        }}
+                        className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+                        aria-label="Open tools"
+                        title="Tools"
+                      >
+                        <Plus className="h-4 w-4" />
+                      </button>
+                    ) : null}
             <textarea
-	              ref={composerTextareaRef}
-	              value={input}
-	              onChange={(e) => {
-	                setInput(e.target.value);
+                      ref={composerTextareaRef}
+                      value={input}
+                      onChange={(e) => {
+                        setInput(e.target.value);
                 if (mentionDismissed) setMentionDismissed(false);
               }}
               onKeyDown={(e) => {
@@ -2820,7 +2820,7 @@ function ChatInputArea({
                       ref={toolsSearchRef}
                       value={toolsDrawerQuery}
                       onChange={(e) => setToolsDrawerQuery(e.target.value)}
-	                      placeholder="Search tools or context (e.g. task, workspace, developer, google, notion)"
+                              placeholder="Search tools or context (e.g. task, workspace, developer, google, notion)"
                       className="mt-3 w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[16px] outline-none"
                     />
                   )}

@@ -58,6 +58,15 @@ sys.modules.setdefault(
 cg = importlib.import_module("app.services.capabilities_gateway")
 
 
+def test_capability_scope_mirrors_legacy_ops_domain_into_ops_workspace():
+    from app.api.v1.capabilities import CapabilityScope
+
+    scope = CapabilityScope(opsDomain="growth_ops", mode="chat")
+
+    assert scope.opsWorkspace == "growth_ops"
+    assert scope.opsDomain == "growth_ops"
+
+
 class _ModelDumpResponse:
     def __init__(self, payload):
         self._payload = payload
@@ -1067,6 +1076,43 @@ def test_confirmation_copy_uses_compose_email_when_subject_is_missing():
 
     assert title == "Compose email"
     assert subtitle == "Review the email details below before sending to tosi-n@stimulir.com."
+
+
+@pytest.mark.asyncio
+async def test_set_default_ops_workspace_dispatch_persists_new_and_legacy_metadata(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_update_user_by_id(user_id, payload):
+        captured["user_id"] = user_id
+        captured["payload"] = payload
+
+    fake_service = SimpleNamespace(
+        supabase=SimpleNamespace(
+            auth=SimpleNamespace(
+                admin=SimpleNamespace(update_user_by_id=fake_update_user_by_id)
+            )
+        )
+    )
+    monkeypatch.setattr(cg, "AuthService", lambda: fake_service)
+
+    handler = cg.CAPABILITY_HANDLERS["set_default_ops_workspace"]
+    result = await handler(
+        args={"defaultOpsWorkspace": "growth_ops"},
+        current_user={"id": "user-1"},
+    )
+
+    assert result["success"] is True
+    assert result["data"] == {"defaultOpsWorkspace": "growth", "defaultOpsDomain": "growth"}
+    assert result["cards"][0]["payload"] == {"defaultOpsWorkspace": "growth", "defaultOpsDomain": "growth"}
+    assert captured["user_id"] == "user-1"
+    assert captured["payload"] == {
+        "user_metadata": {
+            "default_ops_workspace": "growth",
+            "stimulir_default_ops_workspace": "growth",
+            "default_ops_domain": "growth",
+            "stimulir_default_ops_domain": "growth",
+        }
+    }
 
 
 @pytest.mark.asyncio

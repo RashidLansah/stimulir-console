@@ -131,9 +131,9 @@ export function ResponsiveOpsRoute({
 
   useEffect(() => {
     traceLoad('route.guard.state', {
-	      pathname: `${location.pathname}${location.search || ''}`,
-	      opsWorkspace: routeWorkspace,
-	      opsDomain: routeWorkspace,
+      pathname: `${location.pathname}${location.search || ''}`,
+      opsWorkspace: routeWorkspace,
+      opsDomain: routeWorkspace,
       requestedDomain,
       effectiveDomain,
       businessLoading,

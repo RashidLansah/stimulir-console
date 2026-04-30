@@ -112,7 +112,9 @@ export function BusinessProfiles() {
       availableWorkspaceDomains.length > 0 ? availableWorkspaceDomains : ['finance'];
     let ops: 'finance' | 'engineering' | 'growth' | 'legal' = defaultWorkspace;
     try {
-      const last = localStorage.getItem('stimulir_last_ops_domain');
+      const last =
+        localStorage.getItem('stimulir_last_ops_workspace') ||
+        localStorage.getItem('stimulir_last_ops_domain');
       const lastDomain =
         last === 'finance' || last === 'engineering' || last === 'growth' || last === 'legal'
           ? (last as 'finance' | 'engineering' | 'growth' | 'legal')

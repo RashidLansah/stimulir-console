@@ -56,6 +56,7 @@ from app.services.google_workspace import (
     send_google_email,
 )
 from app.services.integration_crypto import decrypt_secret, has_configured_key
+from app.services.ops_domains import normalize_ops_workspace, resolve_ops_workspace_payload
 
 logger = logging.getLogger(__name__)
 
@@ -1979,13 +1980,15 @@ def _normalize_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
     raw = dict(scope or {})
     normalized: dict[str, Any] = {}
     normalized["businessProfileId"] = str(raw.get("businessProfileId") or raw.get("business_profile_id") or "").strip() or None
-    ops_workspace = str(
-        raw.get("opsWorkspace")
-        or raw.get("ops_workspace")
-        or raw.get("opsDomain")
-        or raw.get("ops_domain")
-        or ""
-    ).strip()
+    ops_workspace_input = next(
+        (
+            raw.get(key)
+            for key in ("opsWorkspace", "ops_workspace", "opsDomain", "ops_domain")
+            if str(raw.get(key) or "").strip()
+        ),
+        None,
+    )
+    _, ops_workspace = resolve_ops_workspace_payload(ops_workspace_input, default=None)
     normalized["opsWorkspace"] = ops_workspace or None
     normalized["opsDomain"] = ops_workspace or None
     for key in ("monthKey", "taskId", "topicId", "sessionId", "mode", "modeContext"):
@@ -2265,11 +2268,16 @@ def _default_card_sections(card: dict[str, Any]) -> list[dict[str, Any]]:
             ],
         }]
     if card_type == "domain_preferences":
+        default_workspace, _ = resolve_ops_workspace_payload(
+            payload.get("defaultOpsWorkspace"),
+            payload.get("defaultOpsDomain"),
+            default="finance",
+        )
         return [{
             "id": "domain-summary",
             "title": "Workspace preference",
             "kind": "summary",
-            "items": [{"label": "Default workspace", "value": str(payload.get("defaultOpsWorkspace") or payload.get("defaultOpsDomain") or "").strip() or "finance"}],
+            "items": [{"label": "Default workspace", "value": default_workspace}],
         }]
     return []
 
@@ -6339,15 +6347,15 @@ async def _handle_set_default_ops_domain(
     current_user: dict[str, Any],
     **_: Any,
 ) -> dict[str, Any]:
-    default_workspace = str(
+    default_workspace = normalize_ops_workspace(
         args.get("defaultOpsWorkspace")
         or args.get("defaultOpsDomain")
         or args.get("default_ops_workspace")
         or args.get("default_ops_domain")
-        or ""
-    ).strip().lower()
-    if default_workspace not in {"finance", "growth", "engineering", "legal"}:
+    )
+    if not default_workspace:
         raise CapabilityExecutionError("defaultOpsWorkspace must be finance, growth, engineering, or legal", status_code=422)
+    default_workspace, _ = resolve_ops_workspace_payload(default_workspace, default=default_workspace)
 
     auth_service = AuthService()
     admin = getattr(getattr(auth_service.supabase, "auth", None), "admin", None)

@@ -106,14 +106,28 @@ describe('business context', () => {
     const listener = vi.fn();
     window.addEventListener(OPS_DOMAIN_CONTEXT_EVENT, listener);
 
-	  publishOpsDomainContext('growth', { basePath: '/ops/growth' });
+    publishOpsDomainContext('growth', { basePath: '/ops/growth' });
 
-	  expect(window.localStorage.getItem('stimulir_last_ops_workspace')).toBe('growth');
-	  expect(window.localStorage.getItem('stimulir_last_ops_domain')).toBe('growth');
+    expect(window.localStorage.getItem('stimulir_last_ops_workspace')).toBe('growth');
+    expect(window.localStorage.getItem('stimulir_last_ops_domain')).toBe('growth');
     expect(window.localStorage.getItem('stimulir_last_ops_base')).toBe('/ops/growth');
     expect(listener).toHaveBeenCalledTimes(1);
 
     window.removeEventListener(OPS_DOMAIN_CONTEXT_EVENT, listener);
+  });
+
+  it('prefers the last ops workspace key over the legacy ops domain key', () => {
+    window.localStorage.setItem('stimulir_last_ops_workspace', 'growth');
+    window.localStorage.setItem('stimulir_last_ops_domain', 'finance');
+
+    render(
+      createElement(BusinessProvider, null, createElement(Probe))
+    );
+
+    expect(useQueryMock).toHaveBeenCalled();
+    const calls = useQueryMock.mock.calls as unknown as Array<[{ queryKey?: unknown[] }]>;
+    const latestQueryConfig = calls.at(-1)?.[0];
+    expect(latestQueryConfig?.queryKey?.[2]).toBe('growth');
   });
 
   it('refreshes active profile data when capability refresh targets business_profiles', async () => {
