@@ -35,7 +35,7 @@ def test_google_workspace_status_payload_surfaces_missing_scopes(monkeypatch):
     assert payload["scopes"] == ["https://example.com/gmail.readonly"]
     assert payload["missing_scopes"] == ["https://example.com/calendar.events"]
     assert payload["docs_export_ready"] is False
-    assert payload["docs_export_missing_scopes"] == ["https://www.googleapis.com/auth/drive.file"]
+    assert payload["docs_export_missing_scopes"] == []
 
 
 def test_google_workspace_status_payload_treats_missing_metadata_as_unknown_not_missing_every_scope():
@@ -76,7 +76,7 @@ def test_google_workspace_oauth_legacy_env_fallback_does_not_require_settings_at
     assert google_workspace.google_oauth_ready() is True
 
 
-def test_google_oauth_scopes_appends_drive_file_for_structured_docs(monkeypatch):
+def test_google_oauth_scopes_matches_capability_scopes_when_env_override_set(monkeypatch):
     monkeypatch.setattr(
         google_workspace.settings,
         "GOOGLE_OAUTH_SCOPES",
@@ -91,7 +91,6 @@ def test_google_oauth_scopes_appends_drive_file_for_structured_docs(monkeypatch)
     assert google_workspace.google_oauth_scopes() == [
         "https://example.com/gmail.readonly",
         "https://example.com/calendar.events",
-        "https://www.googleapis.com/auth/drive.file",
     ]
 
 
