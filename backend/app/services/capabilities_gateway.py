@@ -56,6 +56,7 @@ from app.services.google_workspace import (
     send_google_email,
 )
 from app.services.integration_crypto import decrypt_secret, has_configured_key
+from app.services.ops_domains import normalize_ops_workspace, resolve_ops_workspace_payload
 
 logger = logging.getLogger(__name__)
 
@@ -998,11 +999,24 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         input_schema=_object_schema({"returnUrl": {"type": "string"}}),
         output_schema=_object_schema({"url": {"type": "string"}, "customerId": {"type": "string"}}),
     ),
+    "set_default_ops_workspace": CapabilityDefinition(
+        key="set_default_ops_workspace",
+        kind="action",
+        title="Set default workspace",
+        description="Persist the user default ops workspace for chat-first routing.",
+        domains=COMMON_OPS_DOMAINS,
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema({"defaultOpsWorkspace": {"type": "string"}}, required=("defaultOpsWorkspace",)),
+        output_schema=_object_schema({"defaultOpsWorkspace": {"type": "string"}, "defaultOpsDomain": {"type": "string"}}),
+    ),
     "set_default_ops_domain": CapabilityDefinition(
         key="set_default_ops_domain",
         kind="action",
         title="Set default workspace",
-        description="Persist the user default ops domain for chat-first routing.",
+        description="Deprecated alias for set_default_ops_workspace.",
         domains=COMMON_OPS_DOMAINS,
         mutates=True,
         requires_confirmation=False,
@@ -1966,8 +1980,17 @@ def _normalize_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
     raw = dict(scope or {})
     normalized: dict[str, Any] = {}
     normalized["businessProfileId"] = str(raw.get("businessProfileId") or raw.get("business_profile_id") or "").strip() or None
-    ops_domain = str(raw.get("opsDomain") or raw.get("ops_domain") or "").strip()
-    normalized["opsDomain"] = ops_domain or None
+    ops_workspace_input = next(
+        (
+            raw.get(key)
+            for key in ("opsWorkspace", "ops_workspace", "opsDomain", "ops_domain")
+            if str(raw.get(key) or "").strip()
+        ),
+        None,
+    )
+    _, ops_workspace = resolve_ops_workspace_payload(ops_workspace_input, default=None)
+    normalized["opsWorkspace"] = ops_workspace or None
+    normalized["opsDomain"] = ops_workspace or None
     for key in ("monthKey", "taskId", "topicId", "sessionId", "mode", "modeContext"):
         value = raw.get(key)
         if value is None:
@@ -2245,11 +2268,16 @@ def _default_card_sections(card: dict[str, Any]) -> list[dict[str, Any]]:
             ],
         }]
     if card_type == "domain_preferences":
+        default_workspace, _ = resolve_ops_workspace_payload(
+            payload.get("defaultOpsWorkspace"),
+            payload.get("defaultOpsDomain"),
+            default="finance",
+        )
         return [{
             "id": "domain-summary",
             "title": "Workspace preference",
             "kind": "summary",
-            "items": [{"label": "Default domain", "value": str(payload.get("defaultOpsDomain") or "").strip() or "finance"}],
+            "items": [{"label": "Default workspace", "value": default_workspace}],
         }]
     return []
 
@@ -6319,9 +6347,15 @@ async def _handle_set_default_ops_domain(
     current_user: dict[str, Any],
     **_: Any,
 ) -> dict[str, Any]:
-    default_domain = str(args.get("defaultOpsDomain") or "").strip().lower()
-    if default_domain not in {"finance", "growth", "engineering"}:
-        raise CapabilityExecutionError("defaultOpsDomain must be finance, growth, or engineering", status_code=422)
+    default_workspace = normalize_ops_workspace(
+        args.get("defaultOpsWorkspace")
+        or args.get("defaultOpsDomain")
+        or args.get("default_ops_workspace")
+        or args.get("default_ops_domain")
+    )
+    if not default_workspace:
+        raise CapabilityExecutionError("defaultOpsWorkspace must be finance, growth, engineering, or legal", status_code=422)
+    default_workspace, _ = resolve_ops_workspace_payload(default_workspace, default=default_workspace)
 
     auth_service = AuthService()
     admin = getattr(getattr(auth_service.supabase, "auth", None), "admin", None)
@@ -6329,27 +6363,29 @@ async def _handle_set_default_ops_domain(
     if callable(update_fn):
         raw_user_id = str(current_user.get("id") or "").strip()
         metadata = {
-            "default_ops_domain": default_domain,
-            "stimulir_default_ops_domain": default_domain,
+            "default_ops_workspace": default_workspace,
+            "stimulir_default_ops_workspace": default_workspace,
+            "default_ops_domain": default_workspace,
+            "stimulir_default_ops_domain": default_workspace,
         }
         try:
             update_fn(raw_user_id, {"user_metadata": metadata})
         except TypeError:
             update_fn(raw_user_id, {"data": metadata})
         except Exception as exc:
-            raise CapabilityExecutionError(f"Failed to persist default ops domain: {exc}", status_code=502) from exc
+            raise CapabilityExecutionError(f"Failed to persist default ops workspace: {exc}", status_code=502) from exc
 
     return {
         "success": True,
-        "data": {"defaultOpsDomain": default_domain},
+        "data": {"defaultOpsWorkspace": default_workspace, "defaultOpsDomain": default_workspace},
         "cards": [
             {
-                "cardId": f"default-domain:{default_domain}",
+                "cardId": f"default-workspace:{default_workspace}",
                 "type": "domain_preferences",
                 "status": "complete",
                 "title": "Default workspace updated",
-                "payload": {"defaultOpsDomain": default_domain},
-                "resumeToken": default_domain,
+                "payload": {"defaultOpsWorkspace": default_workspace, "defaultOpsDomain": default_workspace},
+                "resumeToken": default_workspace,
                 "requiresConfirmation": False,
             }
         ],
@@ -9050,6 +9086,7 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "select_plan": _handle_select_plan,
     "cancel_plan": _handle_cancel_plan,
     "open_billing_portal": _handle_open_billing_portal,
+    "set_default_ops_workspace": _handle_set_default_ops_domain,
     "set_default_ops_domain": _handle_set_default_ops_domain,
     "set_onboarding_goal": _handle_set_onboarding_goal,
     "get_first_task_launcher": _handle_get_first_task_launcher,

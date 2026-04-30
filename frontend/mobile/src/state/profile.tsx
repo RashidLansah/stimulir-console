@@ -6,7 +6,7 @@ import { fetchOpsBootstrap } from '../lib/api';
 import { fixturesEnabled, getFixtureProfiles } from '../lib/parity-fixtures';
 import {
   monthScopeKeyFromStorage,
-  readCurrentOpsDomainFromStorage,
+  readCurrentOpsWorkspaceFromStorage,
   writeOpsBootstrapCaches,
 } from '../lib/ops/bootstrap-cache';
 import {
@@ -26,7 +26,7 @@ type ProfileContextValue = {
 
 const ProfileContext = createContext<ProfileContextValue | null>(null);
 type BootstrapSeed = {
-  opsDomain: OpsWorkspace;
+  opsWorkspace: OpsWorkspace;
   monthKey: string;
 };
 
@@ -54,11 +54,11 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
   }, [authUserId]);
 
   const loadBootstrapSeed = useCallback(async () => {
-    const [opsDomain, monthKey] = await Promise.all([
-      readCurrentOpsDomainFromStorage(),
+    const [opsWorkspace, monthKey] = await Promise.all([
+      readCurrentOpsWorkspaceFromStorage(),
       monthScopeKeyFromStorage(),
     ]);
-    setBootstrapSeed({ opsDomain, monthKey });
+    setBootstrapSeed({ opsWorkspace, monthKey });
   }, []);
 
   const setSelectedProfileId = useCallback(async (id: string | null) => {
@@ -72,7 +72,7 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
     queryKey: [
       'ops-bootstrap-native',
       String(authUserId || 'anon'),
-      String(bootstrapSeed?.opsDomain || 'finance'),
+      String(bootstrapSeed?.opsWorkspace || 'finance'),
       String(bootstrapSeed?.monthKey || ''),
       String(requestedProfileId || 'auto'),
       isAuthenticated ? 'auth' : 'anon',
@@ -83,7 +83,7 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Missing bootstrap query seed');
       }
       return fetchOpsBootstrap({
-        opsDomain: bootstrapSeed.opsDomain,
+        opsWorkspace: bootstrapSeed.opsWorkspace,
         month: bootstrapSeed.monthKey,
         businessProfileId: requestedProfileId,
         skip: 0,

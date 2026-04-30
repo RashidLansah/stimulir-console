@@ -10,13 +10,13 @@ import { LoadingScreen } from '../screens/LoadingScreen';
 import { WebAppScreen } from '../screens/WebAppScreen';
 import { ChatThreadScreen } from '../screens/ChatThreadScreen';
 import { ManagedAuthScreen } from '../screens/ManagedAuthScreen';
-import { useOpsDomain } from '../state/ops-domain';
+import { useOpsWorkspace } from '../state/ops-domain';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
 export function RootNavigator() {
   const { ready, isAuthenticated } = useAuth();
-  const { opsDomain } = useOpsDomain();
+  const { opsWorkspace } = useOpsWorkspace();
 
   if (!ready) {
     return <LoadingScreen />;
@@ -39,7 +39,7 @@ export function RootNavigator() {
       <Stack.Screen
         name="ChatThreadNew"
         component={ChatThreadScreen}
-        initialParams={{ opsDomain, source: 'inbox' }}
+        initialParams={{ opsWorkspace, opsDomain: opsWorkspace, source: 'inbox' }}
         options={{ headerShown: false }}
       />
       <Stack.Screen name="ChatThreadSession" component={ChatThreadScreen} options={{ headerShown: false }} />

@@ -20,7 +20,7 @@ import { ResponsiveOpsRoute } from './pages/mobile/ResponsiveOpsRoute'
 import { useBusiness } from './lib/business-context'
 import { readStoredActiveProfileId } from './lib/active-profile-storage'
 import { isChatFirstOnboardingEnabled } from './lib/flags'
-import { getDefaultOpsDomain, resolveAppAccessPhase } from './lib/onboarding'
+import { getDefaultOpsWorkspace, resolveAppAccessPhase } from './lib/onboarding'
 import { resolveLastOpsLaunchPath } from './lib/ops/routing'
 import { useIsMobile } from './lib/hooks/useIsMobile'
 
@@ -99,11 +99,11 @@ function LegacyContextRedirect() {
 }
 
 function GrowthOpsRoute() {
-  return <ResponsiveOpsRoute opsDomain="growth" />;
+  return <ResponsiveOpsRoute opsWorkspace="growth" />;
 }
 
 function MobileGrowthOpsRoute() {
-  return <MobileOpsRoute opsDomain="growth" />;
+  return <MobileOpsRoute opsWorkspace="growth" />;
 }
 
 function MobileAppRedirect() {
@@ -141,7 +141,7 @@ function IndexRouteRedirect() {
   }
 
   if (deferApprovedBootstrapGate) {
-    const defaultDomain = getDefaultOpsDomain(user);
+    const defaultDomain = getDefaultOpsWorkspace(user);
     return (
       <Navigate
         to={isMobile
@@ -167,7 +167,7 @@ function IndexRouteRedirect() {
   }
 
   if (accessPhase === 'ready') {
-    const defaultDomain = getDefaultOpsDomain(user);
+    const defaultDomain = getDefaultOpsWorkspace(user);
     return (
       <Navigate
         to={isMobile
@@ -186,9 +186,9 @@ function IndexRouteRedirect() {
   return <Navigate to={resolveLaunchPath()} replace />;
 }
 
-function MobileOpsRoute({ opsDomain }: { opsDomain: 'finance' | 'engineering' | 'growth' | 'legal' }) {
+function MobileOpsRoute({ opsWorkspace }: { opsWorkspace: 'finance' | 'engineering' | 'growth' | 'legal' }) {
   // In "app mode" we always render the mobile shell, even on wide screens.
-  return <ResponsiveOpsRoute opsDomain={opsDomain} shellMode="mobile" routeRoot="mobile" />;
+  return <ResponsiveOpsRoute opsWorkspace={opsWorkspace} shellMode="mobile" routeRoot="mobile" />;
 }
 
 const routes = [
@@ -237,14 +237,14 @@ const routes = [
       },
       {
         path: "ops/finance/*",
-        element: <RequireAuth><ResponsiveOpsRoute opsDomain="finance" /></RequireAuth>,
+        element: <RequireAuth><ResponsiveOpsRoute opsWorkspace="finance" /></RequireAuth>,
       },
       {
         path: "ops/finance/chat",
         element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
-              <ContextStudioPage opsDomain="finance" defaultThreadType="workspace" />
+              <ContextStudioPage opsWorkspace="finance" defaultThreadType="workspace" />
             </ErrorBoundary>
           </RequireAuth>
         ),
@@ -255,13 +255,13 @@ const routes = [
       },
       {
         path: "mobile/finance/*",
-        element: <RequireAuth><MobileOpsRoute opsDomain="finance" /></RequireAuth>,
+        element: <RequireAuth><MobileOpsRoute opsWorkspace="finance" /></RequireAuth>,
       },
       {
         path: "mobile/engineering/*",
         element: (
           <RequireAuth>
-            <MobileOpsRoute opsDomain="engineering" />
+            <MobileOpsRoute opsWorkspace="engineering" />
           </RequireAuth>
         ),
       },
@@ -277,7 +277,7 @@ const routes = [
         path: "mobile/legal/*",
         element: (
           <RequireAuth>
-            <MobileOpsRoute opsDomain="legal" />
+            <MobileOpsRoute opsWorkspace="legal" />
           </RequireAuth>
         ),
       },
@@ -286,7 +286,7 @@ const routes = [
         element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
-              <ContextStudioPage opsDomain="finance" />
+              <ContextStudioPage opsWorkspace="finance" />
             </ErrorBoundary>
           </RequireAuth>
         ),
@@ -295,7 +295,7 @@ const routes = [
         path: "ops/engineering/*",
         element: (
           <RequireAuth>
-            <ResponsiveOpsRoute opsDomain="engineering" />
+            <ResponsiveOpsRoute opsWorkspace="engineering" />
           </RequireAuth>
         ),
       },
@@ -304,7 +304,7 @@ const routes = [
         element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
-              <ContextStudioPage opsDomain="engineering" defaultThreadType="workspace" />
+              <ContextStudioPage opsWorkspace="engineering" defaultThreadType="workspace" />
             </ErrorBoundary>
           </RequireAuth>
         ),
@@ -314,7 +314,7 @@ const routes = [
         element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
-              <ContextStudioPage opsDomain="engineering" />
+              <ContextStudioPage opsWorkspace="engineering" />
             </ErrorBoundary>
           </RequireAuth>
         ),
@@ -332,7 +332,7 @@ const routes = [
         element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
-              <ContextStudioPage opsDomain="growth" defaultThreadType="workspace" />
+              <ContextStudioPage opsWorkspace="growth" defaultThreadType="workspace" />
             </ErrorBoundary>
           </RequireAuth>
         ),
@@ -342,7 +342,7 @@ const routes = [
         element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
-              <ContextStudioPage opsDomain="growth" />
+              <ContextStudioPage opsWorkspace="growth" />
             </ErrorBoundary>
           </RequireAuth>
         ),
@@ -351,7 +351,7 @@ const routes = [
         path: "ops/legal/*",
         element: (
           <RequireAuth>
-            <ResponsiveOpsRoute opsDomain="legal" />
+            <ResponsiveOpsRoute opsWorkspace="legal" />
           </RequireAuth>
         ),
       },
@@ -360,7 +360,7 @@ const routes = [
         element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
-              <ContextStudioPage opsDomain="legal" defaultThreadType="workspace" />
+              <ContextStudioPage opsWorkspace="legal" defaultThreadType="workspace" />
             </ErrorBoundary>
           </RequireAuth>
         ),
@@ -370,7 +370,7 @@ const routes = [
         element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
-              <ContextStudioPage opsDomain="legal" />
+              <ContextStudioPage opsWorkspace="legal" />
             </ErrorBoundary>
           </RequireAuth>
         ),

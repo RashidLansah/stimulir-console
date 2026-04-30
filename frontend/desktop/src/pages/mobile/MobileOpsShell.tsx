@@ -10,15 +10,25 @@ import { MobileTaskDetail } from './screens/MobileTaskDetail';
 import { MobileNavProvider } from './MobileNavContext';
 import { workerApi } from '@/lib/api/growth';
 import { useAuth } from '@/lib/auth/auth-context';
-import { publishOpsDomainContext, useBusiness } from '@/lib/business-context';
+import { publishOpsWorkspaceContext, useBusiness } from '@/lib/business-context';
 import { isGovernModeEnabled } from '@/lib/govern-mode';
 import { ComputeStatusDot } from '@/components/settings/DesktopComputeToggle';
 
-export type OpsDomain = 'finance' | 'engineering' | 'growth' | 'legal';
+export type OpsWorkspace = 'finance' | 'engineering' | 'growth' | 'legal';
+export type OpsDomain = OpsWorkspace;
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
 const LIVE_STATUS_POLL_MS = 15_000;
 
-export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; basePath?: string }) {
+export function MobileOpsShell({
+  opsWorkspace,
+  opsDomain: legacyOpsDomain,
+  basePath,
+}: {
+  opsWorkspace?: OpsWorkspace;
+  opsDomain?: OpsWorkspace;
+  basePath?: string;
+}) {
+  const opsDomain = opsWorkspace || legacyOpsDomain || 'finance';
   const location = useLocation();
   const navigate = useNavigate();
   const [liveActive, setLiveActive] = useState(false);
@@ -32,7 +42,7 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
   const base = basePath || `/ops/${opsDomain}`;
 
   useEffect(() => {
-    publishOpsDomainContext(opsDomain, { basePath: base });
+    publishOpsWorkspaceContext(opsDomain, { basePath: base });
   }, [base, opsDomain]);
 
   useEffect(() => {

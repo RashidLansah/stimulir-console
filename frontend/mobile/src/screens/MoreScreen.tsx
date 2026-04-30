@@ -5,7 +5,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 
 import { useAuth } from '../state/auth';
 import { useProfiles } from '../state/profile';
-import { useOpsDomain } from '../state/ops-domain';
+import { useOpsWorkspace } from '../state/ops-domain';
 import { useMonthScope } from '../state/month-scope';
 import { colors, radii, spacing, typography } from '../lib/theme';
 import type { MoreStackParamList } from '../navigation/types';
@@ -20,7 +20,7 @@ export function MoreScreen() {
   const navigation = useNavigation<Nav>();
   const { signOut } = useAuth();
   const { profiles, selectedProfileId, setSelectedProfileId } = useProfiles();
-  const { opsDomain, setOpsDomain } = useOpsDomain();
+  const { opsWorkspace: opsDomain, setOpsWorkspace } = useOpsWorkspace();
   const { monthScope, monthScopeMode, setMonthScope, followCurrentMonth } = useMonthScope();
   const {
     defaultWorkspace,
@@ -36,8 +36,8 @@ export function MoreScreen() {
   useEffect(() => {
     if (aiAccessLoading || !aiAccessData) return;
     if (isWorkspaceAccessible(opsDomain)) return;
-    void setOpsDomain(defaultWorkspace);
-  }, [aiAccessData, aiAccessLoading, defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
+    void setOpsWorkspace(defaultWorkspace);
+  }, [aiAccessData, aiAccessLoading, defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsWorkspace]);
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -89,7 +89,7 @@ export function MoreScreen() {
                 <Icon name="settings" size={16} color={colors.mutedForeground} />
                 <View>
                   <Text style={styles.manageTitle}>Manage all profiles</Text>
-                  <Text style={styles.manageSub}>Integrations, members, domains</Text>
+                  <Text style={styles.manageSub}>Integrations, members, workspaces</Text>
                 </View>
               </View>
               <Icon name="chevron-right" size={16} color={colors.mutedForeground} />

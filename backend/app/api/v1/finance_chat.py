@@ -2606,7 +2606,7 @@ def _financial_modeling_setup_contract(user_prompt: str, conversation_context: s
             "The user has not selected the model baseline yet, so do not generate a workbook artifact in this turn.\n"
             "Use the financial_modeling skill to decide what information is needed next.\n"
             "Ask whether to ground the model in existing revenue/accounting data or start fresh. "
-            "Prefer presenting that as a compact inline HTML choice widget using `sendPrompt(...)` buttons when the chat surface supports widgets. "
+            "Emit that choice as a compact inline HTML choice widget using `sendPrompt(...)` buttons. "
             "When you emit that widget, include `data-stimulir-widget=\"financial-model-baseline-choice\"` on the root element and use two card-style CTA buttons, not plain form controls, "
             "but generate the wording and follow-up context for this user and workspace instead of using a fixed template.\n"
             "The `Use existing baseline` follow-up should tell the assistant to inspect available connected revenue, "

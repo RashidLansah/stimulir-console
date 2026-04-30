@@ -149,7 +149,11 @@ function resolveOpsDomain(): 'finance' | 'growth' | 'engineering' {
     if (fromPath === 'finance' || fromPath === 'engineering' || fromPath === 'growth') {
       return fromPath;
     }
-    const fromStorage = String(localStorage.getItem('stimulir_last_ops_domain') || '').trim();
+    const fromStorage = String(
+      localStorage.getItem('stimulir_last_ops_workspace') ||
+      localStorage.getItem('stimulir_last_ops_domain') ||
+      ''
+    ).trim();
     if (fromStorage === 'finance' || fromStorage === 'engineering' || fromStorage === 'growth') {
       return fromStorage;
     }

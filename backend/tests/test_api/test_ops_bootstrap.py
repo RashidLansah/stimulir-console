@@ -88,18 +88,20 @@ def test_ops_bootstrap_falls_back_when_cached_profile_scope_is_stale():
         patch.object(ops, "get_business_ai_access", new=AsyncMock(return_value=None)),
         TestClient(app) as client,
     ):
-        response = client.get(f"/api/v1/ops/bootstrap?ops_domain=finance&business_profile_id={stale_profile_id}")
+        response = client.get(f"/api/v1/ops/bootstrap?ops_workspace=finance&business_profile_id={stale_profile_id}")
 
     assert response.status_code == 200
     body = response.json()
     assert body["active_profile_id"] == profile_id
+    assert body["ops_workspace"] == "finance"
+    assert body["ops_domain"] == "finance"
     assert len(body["profiles"]) == 1
     assert body["profiles"][0]["id"] == profile_id
     assert body["task_page"]["total"] == 0
     assert body["task_page"]["items"] == []
 
 
-def test_build_empty_state_prompts_returns_seven_domain_examples_for_active_profiles():
+def test_build_empty_state_prompts_returns_up_to_nine_domain_examples_for_active_profiles():
     prompts = ops._build_empty_state_prompts(
         ops_domain="engineering",
         profiles=[
@@ -114,6 +116,7 @@ def test_build_empty_state_prompts_returns_seven_domain_examples_for_active_prof
 
     labels = [prompt.label for prompt in prompts]
 
+    assert len(prompts) <= 9
     assert len(prompts) == 7
     assert labels == [
         "PR review queue",
@@ -142,14 +145,22 @@ def test_build_empty_state_prompts_disambiguates_finance_chase_examples():
     labels = [prompt.label for prompt in prompts]
     prompts_by_label = {prompt.label: prompt.prompt for prompt in prompts}
 
+    assert len(prompts) == 7
     assert labels[0] == "Import bank statement"
     assert labels[1] == "Task status"
     assert "Unpaid invoices" not in labels
+    assert "Outstanding items" not in labels
+    assert "Financial model" in labels
     assert "Missing receipts" in labels
     assert "Cash position" in labels
     assert "Bank reconciliation" in labels
     assert prompts_by_label["Import bank statement"] == "Create new bank transaction tasks from this attached bank statement for reconciliation."
     assert prompts_by_label["Task status"] == "Show me the current finance task status and call out anything blocked, overdue, or waiting on review."
+    financial_model_prompt = prompts_by_label["Financial model"]
+    assert "editable Stimulir financial model workbook" in financial_model_prompt
+    assert "Ask how to seed the model" in financial_model_prompt
+    assert "Start fresh" not in financial_model_prompt
+    assert "artifact" not in financial_model_prompt
     assert prompts_by_label["Missing receipts"] == "Which business expenses are still missing receipts or invoices, and who do I need to chase?"
 
 

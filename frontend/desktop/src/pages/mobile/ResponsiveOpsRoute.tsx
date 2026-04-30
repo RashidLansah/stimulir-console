@@ -1,11 +1,11 @@
 import { Suspense, lazy, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
-import { MobileOpsShell, type OpsDomain } from './MobileOpsShell';
+import { MobileOpsShell, type OpsWorkspace } from './MobileOpsShell';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useBusiness } from '@/lib/business-context';
 import { readStoredActiveProfileId } from '@/lib/active-profile-storage';
-import { publishOpsDomainContext } from '@/lib/business-context';
+import { publishOpsWorkspaceContext } from '@/lib/business-context';
 import { traceLoad } from '@/lib/debug/load-trace';
 import { ErrorBoundary } from '@/components/errors/ErrorBoundary';
 
@@ -46,7 +46,7 @@ const DesktopSplitView = lazy(async () => {
 type RouteRoot = 'ops' | 'mobile';
 type ShellMode = 'responsive' | 'mobile';
 
-function extractDomainFromPath(pathname: string): OpsDomain | null {
+function extractDomainFromPath(pathname: string): OpsWorkspace | null {
   const match = pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth|legal)(?:\/|$)/);
   const domain = match?.[1];
   if (domain === 'finance' || domain === 'engineering' || domain === 'growth' || domain === 'legal') {
@@ -55,14 +55,14 @@ function extractDomainFromPath(pathname: string): OpsDomain | null {
   return null;
 }
 
-function replaceDomainInPath(pathname: string, domain: OpsDomain, fallbackRoot: RouteRoot): string {
+function replaceDomainInPath(pathname: string, domain: OpsWorkspace, fallbackRoot: RouteRoot): string {
   if (/^\/(?:ops|mobile)\/(finance|engineering|growth|legal)(?:\/|$)/.test(pathname)) {
     return pathname.replace(/^\/(ops|mobile)\/(finance|engineering|growth|legal)/, (_full, root) => `/${root}/${domain}`);
   }
   return `/${fallbackRoot}/${domain}`;
 }
 
-function mapDesktopChatPathToMobilePath(pathname: string, domain: OpsDomain, routeRoot: RouteRoot): string | null {
+function mapDesktopChatPathToMobilePath(pathname: string, domain: OpsWorkspace, routeRoot: RouteRoot): string | null {
   const mobileBaseMatch = pathname.match(/^\/ops\/(finance|engineering|growth|legal)\/?$/);
   if (mobileBaseMatch) {
     return `/${routeRoot}/${domain}/inbox/new`;
@@ -87,11 +87,13 @@ function mapDesktopChatPathToMobilePath(pathname: string, domain: OpsDomain, rou
 }
 
 export function ResponsiveOpsRoute({
+  opsWorkspace,
   opsDomain,
   shellMode = 'responsive',
   routeRoot = 'ops',
 }: {
-  opsDomain: OpsDomain;
+  opsWorkspace?: OpsWorkspace;
+  opsDomain?: OpsWorkspace;
   shellMode?: ShellMode;
   routeRoot?: RouteRoot;
 }) {
@@ -110,10 +112,11 @@ export function ResponsiveOpsRoute({
 
   const hasAccessData = Boolean(aiAccessData);
   const hasAnyAccessibleWorkspace = hasAccessData ? availableWorkspaceDomains.length > 0 : true;
-  const requestedDomain = extractDomainFromPath(location.pathname) || opsDomain;
+  const routeWorkspace = opsWorkspace || opsDomain || 'finance';
+  const requestedDomain = extractDomainFromPath(location.pathname) || routeWorkspace;
   const requestedAccessible = hasAccessData ? isWorkspaceAccessible(requestedDomain) : true;
-  const fallbackDomain: OpsDomain = hasAccessData ? (defaultWorkspace || 'finance') : requestedDomain;
-  const effectiveDomain: OpsDomain = requestedAccessible ? requestedDomain : fallbackDomain;
+  const fallbackDomain: OpsWorkspace = hasAccessData ? (defaultWorkspace || 'finance') : requestedDomain;
+  const effectiveDomain: OpsWorkspace = requestedAccessible ? requestedDomain : fallbackDomain;
   const shouldRenderMobileShell = shellMode === 'mobile' || isMobile;
   const activeProfileId = String(activeProfile?.id || readStoredActiveProfileId() || '').trim();
   const aiAccessMatchesProfile = Boolean(
@@ -129,7 +132,8 @@ export function ResponsiveOpsRoute({
   useEffect(() => {
     traceLoad('route.guard.state', {
       pathname: `${location.pathname}${location.search || ''}`,
-      opsDomain,
+      opsWorkspace: routeWorkspace,
+      opsDomain: routeWorkspace,
       requestedDomain,
       effectiveDomain,
       businessLoading,
@@ -148,7 +152,7 @@ export function ResponsiveOpsRoute({
     hasAccessData,
     location.pathname,
     location.search,
-    opsDomain,
+    routeWorkspace,
     requestedDomain,
     waitingForAiAccessHydration,
   ]);
@@ -164,7 +168,7 @@ export function ResponsiveOpsRoute({
 
   useEffect(() => {
     if (showWorkspaceLoader) return;
-    publishOpsDomainContext(effectiveDomain, {
+    publishOpsWorkspaceContext(effectiveDomain, {
       basePath: `/${routeRoot}/${effectiveDomain}`,
     });
   }, [effectiveDomain, routeRoot, showWorkspaceLoader]);
@@ -262,7 +266,7 @@ export function ResponsiveOpsRoute({
   }
 
   if (shouldRenderMobileShell) {
-    return <MobileOpsShell opsDomain={effectiveDomain} basePath={`/${routeRoot}/${effectiveDomain}`} />;
+    return <MobileOpsShell opsWorkspace={effectiveDomain} opsDomain={effectiveDomain} basePath={`/${routeRoot}/${effectiveDomain}`} />;
   }
   return (
     <Suspense
@@ -275,7 +279,7 @@ export function ResponsiveOpsRoute({
       }
     >
       <ErrorBoundary name="Workspace">
-        <DesktopSplitView opsDomain={effectiveDomain} />
+        <DesktopSplitView opsWorkspace={effectiveDomain} opsDomain={effectiveDomain} />
       </ErrorBoundary>
     </Suspense>
   );

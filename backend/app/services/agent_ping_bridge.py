@@ -1638,8 +1638,8 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
     elif command == "/help":
         response = (
             "Available commands:\n"
-            "!domain <finance|engineering|growth> — Switch workspace domain\n"
-            "!new [domain] — Start a fresh session\n"
+            "!domain <finance|engineering|growth> — Switch workspace\n"
+            "!new [workspace] — Start a fresh session\n"
             "!sessions — List recent sessions\n"
             "!help — Show this help\n\n"
             "Tip: Use ! prefix in Slack (/ is reserved for Slack commands)"

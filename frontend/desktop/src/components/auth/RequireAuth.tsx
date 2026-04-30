@@ -5,7 +5,7 @@ import { storeReturnToLocation } from '@/lib/navigation/continuity';
 import { useBusiness } from '@/lib/business-context';
 import { isChatFirstOnboardingEnabled } from '@/lib/flags';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
-import { getDefaultOpsDomain, resolveAppAccessPhase } from '@/lib/onboarding';
+import { getDefaultOpsWorkspace, resolveAppAccessPhase } from '@/lib/onboarding';
 import { resolveLastOpsLaunchPath } from '@/lib/ops/routing';
 import { RequireMFA } from '@/components/auth/RequireMFA';
 
@@ -82,7 +82,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     }
 
   if (accessPhase === 'ready' && location.pathname === '/setup/chat') {
-    const defaultDomain = getDefaultOpsDomain(user);
+    const defaultDomain = getDefaultOpsWorkspace(user);
     return (
         <Navigate
         to={isMobile

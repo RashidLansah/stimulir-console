@@ -8,22 +8,29 @@ const TASK_BOOTSTRAP_CACHE_PREFIX = 'stimulir:ops_tasks_bootstrap:v1:';
 const BOOTSTRAP_PROFILE_META_PREFIX = 'stimulir:ops_bootstrap_profile_meta:v1:';
 const BOOTSTRAP_FRESH_WINDOW_MS = 60_000;
 const MONTH_SCOPE_STORAGE_KEY = 'stimulir:selected_month_scope_v1';
+const OPS_WORKSPACE_STORAGE_KEY = 'stimulir:selected_ops_workspace';
 const OPS_DOMAIN_STORAGE_KEY = 'stimulir:selected_ops_domain';
 
-const taskCacheKey = (profileId: string, opsDomain: OpsWorkspace, monthKey: string) =>
-  `${TASK_BOOTSTRAP_CACHE_PREFIX}${profileId}:${opsDomain}:${monthKey}`;
+const taskCacheKey = (profileId: string, opsWorkspace: OpsWorkspace, monthKey: string) =>
+  `${TASK_BOOTSTRAP_CACHE_PREFIX}${profileId}:${opsWorkspace}:${monthKey}`;
 
 const profileMetaKey = (profileId: string) => `${BOOTSTRAP_PROFILE_META_PREFIX}${profileId}`;
 
-export async function readCurrentOpsDomainFromStorage(): Promise<OpsWorkspace> {
+export async function readCurrentOpsWorkspaceFromStorage(): Promise<OpsWorkspace> {
   try {
-    const raw = String((await AsyncStorage.getItem(OPS_DOMAIN_STORAGE_KEY)) || '').toLowerCase().trim();
+    const raw = String(
+      (await AsyncStorage.getItem(OPS_WORKSPACE_STORAGE_KEY)) ||
+      (await AsyncStorage.getItem(OPS_DOMAIN_STORAGE_KEY)) ||
+      ''
+    ).toLowerCase().trim();
     if (raw === 'engineering' || raw === 'growth' || raw === 'legal') return raw;
   } catch {
     // ignore
   }
   return 'finance';
 }
+
+export const readCurrentOpsDomainFromStorage = readCurrentOpsWorkspaceFromStorage;
 
 export async function monthScopeKeyFromStorage(): Promise<string> {
   const current = currentMonthScope();
@@ -62,9 +69,10 @@ export async function writeOpsBootstrapCaches(payload: OpsBootstrapResponse): Pr
 
   if (payload.task_page) {
     const monthKey = String(payload.month || (await monthScopeKeyFromStorage()));
+    const opsWorkspace = payload.ops_workspace || payload.ops_domain;
     writes.push(
       AsyncStorage.setItem(
-        taskCacheKey(activeProfileId, payload.ops_domain, monthKey),
+        taskCacheKey(activeProfileId, opsWorkspace, monthKey),
         JSON.stringify({ ts: now, data: payload.task_page })
       )
     );

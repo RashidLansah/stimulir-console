@@ -43,7 +43,8 @@ class CapabilityFilters(BaseModel):
 
 class CapabilityScope(BaseModel):
     businessProfileId: Optional[str] = None
-    opsDomain: Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"]
+    opsWorkspace: Optional[Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"]] = None
+    opsDomain: Optional[Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"]] = None
     monthKey: Optional[str] = None
     taskId: Optional[str] = None
     topicId: Optional[str] = None
@@ -51,6 +52,11 @@ class CapabilityScope(BaseModel):
     mode: Literal["chat", "govern"]
     modeContext: Optional[Literal["workspace", "task", "swipe", "list", "board", "setup"]] = None
     filters: CapabilityFilters = Field(default_factory=CapabilityFilters)
+
+    def model_post_init(self, __context: Any) -> None:
+        resolved = self.opsWorkspace or self.opsDomain or "finance_ops"
+        self.opsWorkspace = resolved
+        self.opsDomain = resolved
 
 
 class CapabilityDefinitionOut(BaseModel):
@@ -385,7 +391,9 @@ async def get_onboarding_status(
 @router.get("", response_model=CapabilityListResponse)
 async def list_capabilities(
     request: Request,
-    ops_domain: Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"] = Query(alias="opsDomain"),
+    ops_workspace: Optional[Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"]] = Query(default=None),
+    ops_workspace_camel: Optional[Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"]] = Query(default=None, alias="opsWorkspace"),
+    ops_domain: Optional[Literal["finance_ops", "growth_ops", "engineering_ops", "legal_ops"]] = Query(default=None, alias="opsDomain"),
     business_profile_id: Optional[str] = Query(default=None, alias="businessProfileId"),
     month_key: Optional[str] = Query(default=None, alias="monthKey"),
     task_id: Optional[str] = Query(default=None, alias="taskId"),
@@ -397,9 +405,11 @@ async def list_capabilities(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ) -> CapabilityListResponse:
+    resolved_ops_workspace = ops_workspace or ops_workspace_camel or ops_domain or "finance_ops"
     scope = CapabilityScope(
         businessProfileId=business_profile_id,
-        opsDomain=ops_domain,
+        opsWorkspace=resolved_ops_workspace,
+        opsDomain=resolved_ops_workspace,
         monthKey=month_key,
         taskId=task_id,
         topicId=topic_id,

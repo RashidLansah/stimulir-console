@@ -170,7 +170,7 @@ async def _record_onboarding_side_effects(
     current_user: dict,
     db: AsyncSession,
     source: str,
-    default_ops_domain: Optional[str] = None,
+    default_ops_workspace: Optional[str] = None,
 ) -> tuple[str, bool]:
     metadata = dict(db_profile.metadata_ or {})
     if not _business_onboarding_ready(metadata):
@@ -189,8 +189,9 @@ async def _record_onboarding_side_effects(
     if not str(metadata.get("stimulir_onboarding_completion_source") or "").strip():
         metadata["stimulir_onboarding_completion_source"] = source
         metadata_changed = True
-    if default_ops_domain and not str(metadata.get("stimulir_onboarding_default_ops_domain") or "").strip():
-        metadata["stimulir_onboarding_default_ops_domain"] = default_ops_domain
+    if default_ops_workspace and not str(metadata.get("stimulir_onboarding_default_ops_workspace") or "").strip():
+        metadata["stimulir_onboarding_default_ops_workspace"] = default_ops_workspace
+        metadata["stimulir_onboarding_default_ops_domain"] = default_ops_workspace
         metadata_changed = True
 
     if str(metadata.get("customer_success_onboarded_notified_at") or "").strip():
@@ -220,8 +221,9 @@ async def _record_onboarding_side_effects(
     if notified:
         metadata["customer_success_onboarded_notified_at"] = now_iso
         metadata["customer_success_onboarded_source"] = source
-        if default_ops_domain:
-            metadata["customer_success_onboarded_default_ops_domain"] = default_ops_domain
+        if default_ops_workspace:
+            metadata["customer_success_onboarded_default_ops_workspace"] = default_ops_workspace
+            metadata["customer_success_onboarded_default_ops_domain"] = default_ops_workspace
         metadata_changed = True
 
     if metadata_changed:
@@ -573,6 +575,7 @@ class LearnFromVerificationRequest(BaseModel):
 
 class OnboardingCompleteRequest(BaseModel):
     source: Optional[str] = "chat_first_onboarding"
+    default_ops_workspace: Optional[str] = None
     default_ops_domain: Optional[str] = None
 
 
@@ -777,13 +780,13 @@ async def record_onboarding_complete(
     _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value])
 
     source = str(payload.source or "chat_first_onboarding").strip() or "chat_first_onboarding"
-    default_ops_domain = str(payload.default_ops_domain or "").strip() or None
+    default_ops_workspace = str(payload.default_ops_workspace or payload.default_ops_domain or "").strip() or None
     status, notified = await _record_onboarding_side_effects(
         db_profile,
         current_user=current_user,
         db=db,
         source=source,
-        default_ops_domain=default_ops_domain,
+        default_ops_workspace=default_ops_workspace,
     )
 
     return {

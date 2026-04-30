@@ -1,18 +1,21 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-import type { OpsDomain } from '../lib/ops-domain';
+import type { OpsWorkspace } from '../lib/ops-domain';
 
-const STORAGE_KEY = 'stimulir:selected_ops_domain';
+const STORAGE_KEY = 'stimulir:selected_ops_workspace';
+const LEGACY_STORAGE_KEY = 'stimulir:selected_ops_domain';
 
-type OpsDomainContextValue = {
-  opsDomain: OpsDomain;
-  setOpsDomain: (next: OpsDomain) => Promise<void>;
+type OpsWorkspaceContextValue = {
+  opsWorkspace: OpsWorkspace;
+  opsDomain: OpsWorkspace;
+  setOpsWorkspace: (next: OpsWorkspace) => Promise<void>;
+  setOpsDomain: (next: OpsWorkspace) => Promise<void>;
 };
 
-const OpsDomainContext = createContext<OpsDomainContextValue | null>(null);
+const OpsWorkspaceContext = createContext<OpsWorkspaceContextValue | null>(null);
 
-function normalizeDomain(value: unknown): OpsDomain {
+function normalizeWorkspace(value: unknown): OpsWorkspace {
   const s = String(value || '').toLowerCase().trim();
   if (s === 'engineering') return 'engineering';
   if (s === 'growth') return 'growth';
@@ -21,17 +24,21 @@ function normalizeDomain(value: unknown): OpsDomain {
 }
 
 export function OpsDomainProvider({ children }: { children: React.ReactNode }) {
-  const [opsDomain, setOpsDomainState] = useState<OpsDomain>('finance');
+  return <OpsWorkspaceProvider>{children}</OpsWorkspaceProvider>;
+}
+
+export function OpsWorkspaceProvider({ children }: { children: React.ReactNode }) {
+  const [opsWorkspace, setOpsWorkspaceState] = useState<OpsWorkspace>('finance');
   const runtimeOverrideRef = useRef(false);
 
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        const raw = await AsyncStorage.getItem(STORAGE_KEY);
+        const raw = (await AsyncStorage.getItem(STORAGE_KEY)) || (await AsyncStorage.getItem(LEGACY_STORAGE_KEY));
         if (!mounted || !raw) return;
         if (runtimeOverrideRef.current) return;
-        setOpsDomainState(normalizeDomain(raw));
+        setOpsWorkspaceState(normalizeWorkspace(raw));
       } catch {
         // ignore
       }
@@ -41,23 +48,36 @@ export function OpsDomainProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const setOpsDomain = useCallback(async (next: OpsDomain) => {
-    const normalized = normalizeDomain(next);
+  const setOpsWorkspace = useCallback(async (next: OpsWorkspace) => {
+    const normalized = normalizeWorkspace(next);
     runtimeOverrideRef.current = true;
-    setOpsDomainState(normalized);
+    setOpsWorkspaceState(normalized);
     try {
       await AsyncStorage.setItem(STORAGE_KEY, normalized);
+      await AsyncStorage.setItem(LEGACY_STORAGE_KEY, normalized);
     } catch {
       // ignore
     }
   }, []);
 
-  const value = useMemo<OpsDomainContextValue>(() => ({ opsDomain, setOpsDomain }), [opsDomain, setOpsDomain]);
-  return <OpsDomainContext.Provider value={value}>{children}</OpsDomainContext.Provider>;
+  const value = useMemo<OpsWorkspaceContextValue>(
+    () => ({
+      opsWorkspace,
+      opsDomain: opsWorkspace,
+      setOpsWorkspace,
+      setOpsDomain: setOpsWorkspace,
+    }),
+    [opsWorkspace, setOpsWorkspace]
+  );
+  return <OpsWorkspaceContext.Provider value={value}>{children}</OpsWorkspaceContext.Provider>;
 }
 
 export function useOpsDomain() {
-  const ctx = useContext(OpsDomainContext);
-  if (!ctx) throw new Error('useOpsDomain must be used within <OpsDomainProvider>');
+  return useOpsWorkspace();
+}
+
+export function useOpsWorkspace() {
+  const ctx = useContext(OpsWorkspaceContext);
+  if (!ctx) throw new Error('useOpsWorkspace must be used within <OpsWorkspaceProvider>');
   return ctx;
 }

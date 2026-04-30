@@ -20,7 +20,7 @@ import type { Task } from '../types/api';
 import { fetchTasks, fetchTasksForProfile, updateTaskStatus } from '../lib/api';
 import type { RootStackParamList } from '../navigation/types';
 import { useProfiles } from '../state/profile';
-import { useOpsDomain } from '../state/ops-domain';
+import { useOpsWorkspace } from '../state/ops-domain';
 import { colors, radii, spacing, typography } from '../lib/theme';
 import { fixturesEnabled, getFixtureTasks } from '../lib/parity-fixtures';
 import { Icon, type IconName } from '../components/mobile/Icon';
@@ -135,7 +135,7 @@ function taskMatchesFilter(task: Task, filterStatus: FilterStatus): boolean {
 
 export function TasksScreen() {
   const navigation = useNavigation<Nav>();
-  const { opsDomain } = useOpsDomain();
+  const { opsWorkspace: opsDomain } = useOpsWorkspace();
   const { profiles, selectedProfileId, setSelectedProfileId } = useProfiles();
 
   const [viewMode, setViewMode] = useState<ViewMode>('swipe');
@@ -299,8 +299,8 @@ export function TasksScreen() {
           onApprove={() => swipeTask && mutateTask(swipeTask.id, 'approved')}
           onReject={() => swipeTask && mutateTask(swipeTask.id, 'rejected')}
           onSkip={() => setSwipeIndex((i) => Math.min(i + 1, filteredTasks.length - 1))}
-          onContext={() => swipeTask && navigation.navigate('TaskDetail', { taskId: swipeTask.id, opsDomain, focusAsk: true })}
-          onTap={() => swipeTask && navigation.navigate('TaskDetail', { taskId: swipeTask.id, opsDomain })}
+          onContext={() => swipeTask && navigation.navigate('TaskDetail', { taskId: swipeTask.id, opsWorkspace: opsDomain, opsDomain, focusAsk: true })}
+          onTap={() => swipeTask && navigation.navigate('TaskDetail', { taskId: swipeTask.id, opsWorkspace: opsDomain, opsDomain })}
           refreshing={refreshing}
           onRefresh={onRefresh}
         />
@@ -312,7 +312,7 @@ export function TasksScreen() {
           onToggleSelection={() => { setSelectionMode((v) => !v); setSelectedIds(new Set()); }}
           onSelectAll={() => setSelectedIds(new Set(filteredTasks.map((t) => t.id)))}
           onToggleItem={(id) => setSelectedIds((cur) => { const n = new Set(cur); n.has(id) ? n.delete(id) : n.add(id); return n; })}
-          onPress={(task) => navigation.navigate('TaskDetail', { taskId: task.id, opsDomain })}
+          onPress={(task) => navigation.navigate('TaskDetail', { taskId: task.id, opsWorkspace: opsDomain, opsDomain })}
           refreshing={refreshing}
           onRefresh={onRefresh}
         />
@@ -320,7 +320,7 @@ export function TasksScreen() {
         <BoardView
           columns={boardColumns}
           groups={boardGroups}
-          onPress={(task) => navigation.navigate('TaskDetail', { taskId: task.id, opsDomain })}
+          onPress={(task) => navigation.navigate('TaskDetail', { taskId: task.id, opsWorkspace: opsDomain, opsDomain })}
         />
       )}
 

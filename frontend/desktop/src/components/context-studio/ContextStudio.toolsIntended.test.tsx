@@ -69,6 +69,7 @@ vi.mock('@/lib/auth/auth-context', () => ({
 
 vi.mock('@/lib/business-context', () => ({
   useBusiness: useBusinessMock,
+  publishOpsWorkspaceContext: vi.fn(),
   publishOpsDomainContext: vi.fn(),
 }));
 
@@ -779,10 +780,12 @@ describe('ContextStudio tool pin visibility', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Open tools' }));
 
-    const domainRow = await screen.findByText('Domain');
-    expect(domainRow).toBeTruthy();
+    const workspaceButton = (await screen.findAllByText('Workspace'))
+      .map((row) => row.closest('button'))
+      .find((button) => button?.textContent?.includes('available'));
+    expect(workspaceButton).toBeTruthy();
 
-    fireEvent.click(domainRow.closest('button') as HTMLButtonElement);
+    fireEvent.click(workspaceButton as HTMLButtonElement);
     fireEvent.click(await screen.findByText('Growth'));
 
     await waitFor(() => {
@@ -790,7 +793,7 @@ describe('ContextStudio tool pin visibility', () => {
     });
   });
 
-  it('routes mobile webview domain switches to a fresh inbox chat', async () => {
+  it('routes mobile webview workspace switches to a fresh inbox chat', async () => {
     useBusinessAiAccessMock.mockReturnValue({
       data: null,
       loading: false,
@@ -817,7 +820,11 @@ describe('ContextStudio tool pin visibility', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Open tools' }));
-    fireEvent.click((await screen.findByText('Domain')).closest('button') as HTMLButtonElement);
+    const workspaceButton = (await screen.findAllByText('Workspace'))
+      .map((row) => row.closest('button'))
+      .find((button) => button?.textContent?.includes('available'));
+    expect(workspaceButton).toBeTruthy();
+    fireEvent.click(workspaceButton as HTMLButtonElement);
     fireEvent.click(await screen.findByText('Growth'));
 
     await waitFor(() => {

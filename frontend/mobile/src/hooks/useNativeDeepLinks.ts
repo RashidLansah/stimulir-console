@@ -5,9 +5,9 @@ import * as WebBrowser from 'expo-web-browser';
 
 import type { RootStackParamList } from '../navigation/types';
 import { parseDeepLink } from '../navigation/domain-routing';
-import type { OpsDomain } from '../lib/ops-domain';
+import type { OpsWorkspace } from '../lib/ops-domain';
 
-type SetOpsDomain = (next: OpsDomain) => Promise<void>;
+type SetOpsWorkspace = (next: OpsWorkspace) => Promise<void>;
 
 function isLikelyFileUrl(urlValue: string): boolean {
   const value = String(urlValue || '').trim();
@@ -26,9 +26,9 @@ export function useNativeDeepLinks(params: {
   navigationRef: NavigationContainerRefWithCurrent<RootStackParamList>;
   isAuthenticated: boolean;
   navReady: boolean;
-  setOpsDomain: SetOpsDomain;
+  setOpsWorkspace: SetOpsWorkspace;
 }) {
-  const { navigationRef, isAuthenticated, navReady, setOpsDomain } = params;
+  const { navigationRef, isAuthenticated, navReady, setOpsWorkspace } = params;
   const pendingUrlRef = useRef<string | null>(null);
 
   const routeUrl = useCallback(
@@ -42,64 +42,67 @@ export function useNativeDeepLinks(params: {
         return;
       }
 
-      const toMain = async (screen: 'Home' | 'Inbox' | 'Live' | 'More', domain: OpsDomain) => {
-        await setOpsDomain(domain);
+      const toMain = async (screen: 'Home' | 'Inbox' | 'Live' | 'More', workspace: OpsWorkspace) => {
+        await setOpsWorkspace(workspace);
         if (screen === 'More') {
           navigationRef.navigate('Main', {
             screen: 'More',
-            params: { screen: 'MoreHome', params: { opsDomain: domain } },
+            params: { screen: 'MoreHome', params: { opsWorkspace: workspace, opsDomain: workspace } },
           });
           return;
         }
-        navigationRef.navigate('Main', { screen, params: { opsDomain: domain } });
+        navigationRef.navigate('Main', { screen, params: { opsWorkspace: workspace, opsDomain: workspace } });
       };
 
-      const toFreshInboxChat = async (domain: OpsDomain) => {
-        await toMain('Inbox', domain);
-        navigationRef.navigate('ChatThreadNew', { opsDomain: domain, source: 'inbox' });
+      const toFreshInboxChat = async (workspace: OpsWorkspace) => {
+        await toMain('Inbox', workspace);
+        navigationRef.navigate('ChatThreadNew', { opsWorkspace: workspace, opsDomain: workspace, source: 'inbox' });
       };
 
       if (parsed.kind === 'ops-home') {
-        await toFreshInboxChat(parsed.opsDomain);
+        await toFreshInboxChat(parsed.opsWorkspace);
         return;
       }
       if (parsed.kind === 'ops-inbox') {
-        await toMain('Inbox', parsed.opsDomain);
+        await toMain('Inbox', parsed.opsWorkspace);
         return;
       }
       if (parsed.kind === 'ops-inbox-new') {
-        await toFreshInboxChat(parsed.opsDomain);
+        await toFreshInboxChat(parsed.opsWorkspace);
         return;
       }
       if (parsed.kind === 'ops-inbox-session') {
-        await toMain('Inbox', parsed.opsDomain);
+        await toMain('Inbox', parsed.opsWorkspace);
         navigationRef.navigate('ChatThreadSession', {
-          opsDomain: parsed.opsDomain,
+          opsWorkspace: parsed.opsWorkspace,
+          opsDomain: parsed.opsWorkspace,
           sessionId: parsed.sessionId,
         });
         return;
       }
       if (parsed.kind === 'ops-live') {
-        await toMain('Live', parsed.opsDomain);
+        await toMain('Live', parsed.opsWorkspace);
         return;
       }
       if (parsed.kind === 'ops-more') {
-        await toMain('More', parsed.opsDomain);
+        await toMain('More', parsed.opsWorkspace);
         return;
       }
       if (parsed.kind === 'task') {
-        await setOpsDomain(parsed.opsDomain);
+        await setOpsWorkspace(parsed.opsWorkspace);
         navigationRef.navigate('TaskDetail', {
           taskId: parsed.taskId,
-          opsDomain: parsed.opsDomain,
+          opsWorkspace: parsed.opsWorkspace,
+          opsDomain: parsed.opsWorkspace,
         });
         return;
       }
       if (parsed.kind === 'context') {
-        await setOpsDomain(parsed.opsDomain);
+        await setOpsWorkspace(parsed.opsWorkspace);
         navigationRef.navigate('TaskDetail', {
           taskId: parsed.taskId,
-          opsDomain: parsed.opsDomain,
+          opsWorkspace: parsed.opsWorkspace,
+          opsDomain: parsed.opsWorkspace,
           focusAsk: true,
         });
         return;
@@ -124,7 +127,7 @@ export function useNativeDeepLinks(params: {
         navigationRef.navigate('WebApp', { url: parsed.url });
       }
     },
-    [isAuthenticated, navReady, navigationRef, setOpsDomain]
+    [isAuthenticated, navReady, navigationRef, setOpsWorkspace]
   );
 
   useEffect(() => {

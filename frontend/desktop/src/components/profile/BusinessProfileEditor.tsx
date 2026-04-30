@@ -5642,7 +5642,7 @@ export function BusinessProfileEditor({
                   <div className="rounded-lg border border-border bg-card p-4 space-y-3">
                     <div>
                       <div className="flex items-center gap-2">
-                        <p className="font-medium">Audit Mode by Domain</p>
+                        <p className="font-medium">Audit Mode by Workspace</p>
                         {workspaceAuditFeature?.is_preview ? (
                           <PreviewIndicator responsive className="bg-secondary/50" />
                         ) : null}

@@ -63,7 +63,7 @@ import type {
   GrowthTopic,
   Task,
 } from '../types/api';
-import { useOpsDomain } from '../state/ops-domain';
+import { useOpsWorkspace } from '../state/ops-domain';
 import { useProfiles } from '../state/profile';
 import { colors, radii, spacing, typography } from '../lib/theme';
 import { fixturesEnabled, getFixtureLiveStatus, getFixtureTasks } from '../lib/parity-fixtures';
@@ -652,7 +652,7 @@ function MiniMetric({
 }
 
 export function LiveScreen() {
-  const { opsDomain, setOpsDomain } = useOpsDomain();
+  const { opsWorkspace: opsDomain, setOpsWorkspace } = useOpsWorkspace();
   const { selectedProfileId } = useProfiles();
   const { width } = useWindowDimensions();
   const isCompact = width <= 393;
@@ -749,8 +749,8 @@ export function LiveScreen() {
   useEffect(() => {
     if (aiAccessLoading || !aiAccessData) return;
     if (isWorkspaceAccessible(opsDomain)) return;
-    void setOpsDomain(defaultWorkspace);
-  }, [aiAccessData, aiAccessLoading, defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
+    void setOpsWorkspace(defaultWorkspace);
+  }, [aiAccessData, aiAccessLoading, defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsWorkspace]);
 
   useEffect(() => {
     if (opsDomain !== 'growth') return;

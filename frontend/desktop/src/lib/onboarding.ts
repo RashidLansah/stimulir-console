@@ -1,7 +1,8 @@
 import type { BusinessProfile } from '@/components/profile/BusinessProfileCard';
 import { hasCompletedPlanOnboarding, type SyncedUser } from '@/lib/auth/auth-context';
 
-export type OnboardingOpsDomain = 'finance' | 'engineering' | 'growth' | 'legal';
+export type OnboardingOpsWorkspace = 'finance' | 'engineering' | 'growth' | 'legal';
+export type OnboardingOpsDomain = OnboardingOpsWorkspace;
 
 export type AppAccessPhase =
   | 'needs_details'
@@ -49,12 +50,14 @@ export function hasNonDraftBusinessProfile(profiles: BusinessProfile[]): boolean
   return profiles.some((profile) => !isDraftBusinessProfile(profile));
 }
 
-export function getDefaultOpsDomain(
+export function getDefaultOpsWorkspace(
   user: SyncedUser | null | undefined,
-  fallback: OnboardingOpsDomain = 'finance',
-): OnboardingOpsDomain {
+  fallback: OnboardingOpsWorkspace = 'finance',
+): OnboardingOpsWorkspace {
   const metadata = readUserMetadata(user);
   const stored =
+    readNullableString(metadata.default_ops_workspace) ||
+    readNullableString(metadata.stimulir_default_ops_workspace) ||
     readNullableString(metadata.default_ops_domain) ||
     readNullableString(metadata.stimulir_default_ops_domain);
   if (stored === 'finance' || stored === 'engineering' || stored === 'growth' || stored === 'legal') {
@@ -64,8 +67,16 @@ export function getDefaultOpsDomain(
 }
 
 export function hasExplicitDefaultOpsDomain(user: SyncedUser | null | undefined): boolean {
+  return hasExplicitDefaultOpsWorkspace(user);
+}
+
+export const getDefaultOpsDomain = getDefaultOpsWorkspace;
+
+export function hasExplicitDefaultOpsWorkspace(user: SyncedUser | null | undefined): boolean {
   const metadata = readUserMetadata(user);
   const stored =
+    readNullableString(metadata.default_ops_workspace) ||
+    readNullableString(metadata.stimulir_default_ops_workspace) ||
     readNullableString(metadata.default_ops_domain) ||
     readNullableString(metadata.stimulir_default_ops_domain);
   return stored === 'finance' || stored === 'engineering' || stored === 'growth' || stored === 'legal';

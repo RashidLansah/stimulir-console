@@ -58,7 +58,7 @@ import {
 import { buildGovernCapabilityScope } from '../lib/capabilities';
 import { fixturesEnabled, getFixtureTaskById } from '../lib/parity-fixtures';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '../lib/growth-board-mapper';
-import { useOpsDomain } from '../state/ops-domain';
+import { useOpsWorkspace } from '../state/ops-domain';
 import { useProfiles } from '../state/profile';
 import { MobileActionBar } from '../components/mobile/MobileActionBar';
 import { MobileBottomTabs, type BottomTabKey } from '../components/mobile/MobileBottomTabs';
@@ -1569,15 +1569,15 @@ function executionWorkerSections(task: Task | null, execution: TaskExecutionDeta
 export function TaskDetailScreen() {
   const route = useRoute<R>();
   const navigation = useNavigation<Nav>();
-  const { opsDomain: selectedOpsDomain } = useOpsDomain();
+  const { opsWorkspace: selectedOpsWorkspace } = useOpsWorkspace();
   const { profiles, selectedProfileId } = useProfiles();
   const { width, height } = useWindowDimensions();
 
   const compactUi = width <= 440 || height <= 760;
 
-  const { taskId, opsDomain: routeOpsDomain, focusAsk } = route.params;
+  const { taskId, opsWorkspace: routeOpsWorkspace, opsDomain: routeOpsDomain, focusAsk } = route.params;
   const entity = useMemo(() => parseMobileEntityId(taskId), [taskId]);
-  const activeDomain: OpsDomain = routeOpsDomain || selectedOpsDomain;
+  const activeDomain: OpsDomain = routeOpsWorkspace || routeOpsDomain || selectedOpsWorkspace;
   const activeProfile = useMemo(
     () => profiles.find((profile) => profile.id === selectedProfileId) || null,
     [profiles, selectedProfileId]
@@ -2016,6 +2016,7 @@ export function TaskDetailScreen() {
               key,
               scope: buildGovernCapabilityScope({
                 businessProfileId: task.business_profile_id || null,
+                opsWorkspace: activeDomain,
                 opsDomain: activeDomain,
                 taskId: entity.id,
                 modeContext: 'task',
@@ -2057,6 +2058,7 @@ export function TaskDetailScreen() {
     const prompt = askText.trim();
     setAskText('');
     navigation.navigate('ChatThreadNew', {
+      opsWorkspace: activeDomain,
       opsDomain: activeDomain,
       taskId: task.id,
       prompt: prompt || undefined,
@@ -2068,20 +2070,20 @@ export function TaskDetailScreen() {
   const handleNavigateTab = useCallback(
     (next: BottomTabKey) => {
       if (next === 'home') {
-        navigation.navigate('Main', { screen: 'Home', params: { opsDomain: activeDomain } });
+        navigation.navigate('Main', { screen: 'Home', params: { opsWorkspace: activeDomain, opsDomain: activeDomain } });
         return;
       }
       if (next === 'inbox') {
-        navigation.navigate('Main', { screen: 'Inbox', params: { opsDomain: activeDomain } });
+        navigation.navigate('Main', { screen: 'Inbox', params: { opsWorkspace: activeDomain, opsDomain: activeDomain } });
         return;
       }
       if (next === 'live') {
-        navigation.navigate('Main', { screen: 'Live', params: { opsDomain: activeDomain } });
+        navigation.navigate('Main', { screen: 'Live', params: { opsWorkspace: activeDomain, opsDomain: activeDomain } });
         return;
       }
       navigation.navigate('Main', {
         screen: 'More',
-        params: { screen: 'MoreHome', params: { opsDomain: activeDomain } },
+        params: { screen: 'MoreHome', params: { opsWorkspace: activeDomain, opsDomain: activeDomain } },
       });
     },
     [activeDomain, navigation]

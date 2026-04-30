@@ -5,6 +5,8 @@ import json
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from app.services.ops_domains import resolve_ops_workspace_payload
+
 from .artifact_builder import ArtifactBuildRequest, build_domain_artifact
 from .llm_client import VoiceRuntimeLlmClient
 from .models import (
@@ -257,7 +259,12 @@ class AgentRuntime:
         domain_step = steps.get("domain_preferences") or {}
         domain_status = str(domain_step.get("status") or "pending").strip().lower()
         domain_payload = domain_step.get("payload") if isinstance(domain_step.get("payload"), dict) else {}
-        default_ops_domain = str(domain_payload.get("defaultOpsDomain") or session.ops_domain or "finance").strip().lower()
+        default_ops_domain, _ = resolve_ops_workspace_payload(
+            domain_payload.get("defaultOpsWorkspace"),
+            domain_payload.get("defaultOpsDomain"),
+            session.ops_domain,
+            default="finance",
+        )
         if domain_status != "complete":
             domain_target = self._find_tutor_target(
                 session,

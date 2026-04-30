@@ -1,4 +1,4 @@
-import type { OpsBootstrapResponse, OpsDomain, OpsBootstrapTaskPage } from '@/lib/api/ops-bootstrap';
+import type { OpsBootstrapResponse, OpsWorkspace, OpsBootstrapTaskPage } from '@/lib/api/ops-bootstrap';
 
 const AI_ACCESS_CACHE_PREFIX = 'stimulir_ai_access_cache_v1:';
 const TASK_BOOTSTRAP_CACHE_PREFIX = 'stimulir:ops_tasks_bootstrap:v1:';
@@ -23,12 +23,12 @@ const safeStorageSet = (key: string, value: string): void => {
   }
 };
 
-const taskCacheKey = (profileId: string, opsDomain: OpsDomain, monthKey: string) =>
-  `${TASK_BOOTSTRAP_CACHE_PREFIX}${profileId}:${opsDomain}:${monthKey}`;
+const taskCacheKey = (profileId: string, opsWorkspace: OpsWorkspace, monthKey: string) =>
+  `${TASK_BOOTSTRAP_CACHE_PREFIX}${profileId}:${opsWorkspace}:${monthKey}`;
 
 const profileMetaKey = (profileId: string) => `${BOOTSTRAP_PROFILE_META_PREFIX}${profileId}`;
-const workspaceCacheKey = (profileId: string, opsDomain: OpsDomain, monthKey: string) =>
-  `${DESKTOP_WORKSPACE_CACHE_PREFIX}${profileId}:${opsDomain}:${monthKey}`;
+const workspaceCacheKey = (profileId: string, opsWorkspace: OpsWorkspace, monthKey: string) =>
+  `${DESKTOP_WORKSPACE_CACHE_PREFIX}${profileId}:${opsWorkspace}:${monthKey}`;
 
 export function monthScopeKeyFromStorage(): string {
   const now = new Date();
@@ -62,8 +62,9 @@ export function writeOpsBootstrapCaches(payload: OpsBootstrapResponse): void {
 
   if (payload.task_page) {
     const monthKey = String(payload.month || monthScopeKeyFromStorage());
+    const opsWorkspace = payload.ops_workspace || payload.ops_domain;
     safeStorageSet(
-      taskCacheKey(activeProfileId, payload.ops_domain, monthKey),
+      taskCacheKey(activeProfileId, opsWorkspace, monthKey),
       JSON.stringify({ ts: now, data: payload.task_page })
     );
   }
@@ -71,10 +72,10 @@ export function writeOpsBootstrapCaches(payload: OpsBootstrapResponse): void {
 
 export function readBootstrapTaskPage(
   profileId: string,
-  opsDomain: OpsDomain,
+  opsWorkspace: OpsWorkspace,
   monthKey: string
 ): OpsBootstrapTaskPage | null {
-  const raw = safeStorageGet(taskCacheKey(profileId, opsDomain, monthKey));
+  const raw = safeStorageGet(taskCacheKey(profileId, opsWorkspace, monthKey));
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as { ts?: number; data?: OpsBootstrapTaskPage };
@@ -96,13 +97,13 @@ export function isBootstrapFreshForProfile(profileId: string): boolean {
 
 export function writeDesktopWorkspaceTasks(
   profileId: string,
-  opsDomain: OpsDomain,
+  opsWorkspace: OpsWorkspace,
   monthKey: string,
   tasks: unknown[]
 ): void {
   if (!profileId) return;
   safeStorageSet(
-    workspaceCacheKey(profileId, opsDomain, monthKey),
+    workspaceCacheKey(profileId, opsWorkspace, monthKey),
     JSON.stringify({
       ts: Date.now(),
       data: Array.isArray(tasks) ? tasks.slice(0, 120) : [],
@@ -112,10 +113,10 @@ export function writeDesktopWorkspaceTasks(
 
 export function readDesktopWorkspaceTasks<T = unknown>(
   profileId: string,
-  opsDomain: OpsDomain,
+  opsWorkspace: OpsWorkspace,
   monthKey: string
 ): T[] | null {
-  const raw = safeStorageGet(workspaceCacheKey(profileId, opsDomain, monthKey));
+  const raw = safeStorageGet(workspaceCacheKey(profileId, opsWorkspace, monthKey));
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as { ts?: number; data?: T[] };

@@ -1,6 +1,6 @@
-import type { OpsDomain } from '../lib/ops-domain';
+import type { OpsDomain, OpsWorkspace } from '../lib/ops-domain';
 
-export function normalizeOpsDomain(value: unknown): OpsDomain {
+export function normalizeOpsWorkspace(value: unknown): OpsWorkspace {
   const s = String(value || '').toLowerCase().trim();
   if (s === 'engineering') return 'engineering';
   if (s === 'growth') return 'growth';
@@ -8,22 +8,26 @@ export function normalizeOpsDomain(value: unknown): OpsDomain {
   return 'finance';
 }
 
-export function toDomainTag(domain: OpsDomain): 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops' {
-  if (domain === 'engineering') return 'engineering_ops';
-  if (domain === 'growth') return 'growth_ops';
-  if (domain === 'legal') return 'legal_ops';
+export const normalizeOpsDomain = normalizeOpsWorkspace;
+
+export function toWorkspaceTag(opsWorkspace: OpsWorkspace): 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops' {
+  if (opsWorkspace === 'engineering') return 'engineering_ops';
+  if (opsWorkspace === 'growth') return 'growth_ops';
+  if (opsWorkspace === 'legal') return 'legal_ops';
   return 'finance_ops';
 }
 
+export const toDomainTag = toWorkspaceTag;
+
 export type ParsedDeepLink =
-  | { kind: 'ops-home'; opsDomain: OpsDomain }
-  | { kind: 'ops-inbox'; opsDomain: OpsDomain }
-  | { kind: 'ops-inbox-new'; opsDomain: OpsDomain }
-  | { kind: 'ops-inbox-session'; opsDomain: OpsDomain; sessionId: string }
-  | { kind: 'ops-live'; opsDomain: OpsDomain }
-  | { kind: 'ops-more'; opsDomain: OpsDomain }
-  | { kind: 'task'; taskId: string; opsDomain: OpsDomain }
-  | { kind: 'context'; taskId: string; opsDomain: OpsDomain }
+  | { kind: 'ops-home'; opsWorkspace: OpsWorkspace; opsDomain: OpsDomain }
+  | { kind: 'ops-inbox'; opsWorkspace: OpsWorkspace; opsDomain: OpsDomain }
+  | { kind: 'ops-inbox-new'; opsWorkspace: OpsWorkspace; opsDomain: OpsDomain }
+  | { kind: 'ops-inbox-session'; opsWorkspace: OpsWorkspace; opsDomain: OpsDomain; sessionId: string }
+  | { kind: 'ops-live'; opsWorkspace: OpsWorkspace; opsDomain: OpsDomain }
+  | { kind: 'ops-more'; opsWorkspace: OpsWorkspace; opsDomain: OpsDomain }
+  | { kind: 'task'; taskId: string; opsWorkspace: OpsWorkspace; opsDomain: OpsDomain }
+  | { kind: 'context'; taskId: string; opsWorkspace: OpsWorkspace; opsDomain: OpsDomain }
   | { kind: 'managed-auth'; url: string; requestId?: string }
   | { kind: 'managed-auth-complete'; requestId?: string }
   | { kind: 'webapp'; url: string };
@@ -43,24 +47,24 @@ function parseMobilePathToDeepLink(path: string, search: string): ParsedDeepLink
 
   const domain = normalizeOpsDomain(parts[1] || 'finance');
   const section = parts[2] || '';
-  if (!section) return { kind: 'ops-home', opsDomain: domain };
-  if (section === 'inbox' && !parts[3]) return { kind: 'ops-inbox', opsDomain: domain };
-  if (section === 'inbox' && parts[3] === 'new') return { kind: 'ops-inbox-new', opsDomain: domain };
+  if (!section) return { kind: 'ops-home', opsWorkspace: domain, opsDomain: domain };
+  if (section === 'inbox' && !parts[3]) return { kind: 'ops-inbox', opsWorkspace: domain, opsDomain: domain };
+  if (section === 'inbox' && parts[3] === 'new') return { kind: 'ops-inbox-new', opsWorkspace: domain, opsDomain: domain };
   if (section === 'inbox' && parts[3]) {
-    return { kind: 'ops-inbox-session', opsDomain: domain, sessionId: decodeURIComponent(parts[3]) };
+    return { kind: 'ops-inbox-session', opsWorkspace: domain, opsDomain: domain, sessionId: decodeURIComponent(parts[3]) };
   }
-  if (section === 'live') return { kind: 'ops-live', opsDomain: domain };
-  if (section === 'more') return { kind: 'ops-more', opsDomain: domain };
+  if (section === 'live') return { kind: 'ops-live', opsWorkspace: domain, opsDomain: domain };
+  if (section === 'more') return { kind: 'ops-more', opsWorkspace: domain, opsDomain: domain };
   if (section === 'task' && parts[3]) {
     const q = new URLSearchParams(search.replace(/^\?/, ''));
     const taskId = decodeURIComponent(parts[3]);
-    if (q.get('ask') === '1') return { kind: 'context', taskId, opsDomain: domain };
-    return { kind: 'task', taskId, opsDomain: domain };
+    if (q.get('ask') === '1') return { kind: 'context', taskId, opsWorkspace: domain, opsDomain: domain };
+    return { kind: 'task', taskId, opsWorkspace: domain, opsDomain: domain };
   }
   if (section === 'context' && parts[3]) {
-    return { kind: 'context', taskId: decodeURIComponent(parts[3]), opsDomain: domain };
+    return { kind: 'context', taskId: decodeURIComponent(parts[3]), opsWorkspace: domain, opsDomain: domain };
   }
-  return { kind: 'ops-home', opsDomain: domain };
+  return { kind: 'ops-home', opsWorkspace: domain, opsDomain: domain };
 }
 
 export function parseServerDeepLinkPath(path: string): ParsedDeepLink | null {
@@ -99,31 +103,38 @@ export function parseDeepLink(url: string): ParsedDeepLink | null {
     if (parts[0] === 'ops') {
       const domain = normalizeOpsDomain(parts[1] || 'finance');
       const second = parts[2] || '';
-      if (!second) return { kind: 'ops-home', opsDomain: domain };
-      if (second === 'inbox' && !parts[3]) return { kind: 'ops-inbox', opsDomain: domain };
-      if (second === 'inbox' && parts[3] === 'new') return { kind: 'ops-inbox-new', opsDomain: domain };
+      if (!second) return { kind: 'ops-home', opsWorkspace: domain, opsDomain: domain };
+      if (second === 'inbox' && !parts[3]) return { kind: 'ops-inbox', opsWorkspace: domain, opsDomain: domain };
+      if (second === 'inbox' && parts[3] === 'new') return { kind: 'ops-inbox-new', opsWorkspace: domain, opsDomain: domain };
       if (second === 'inbox' && parts[3]) {
-        return { kind: 'ops-inbox-session', opsDomain: domain, sessionId: decodeURIComponent(parts[3]) };
+        return { kind: 'ops-inbox-session', opsWorkspace: domain, opsDomain: domain, sessionId: decodeURIComponent(parts[3]) };
       }
-      if (second === 'live') return { kind: 'ops-live', opsDomain: domain };
-      if (second === 'more') return { kind: 'ops-more', opsDomain: domain };
+      if (second === 'live') return { kind: 'ops-live', opsWorkspace: domain, opsDomain: domain };
+      if (second === 'more') return { kind: 'ops-more', opsWorkspace: domain, opsDomain: domain };
       if (second === 'task' && parts[3]) {
-        return { kind: 'task', taskId: decodeURIComponent(parts[3]), opsDomain: domain };
+        return { kind: 'task', taskId: decodeURIComponent(parts[3]), opsWorkspace: domain, opsDomain: domain };
       }
       if (second === 'context' && parts[3]) {
-        return { kind: 'context', taskId: decodeURIComponent(parts[3]), opsDomain: domain };
+        return { kind: 'context', taskId: decodeURIComponent(parts[3]), opsWorkspace: domain, opsDomain: domain };
       }
-      return { kind: 'ops-home', opsDomain: domain };
+      return { kind: 'ops-home', opsWorkspace: domain, opsDomain: domain };
     }
 
+    const searchWorkspace = () =>
+      u.searchParams.get('workspace') ||
+      u.searchParams.get('ops_workspace') ||
+      u.searchParams.get('opsWorkspace') ||
+      u.searchParams.get('domain') ||
+      'finance';
+
     if (parts[0] === 'task' && parts[1]) {
-      const domain = normalizeOpsDomain(u.searchParams.get('domain') || 'finance');
-      return { kind: 'task', taskId: decodeURIComponent(parts[1]), opsDomain: domain };
+      const workspace = normalizeOpsWorkspace(searchWorkspace());
+      return { kind: 'task', taskId: decodeURIComponent(parts[1]), opsWorkspace: workspace, opsDomain: workspace };
     }
 
     if (parts[0] === 'context' && parts[1]) {
-      const domain = normalizeOpsDomain(u.searchParams.get('domain') || 'finance');
-      return { kind: 'context', taskId: decodeURIComponent(parts[1]), opsDomain: domain };
+      const workspace = normalizeOpsWorkspace(searchWorkspace());
+      return { kind: 'context', taskId: decodeURIComponent(parts[1]), opsWorkspace: workspace, opsDomain: workspace };
     }
 
     if (parts[0] === 'webapp') {

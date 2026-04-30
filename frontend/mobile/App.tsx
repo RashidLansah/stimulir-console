@@ -12,7 +12,7 @@ import { AuthProvider, useAuth } from './src/state/auth';
 import { ProfileProvider } from './src/state/profile';
 import { RootNavigator } from './src/navigation/RootNavigator';
 import { usePushDeepLinks } from './src/hooks/usePushDeepLinks';
-import { OpsDomainProvider, useOpsDomain } from './src/state/ops-domain';
+import { OpsWorkspaceProvider, useOpsWorkspace } from './src/state/ops-domain';
 import { MonthScopeProvider } from './src/state/month-scope';
 import type { RootStackParamList } from './src/navigation/types';
 import { useNativeDeepLinks } from './src/hooks/useNativeDeepLinks';
@@ -49,11 +49,11 @@ export default function App() {
       >
         <AuthProvider>
           <ProfileProvider>
-            <OpsDomainProvider>
+            <OpsWorkspaceProvider>
               <MonthScopeProvider>
                 <NavigationRoot />
               </MonthScopeProvider>
-            </OpsDomainProvider>
+            </OpsWorkspaceProvider>
           </ProfileProvider>
         </AuthProvider>
       </PersistQueryClientProvider>
@@ -63,7 +63,7 @@ export default function App() {
 
 function NavigationRoot() {
   const { ready, isAuthenticated } = useAuth();
-  const { setOpsDomain } = useOpsDomain();
+  const { setOpsWorkspace } = useOpsWorkspace();
   const navigationRef = useNavigationContainerRef<RootStackParamList>();
   const [navReady, setNavReady] = React.useState(false);
   const [navStateReady, setNavStateReady] = React.useState(false);
@@ -74,7 +74,7 @@ function NavigationRoot() {
     navigationRef,
     isAuthenticated,
     navReady,
-    setOpsDomain,
+    setOpsWorkspace,
   });
 
   React.useEffect(() => {

@@ -61,6 +61,7 @@ OpsDomainKey = Literal["finance", "engineering", "growth", "legal"]
 
 
 class OpsBootstrapOut(BaseModel):
+    ops_workspace: OpsDomainKey
     ops_domain: OpsDomainKey
     month: Optional[str] = None
     fetched_at: datetime
@@ -87,6 +88,7 @@ class OpsHomeSnapshotPreviewOut(BaseModel):
 
 
 class OpsHomeSnapshotOut(BaseModel):
+    ops_workspace: OpsDomainKey
     ops_domain: OpsDomainKey
     business_profile_id: UUID
     business_name: Optional[str] = None
@@ -150,9 +152,13 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
             "prompt": "Build a revenue dashboard for this month and highlight the main drivers.",
         },
         {
-            "key": "outstanding-items",
-            "label": "Outstanding items",
-            "prompt": "Show the outstanding items for this month and tell me what needs attention first.",
+            "key": "financial-model",
+            "label": "Financial model",
+            "prompt": (
+                "Build an editable Stimulir financial model workbook for a 24-month GBP projection with sheets for "
+                "Intro, Settings, Assumptions, Dashboard, Revenue, COGS, Payroll, OpEx, CAPEX, FS-Month, FS-Annual, "
+                "Scenario Comparison, and Checks. Ask how to seed the model before generating, then collect any missing assumptions."
+            ),
         },
         {
             "key": "missing-business-receipts",
@@ -349,7 +355,7 @@ def _build_empty_state_prompts(
             None,
         )
 
-    prompt_defs = defaults[:7]
+    prompt_defs = defaults[:9]
     if active_profile and _profile_is_setup_draft(active_profile):
         prompt_defs = [
             {
@@ -366,10 +372,10 @@ def _build_empty_state_prompts(
         ]
     elif active_profile and not _profile_has_active_integrations(active_profile):
         onboarding = ONBOARDING_EMPTY_STATE_PROMPTS.get(ops_domain, ONBOARDING_EMPTY_STATE_PROMPTS["finance"])
-        prompt_defs = [onboarding, *defaults[:6]]
+        prompt_defs = [onboarding, *defaults[:8]]
 
     prompts: List[OpsEmptyStatePromptOut] = []
-    for item in prompt_defs[:7]:
+    for item in prompt_defs[:9]:
         prompts.append(
             OpsEmptyStatePromptOut(
                 key=str(item.get("key") or "").strip() or "suggested-prompt",
@@ -386,6 +392,7 @@ def _build_empty_state_prompts(
 async def get_ops_bootstrap(
     request: Request,
     ops_domain: OpsDomainKey = "finance",
+    ops_workspace: Optional[OpsDomainKey] = None,
     month: Optional[str] = None,
     business_profile_id: Optional[UUID] = None,
     x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
@@ -403,6 +410,7 @@ async def get_ops_bootstrap(
     - AI access for active profile,
     - first page of tasks for active profile.
     """
+    resolved_ops_workspace: OpsDomainKey = ops_workspace or ops_domain
     has_requested_scope = _has_requested_business_scope(
         request,
         x_business_profile_id,
@@ -459,14 +467,15 @@ async def get_ops_bootstrap(
     next_skip = (skip + returned) if has_more else None
 
     return OpsBootstrapOut(
-        ops_domain=ops_domain,
+        ops_workspace=resolved_ops_workspace,
+        ops_domain=resolved_ops_workspace,
         month=month,
         fetched_at=datetime.utcnow(),
         profiles=profiles,
         active_profile_id=active_profile_id,
         ai_access=ai_access,
         empty_state_prompts=_build_empty_state_prompts(
-            ops_domain=ops_domain,
+            ops_domain=resolved_ops_workspace,
             profiles=profiles,
             active_profile_id=active_profile_id,
         ),
@@ -486,12 +495,14 @@ async def get_ops_bootstrap(
 async def get_ops_home_snapshot(
     request: Request,
     ops_domain: OpsDomainKey = "finance",
+    ops_workspace: Optional[OpsDomainKey] = None,
     month: Optional[str] = None,
     business_profile_id: UUID = Query(...),
     x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
+    resolved_ops_workspace: OpsDomainKey = ops_workspace or ops_domain
     scope = await resolve_authorized_business_scope(
         db=db,
         current_user=current_user,
@@ -505,7 +516,7 @@ async def get_ops_home_snapshot(
     resolved_business_profile_id = scope.business_profile_id
     profile = scope.profile
 
-    if ops_domain == "growth":
+    if resolved_ops_workspace == "growth":
         signal_result = await db.execute(
             select(func.count(DemandSignal.id)).where(
                 DemandSignal.business_profile_id == resolved_business_profile_id,
@@ -551,7 +562,8 @@ async def get_ops_home_snapshot(
         headline_label = "Pipeline items"
         headline_value = sum(bucket.count for bucket in buckets)
         return OpsHomeSnapshotOut(
-            ops_domain=ops_domain,
+            ops_workspace=resolved_ops_workspace,
+            ops_domain=resolved_ops_workspace,
             business_profile_id=resolved_business_profile_id,
             business_name=profile.name,
             month=month,
@@ -599,7 +611,8 @@ async def get_ops_home_snapshot(
         )
 
     return OpsHomeSnapshotOut(
-        ops_domain=ops_domain,
+        ops_workspace=resolved_ops_workspace,
+        ops_domain=resolved_ops_workspace,
         business_profile_id=resolved_business_profile_id,
         business_name=profile.name,
         month=month,

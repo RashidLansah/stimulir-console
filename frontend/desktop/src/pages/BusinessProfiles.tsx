@@ -112,7 +112,9 @@ export function BusinessProfiles() {
       availableWorkspaceDomains.length > 0 ? availableWorkspaceDomains : ['finance'];
     let ops: 'finance' | 'engineering' | 'growth' | 'legal' = defaultWorkspace;
     try {
-      const last = localStorage.getItem('stimulir_last_ops_domain');
+      const last =
+        localStorage.getItem('stimulir_last_ops_workspace') ||
+        localStorage.getItem('stimulir_last_ops_domain');
       const lastDomain =
         last === 'finance' || last === 'engineering' || last === 'growth' || last === 'legal'
           ? (last as 'finance' | 'engineering' | 'growth' | 'legal')
@@ -760,9 +762,9 @@ export function BusinessProfiles() {
                       >
                         <ProfileOverviewRow
                           icon={<Workflow className="h-4 w-4" />}
-                          label="Enabled domains"
+                          label="Enabled workspaces"
                           value={selectedWorkspaceLabels.join(', ')}
-                          meta={pluralize(selectedWorkspaceLabels.length, 'domain')}
+                          meta={pluralize(selectedWorkspaceLabels.length, 'workspace')}
                           tone="default"
                         />
                         <ProfileOverviewRow
@@ -918,7 +920,7 @@ export function BusinessProfiles() {
                               <div className="flex items-center justify-between">
                                 <div>
                                   <p className="text-sm font-medium">{req.needs_reauth ? 'Needs reauth' : 'Pending context'}</p>
-                                  <p className="text-xs text-muted-foreground">Domains: {req.domains.join(', ')}</p>
+                                  <p className="text-xs text-muted-foreground">Workspaces: {req.domains.join(', ')}</p>
                                 </div>
                                 <button
                                   onClick={() => handleMarkReauth(req.id)}
