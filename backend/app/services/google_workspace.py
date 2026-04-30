@@ -38,15 +38,9 @@ GOOGLE_WORKSPACE_REQUIRED_SCOPES: tuple[str, ...] = (
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.send",
     "https://www.googleapis.com/auth/calendar.events",
-    "https://www.googleapis.com/auth/calendar.events.readonly",
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/spreadsheets.readonly",
-    "https://www.googleapis.com/auth/documents",
-    "https://www.googleapis.com/auth/documents.readonly",
-)
-GOOGLE_WORKSPACE_DOC_EXPORT_SCOPES: tuple[str, ...] = (
     "https://www.googleapis.com/auth/drive.file",
 )
+GOOGLE_WORKSPACE_DOC_EXPORT_SCOPES: tuple[str, ...] = ()
 GOOGLE_SCOPE_IMPLICATIONS: dict[str, tuple[str, ...]] = {
     "https://www.googleapis.com/auth/gmail.readonly": (
         "https://mail.google.com/",
@@ -56,16 +50,6 @@ GOOGLE_SCOPE_IMPLICATIONS: dict[str, tuple[str, ...]] = {
     ),
     "https://www.googleapis.com/auth/calendar.events": (
         "https://www.googleapis.com/auth/calendar",
-    ),
-    "https://www.googleapis.com/auth/calendar.events.readonly": (
-        "https://www.googleapis.com/auth/calendar",
-        "https://www.googleapis.com/auth/calendar.events",
-    ),
-    "https://www.googleapis.com/auth/spreadsheets.readonly": (
-        "https://www.googleapis.com/auth/spreadsheets",
-    ),
-    "https://www.googleapis.com/auth/documents.readonly": (
-        "https://www.googleapis.com/auth/documents",
     ),
     "https://www.googleapis.com/auth/drive.file": (
         "https://www.googleapis.com/auth/drive",
