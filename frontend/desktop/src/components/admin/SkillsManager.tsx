@@ -253,10 +253,10 @@ export function SkillsManager() {
           <div>
             <div className="flex items-center gap-2 text-sm font-medium text-foreground">
               <Filter className="h-4 w-4 text-muted-foreground" />
-              Domain filter
+              Workspace filter
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              Showing {filteredSkills.length} of {skills.length} skills across {domainOptions.length} domains.
+              Showing {filteredSkills.length} of {skills.length} skills across {domainOptions.length} workspaces.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">

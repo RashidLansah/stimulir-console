@@ -106,9 +106,10 @@ describe('business context', () => {
     const listener = vi.fn();
     window.addEventListener(OPS_DOMAIN_CONTEXT_EVENT, listener);
 
-    publishOpsDomainContext('growth', { basePath: '/ops/growth' });
+	  publishOpsDomainContext('growth', { basePath: '/ops/growth' });
 
-    expect(window.localStorage.getItem('stimulir_last_ops_domain')).toBe('growth');
+	  expect(window.localStorage.getItem('stimulir_last_ops_workspace')).toBe('growth');
+	  expect(window.localStorage.getItem('stimulir_last_ops_domain')).toBe('growth');
     expect(window.localStorage.getItem('stimulir_last_ops_base')).toBe('/ops/growth');
     expect(listener).toHaveBeenCalledTimes(1);
 

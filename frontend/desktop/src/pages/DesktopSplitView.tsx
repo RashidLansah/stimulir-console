@@ -717,6 +717,7 @@ const getFilterStatus = (task: Task, opsDomain: OpsDomain): string => {
 };
 
 interface DesktopSplitViewProps {
+  opsWorkspace?: OpsDomain;
   opsDomain?: OpsDomain;
 }
 
@@ -823,7 +824,8 @@ function writeDesktopUiState(key: string, value: PersistedDesktopUiState): void 
   }
 }
 
-export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProps) {
+export function DesktopSplitView({ opsWorkspace, opsDomain: legacyOpsDomain }: DesktopSplitViewProps) {
+  const opsDomain = opsWorkspace || legacyOpsDomain || 'finance';
   const location = useLocation();
   const navigate = useNavigate();
   const [tasks, setTasks] = useState<Task[]>([]);

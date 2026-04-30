@@ -18,7 +18,7 @@ import type { RootStackParamList } from '../navigation/types';
 import type { NotificationItem } from '../types/api';
 import { fetchNotifications, markNotificationRead, openNotification } from '../lib/api';
 import { deleteLocalChatSession, listLocalChatSessions, type LocalChatSession } from '../lib/chat-history';
-import { useOpsDomain } from '../state/ops-domain';
+import { useOpsWorkspace } from '../state/ops-domain';
 import { useProfiles } from '../state/profile';
 import { monthScopeKey, useMonthScope } from '../state/month-scope';
 import { MobileSegmentedControl } from '../components/mobile/MobileSegmentedControl';
@@ -57,7 +57,7 @@ function formatRelative(dateString: string): string {
 
 export function InboxScreen() {
   const navigation = useNavigation<Nav>();
-  const { opsDomain } = useOpsDomain();
+  const { opsWorkspace: opsDomain } = useOpsWorkspace();
   const { selectedProfileId } = useProfiles();
   const { monthScope } = useMonthScope();
   const { width: screenWidth } = useWindowDimensions();
@@ -141,7 +141,7 @@ export function InboxScreen() {
         </View>
         <TouchableOpacity
           style={[styles.newButton, compactUi && styles.newButtonCompact]}
-          onPress={() => navigation.navigate('ChatThreadNew', { opsDomain, source: 'inbox' })}
+          onPress={() => navigation.navigate('ChatThreadNew', { opsWorkspace: opsDomain, opsDomain, source: 'inbox' })}
         >
           <Text style={styles.newButtonPlus}>+</Text>
           <Text style={styles.newButtonText} numberOfLines={1}>
@@ -192,6 +192,7 @@ export function InboxScreen() {
               <TouchableOpacity
                 onPress={() =>
                   navigation.navigate('ChatThreadSession', {
+                    opsWorkspace: opsDomain,
                     opsDomain,
                     sessionId: item.id,
                     source: 'inbox',
@@ -250,26 +251,28 @@ export function InboxScreen() {
                   if (fixturesEnabled) {
                     const taskId = item.task_id || null;
                     if (taskId) {
-                      navigation.navigate('TaskDetail', { taskId, opsDomain });
+                      navigation.navigate('TaskDetail', { taskId, opsWorkspace: opsDomain, opsDomain });
                     }
                     return;
                   }
                   const res = await openNotification(item.id);
                   const parsed = parseServerDeepLinkPath(res.deep_link_path);
                   if (parsed?.kind === 'task') {
-                    navigation.navigate('TaskDetail', {
-                      taskId: parsed.taskId,
-                      opsDomain: parsed.opsDomain,
-                    });
-                  } else if (parsed?.kind === 'context') {
-                    navigation.navigate('TaskDetail', {
-                      taskId: parsed.taskId,
-                      opsDomain: parsed.opsDomain,
-                      focusAsk: true,
-                    });
-                  } else if (item.task_id) {
-                    navigation.navigate('TaskDetail', { taskId: item.task_id, opsDomain });
-                  }
+	                    navigation.navigate('TaskDetail', {
+	                      taskId: parsed.taskId,
+	                      opsWorkspace: parsed.opsWorkspace,
+	                      opsDomain: parsed.opsWorkspace,
+	                    });
+	                  } else if (parsed?.kind === 'context') {
+	                    navigation.navigate('TaskDetail', {
+	                      taskId: parsed.taskId,
+	                      opsWorkspace: parsed.opsWorkspace,
+	                      opsDomain: parsed.opsWorkspace,
+	                      focusAsk: true,
+	                    });
+	                  } else if (item.task_id) {
+	                    navigation.navigate('TaskDetail', { taskId: item.task_id, opsWorkspace: opsDomain, opsDomain });
+	                  }
                 } catch {
                   // ignore
                 } finally {

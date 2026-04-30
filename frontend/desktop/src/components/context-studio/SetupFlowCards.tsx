@@ -13,13 +13,13 @@ import { getActiveProfileIntegrations, type BusinessProfile } from '@/components
 import { useBusiness } from '@/lib/business-context';
 import { hasCompletedPlanOnboarding, useAuth } from '@/lib/auth/auth-context';
 import {
-  getDefaultOpsDomain,
+  getDefaultOpsWorkspace,
   getOnboardingGoal,
   hasCompletedSetupCheckpoint,
   hasCompletedFreeTierBootstrap,
-  hasExplicitDefaultOpsDomain,
+  hasExplicitDefaultOpsWorkspace,
   isDraftBusinessProfile,
-  type OnboardingOpsDomain,
+  type OnboardingOpsWorkspace,
   type SetupStepDescriptor,
 } from '@/lib/onboarding';
 import { SETUP_TUTOR_TARGET_IDS } from '@/lib/onboarding-tutor';
@@ -39,7 +39,8 @@ import apiClient from '@/lib/api/client';
 export type SetupFlowState = {
   status: 'draft' | 'ready';
   checklist: SetupStepDescriptor[];
-  defaultOpsDomain: OnboardingOpsDomain;
+  defaultOpsWorkspace: OnboardingOpsWorkspace;
+  defaultOpsDomain: OnboardingOpsWorkspace;
   sessionId?: string;
 };
 
@@ -143,7 +144,7 @@ export function SetupFlowCards({
 }: {
   sessionId?: string;
   onStateChange?: (state: SetupFlowState) => void;
-  onEnterWorkspace: (domain: OnboardingOpsDomain) => Promise<void> | void;
+  onEnterWorkspace: (workspace: OnboardingOpsWorkspace) => Promise<void> | void;
   onExtAppCards?: (cards: RuntimeExtAppCard[]) => void;
   onSuggestedPrompt?: (prompt: string) => void;
 }) {
@@ -161,7 +162,7 @@ export function SetupFlowCards({
   const [products, setProducts] = useState<BillingProduct[]>([]);
   const [customerSnapshot, setCustomerSnapshot] = useState<BillingCustomerResponse | null>(null);
   const [actingPlanId, setActingPlanId] = useState<string | null>(null);
-  const [defaultDomain, setDefaultDomain] = useState<OnboardingOpsDomain>(() => getDefaultOpsDomain(user));
+  const [defaultDomain, setDefaultDomain] = useState<OnboardingOpsWorkspace>(() => getDefaultOpsWorkspace(user));
   const [savingDomain, setSavingDomain] = useState(false);
   const [enteringWorkspace, setEnteringWorkspace] = useState(false);
   const [connectingProvider, setConnectingProvider] = useState<'attio' | 'stripe' | null>(null);
@@ -175,7 +176,7 @@ export function SetupFlowCards({
   const planSelected = Boolean(user && (hasCompletedPlanOnboarding(user) || hasCompletedFreeTierBootstrap(user) || !user.signup_requested_at));
   const onboardingGoal = goal || getOnboardingGoal(user) || '';
   const goalSelected = Boolean(onboardingGoal);
-  const explicitDefaultDomain = hasExplicitDefaultOpsDomain(user);
+  const explicitDefaultDomain = hasExplicitDefaultOpsWorkspace(user);
   const activeCorePlanId = useMemo(
     () => getActiveCorePlanId(customerSnapshot?.customer || null),
     [customerSnapshot?.customer],
@@ -192,6 +193,7 @@ export function SetupFlowCards({
   const setupCapabilityScope = useMemo(
     () => ({
       businessProfileId: profile?.id || undefined,
+      opsWorkspace: toCapabilityOpsDomain(defaultDomain),
       opsDomain: toCapabilityOpsDomain(defaultDomain),
       sessionId,
       mode: 'chat' as const,
@@ -209,7 +211,7 @@ export function SetupFlowCards({
   }, [onExtAppCards, setupCapabilityScope]);
 
   useEffect(() => {
-    setDefaultDomain(getDefaultOpsDomain(user));
+    setDefaultDomain(getDefaultOpsWorkspace(user));
   }, [user]);
 
   useEffect(() => {
@@ -463,6 +465,7 @@ export function SetupFlowCards({
         status: explicitDefaultDomain ? 'complete' : savingDomain ? 'in_progress' : 'pending',
         resumeToken: `${sessionId || 'setup'}:domain_preferences`,
         payload: {
+          defaultOpsWorkspace: defaultDomain,
           defaultOpsDomain: defaultDomain,
         },
         requiresConfirmation: true,
@@ -480,6 +483,7 @@ export function SetupFlowCards({
         resumeToken: `${sessionId || 'setup'}:enter_workspace`,
         payload: {
           sessionId,
+          defaultOpsWorkspace: defaultDomain,
           defaultOpsDomain: defaultDomain,
         },
         requiresConfirmation: true,
@@ -509,6 +513,7 @@ export function SetupFlowCards({
     onStateChange?.({
       status: setupReady ? 'ready' : 'draft',
       checklist,
+      defaultOpsWorkspace: defaultDomain,
       defaultOpsDomain: defaultDomain,
       sessionId,
     });
@@ -518,18 +523,21 @@ export function SetupFlowCards({
     setSavingDomain(true);
     try {
       const response = await capabilitiesApi.execute({
-        key: 'set_default_ops_domain',
+        key: 'set_default_ops_workspace',
         scope: setupCapabilityScope,
-        args: { defaultOpsDomain: defaultDomain },
+        args: { defaultOpsWorkspace: defaultDomain, defaultOpsDomain: defaultDomain },
         confirmed: true,
       });
       emitExtAppCards(response);
       await updateUserMetadata({
+        default_ops_workspace: defaultDomain,
+        stimulir_default_ops_workspace: defaultDomain,
         default_ops_domain: defaultDomain,
         stimulir_default_ops_domain: defaultDomain,
         stimulir_onboarding_stage: 'default_workspace_selected',
       });
       try {
+        localStorage.setItem('stimulir_last_ops_workspace', defaultDomain);
         localStorage.setItem('stimulir_last_ops_domain', defaultDomain);
       } catch {
         // ignore
@@ -715,6 +723,8 @@ export function SetupFlowCards({
     setEnteringWorkspace(true);
     try {
       await updateUserMetadata({
+        default_ops_workspace: defaultDomain,
+        stimulir_default_ops_workspace: defaultDomain,
         default_ops_domain: defaultDomain,
         stimulir_default_ops_domain: defaultDomain,
         stimulir_setup_completed_at: new Date().toISOString(),
@@ -726,6 +736,7 @@ export function SetupFlowCards({
         try {
           await apiClient.post(`/api/v1/business-profiles/${profile.id}/onboarding-complete`, {
             source: 'chat_first_onboarding',
+            default_ops_workspace: defaultDomain,
             default_ops_domain: defaultDomain,
           });
         } catch (error) {
@@ -928,7 +939,7 @@ export function SetupFlowCards({
 
           <StepShell
             title="Choose your default workspace"
-            description="This becomes the default Chat Agent domain after setup. You can still switch domains later."
+            description="This becomes the default Chat Agent workspace after setup. You can still switch workspaces later."
             icon={<BriefcaseBusiness className="h-5 w-5" />}
             status={explicitDefaultDomain ? 'complete' : savingDomain ? 'in_progress' : 'pending'}
             targetId={SETUP_TUTOR_TARGET_IDS.defaultWorkspaceSection}
@@ -956,7 +967,7 @@ export function SetupFlowCards({
               ))}
             </div>
             <div className="mt-3 flex items-center justify-between gap-3">
-              <p className="text-xs text-muted-foreground">The primary route will open Chat Agent for this domain.</p>
+              <p className="text-xs text-muted-foreground">The primary route will open Chat Agent for this workspace.</p>
               <button
                 type="button"
                 onClick={() => void saveDomainPreference()}

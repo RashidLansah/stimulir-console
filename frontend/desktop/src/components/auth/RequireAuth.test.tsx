@@ -24,6 +24,7 @@ vi.mock('@/lib/hooks/useIsMobile', () => ({
 }));
 
 vi.mock('@/lib/onboarding', () => ({
+  getDefaultOpsWorkspace: () => 'finance',
   getDefaultOpsDomain: () => 'finance',
   resolveAppAccessPhase: () => 'ready',
 }));

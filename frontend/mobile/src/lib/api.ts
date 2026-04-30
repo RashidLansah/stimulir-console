@@ -533,6 +533,7 @@ export async function fetchTaskById(taskId: string): Promise<Task> {
 }
 
 export async function fetchOpsBootstrap(params?: {
+  opsWorkspace?: OpsWorkspace;
   opsDomain?: OpsWorkspace;
   month?: string;
   businessProfileId?: string | null;
@@ -540,7 +541,9 @@ export async function fetchOpsBootstrap(params?: {
   limit?: number;
 }): Promise<OpsBootstrapResponse> {
   const qs = new URLSearchParams();
-  qs.set('ops_domain', String(params?.opsDomain || 'finance'));
+  const opsWorkspace = params?.opsWorkspace || params?.opsDomain || 'finance';
+  qs.set('ops_workspace', String(opsWorkspace));
+  qs.set('ops_domain', String(opsWorkspace));
   if (params?.month) qs.set('month', params.month);
   const businessProfileId = String(params?.businessProfileId || '').trim();
   if (businessProfileId) qs.set('business_profile_id', businessProfileId);
@@ -582,6 +585,7 @@ export async function getBankStatementJob(jobId: string): Promise<BankStatementJ
 export async function updateTaskDetails(params: {
   taskId: string;
   businessProfileId?: string | null;
+  opsWorkspace?: CapabilityOpsDomain;
   opsDomain?: CapabilityOpsDomain;
   summary?: string | null;
   amount?: number | null;
@@ -598,7 +602,7 @@ export async function updateTaskDetails(params: {
 }): Promise<Task> {
   const payload: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
-    if (key === 'taskId' || key === 'businessProfileId' || key === 'opsDomain') continue;
+    if (key === 'taskId' || key === 'businessProfileId' || key === 'opsWorkspace' || key === 'opsDomain') continue;
     if (typeof value === 'undefined') continue;
     payload[key] = value;
   }
@@ -607,7 +611,8 @@ export async function updateTaskDetails(params: {
       key: 'update_task_details',
       scope: {
         businessProfileId: params.businessProfileId,
-        opsDomain: params.opsDomain || 'finance_ops',
+        opsWorkspace: params.opsWorkspace || params.opsDomain || 'finance_ops',
+        opsDomain: params.opsWorkspace || params.opsDomain || 'finance_ops',
         mode: 'govern',
         modeContext: 'task',
         taskId: params.taskId,
@@ -1210,6 +1215,7 @@ export type CapabilityModeContext = 'workspace' | 'task' | 'swipe' | 'list' | 'b
 
 export type CapabilityScope = {
   businessProfileId?: string | null;
+  opsWorkspace?: CapabilityOpsDomain;
   opsDomain: CapabilityOpsDomain;
   monthKey?: string | null;
   taskId?: string | null;
@@ -1224,6 +1230,15 @@ export type CapabilityScope = {
     search?: string | null;
   };
 };
+
+function withCapabilityWorkspace(scope: CapabilityScope): CapabilityScope {
+  const opsWorkspace = scope.opsWorkspace || scope.opsDomain || 'finance_ops';
+  return {
+    ...scope,
+    opsWorkspace,
+    opsDomain: opsWorkspace,
+  };
+}
 
 export type ExtAppCard = {
   cardId: string;
@@ -1274,7 +1289,7 @@ export async function executeCapability(params: {
     method: 'POST',
     body: JSON.stringify({
       key: params.key,
-      scope: params.scope,
+      scope: withCapabilityWorkspace(params.scope),
       args: params.args || {},
       confirmed: Boolean(params.confirmed),
     }),
@@ -1289,7 +1304,7 @@ export async function confirmCapability(params: {
     method: 'POST',
     body: JSON.stringify({
       invocationId: params.invocationId,
-      scope: params.scope,
+      scope: withCapabilityWorkspace(params.scope),
     }),
   });
 }

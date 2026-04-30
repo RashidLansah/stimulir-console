@@ -45,7 +45,7 @@ import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import type { Task } from '@/components/tasks/TaskCard';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
-import { publishOpsDomainContext, useBusiness } from '@/lib/business-context';
+import { publishOpsWorkspaceContext, useBusiness } from '@/lib/business-context';
 import { SuggestedPrompts } from '@/components/agent-chat/SuggestedPrompts';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 import {
@@ -2358,10 +2358,10 @@ function ChatInputArea({
                                 >
                                   <ChevronLeft className="h-4 w-4" />
                                 </button>
-                                <span>Domain</span>
+                                <span>Workspace</span>
                               </div>
                               <div className="mt-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-                                Switch from {currentWorkspaceLabel} to another enabled domain.
+                                Switch from {currentWorkspaceLabel} to another enabled workspace.
                               </div>
                             </>
                           ) : (
@@ -2393,7 +2393,7 @@ function ChatInputArea({
                                 ref={toolsSearchRef}
                                 value={toolsDrawerQuery}
                                 onChange={(e) => setToolsDrawerQuery(e.target.value)}
-	                                placeholder="Search tools or context (e.g. task, domain, developer, google, notion)"
+	                                placeholder="Search tools or context (e.g. task, workspace, developer, google, notion)"
                                 className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[14px] outline-none"
                               />
                             </div>
@@ -2450,13 +2450,13 @@ function ChatInputArea({
                                     </div>
                                     <div className="min-w-0 flex-1">
                                       <div className="flex items-center justify-between gap-2">
-                                        <div className="truncate text-sm font-semibold text-foreground">Domain</div>
+                                        <div className="truncate text-sm font-semibold text-foreground">Workspace</div>
                                         <div className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">
                                           {workspaceChoices.length} available
                                         </div>
                                       </div>
                                       <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">
-                                        Switch from {currentWorkspaceLabel} to another enabled domain.
+                                        Switch from {currentWorkspaceLabel} to another enabled workspace.
                                       </div>
                                     </div>
                                   </button>
@@ -2793,10 +2793,10 @@ function ChatInputArea({
                             >
                               <ChevronLeft className="h-4 w-4" />
                             </button>
-                            <span>Domain</span>
+                            <span>Workspace</span>
                           </div>
                           <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-                            Switch from {currentWorkspaceLabel} to another enabled domain.
+                            Switch from {currentWorkspaceLabel} to another enabled workspace.
                           </div>
                         </>
                       ) : (
@@ -2820,7 +2820,7 @@ function ChatInputArea({
                       ref={toolsSearchRef}
                       value={toolsDrawerQuery}
                       onChange={(e) => setToolsDrawerQuery(e.target.value)}
-	                      placeholder="Search tools or context (e.g. task, domain, developer, google, notion)"
+	                      placeholder="Search tools or context (e.g. task, workspace, developer, google, notion)"
                       className="mt-3 w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[16px] outline-none"
                     />
                   )}
@@ -2875,13 +2875,13 @@ function ChatInputArea({
                           </div>
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center justify-between gap-2">
-                              <div className="truncate text-sm font-semibold text-foreground">Domain</div>
+                              <div className="truncate text-sm font-semibold text-foreground">Workspace</div>
                               <div className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">
                                 {workspaceChoices.length} available
                               </div>
                             </div>
                             <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">
-                              Switch from {currentWorkspaceLabel} to another enabled domain.
+                              Switch from {currentWorkspaceLabel} to another enabled workspace.
                             </div>
                           </div>
                         </button>
@@ -3980,7 +3980,7 @@ export function ContextStudio({
       const inMobileChatRoute =
         isMobilePlatform ||
         /^\/(?:ops|mobile)\/(?:finance|engineering|growth|legal)\/inbox(?:\/|$)/.test(location.pathname);
-      publishOpsDomainContext(domain, { basePath });
+      publishOpsWorkspaceContext(domain, { basePath });
       writeLastOpsPrimaryMode(domain, 'chat', businessProfileId || null, monthKey || undefined);
       const target =
         rootPrefix === '/mobile' || inMobileChatRoute

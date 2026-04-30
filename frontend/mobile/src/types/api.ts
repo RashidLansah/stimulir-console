@@ -720,6 +720,7 @@ export interface OpsEmptyStatePrompt {
 }
 
 export interface OpsBootstrapResponse {
+  ops_workspace: OpsWorkspace;
   ops_domain: OpsWorkspace;
   month?: string | null;
   fetched_at: string;

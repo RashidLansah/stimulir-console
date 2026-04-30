@@ -26,7 +26,7 @@ import type { OpsDomain } from '../lib/ops-domain';
 import type { Task } from '../types/api';
 import { fetchIntegrations, resyncIntegration } from '../lib/api';
 import { useProfiles } from '../state/profile';
-import { useOpsDomain } from '../state/ops-domain';
+import { useOpsWorkspace } from '../state/ops-domain';
 import { useMonthScope } from '../state/month-scope';
 import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 import {
@@ -362,7 +362,7 @@ export function OpsScreen() {
   const navigation = useNavigation<Nav>();
   const route = useRoute<HomeRoute>();
   const { profiles, selectedProfileId, setSelectedProfileId, loading: profilesLoading } = useProfiles();
-  const { opsDomain, setOpsDomain } = useOpsDomain();
+  const { opsWorkspace: opsDomain, setOpsWorkspace } = useOpsWorkspace();
   const { monthScope } = useMonthScope();
   const {
     availableWorkspaces,
@@ -393,7 +393,7 @@ export function OpsScreen() {
   const handleSelectPrimaryMode = useCallback(
     (next: PrimaryMode) => {
       if (next === 'chat') {
-        navigation.navigate('ChatThreadNew', { opsDomain, source: 'inbox' });
+        navigation.navigate('ChatThreadNew', { opsWorkspace: opsDomain, opsDomain, source: 'inbox' });
       }
     },
     [navigation, opsDomain]
@@ -476,10 +476,10 @@ export function OpsScreen() {
   }, [opsDomain]);
 
   useEffect(() => {
-    const incomingDomain = route.params?.opsDomain;
+    const incomingDomain = route.params?.opsWorkspace || route.params?.opsDomain;
     if (!incomingDomain || incomingDomain === opsDomainRef.current) return;
-    void setOpsDomain(incomingDomain);
-  }, [route.params?.opsDomain, setOpsDomain]);
+    void setOpsWorkspace(incomingDomain);
+  }, [route.params?.opsDomain, route.params?.opsWorkspace, setOpsWorkspace]);
 
   useEffect(() => {
     setViewMode(defaultViewModeForDomain(opsDomain));
@@ -508,12 +508,12 @@ export function OpsScreen() {
   useEffect(() => {
     if (aiAccessLoading || !aiAccessData) return;
     if (isWorkspaceAccessible(opsDomain)) return;
-    void setOpsDomain(defaultWorkspace);
-  }, [aiAccessData, aiAccessLoading, defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
+    void setOpsWorkspace(defaultWorkspace);
+  }, [aiAccessData, aiAccessLoading, defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsWorkspace]);
 
   useEffect(() => {
     if (governModeEnabled) return;
-    navigation.navigate('Main', { screen: 'Inbox', params: { opsDomain } });
+    navigation.navigate('Main', { screen: 'Inbox', params: { opsWorkspace: opsDomain, opsDomain } });
   }, [governModeEnabled, navigation, opsDomain]);
 
   const headerStats = useMemo(
@@ -701,7 +701,7 @@ export function OpsScreen() {
       }
 
       if (direction === 'down') {
-        navigation.navigate('TaskDetail', { taskId: task.id, opsDomain, focusAsk: true });
+        navigation.navigate('TaskDetail', { taskId: task.id, opsWorkspace: opsDomain, opsDomain, focusAsk: true });
         resetSwipeCard();
         return;
       }
@@ -767,7 +767,7 @@ export function OpsScreen() {
           }
 
           if (absX < 8 && absY < 8 && elapsed < 260 && currentTask) {
-            navigation.navigate('TaskDetail', { taskId: currentTask.id, opsDomain });
+            navigation.navigate('TaskDetail', { taskId: currentTask.id, opsWorkspace: opsDomain, opsDomain });
             resetSwipeCard();
             return;
           }
@@ -1074,7 +1074,7 @@ export function OpsScreen() {
                       toggleSelectItem(item.id);
                       return;
                     }
-                    navigation.navigate('TaskDetail', { taskId: item.id, opsDomain });
+                    navigation.navigate('TaskDetail', { taskId: item.id, opsWorkspace: opsDomain, opsDomain });
                   }}
                   onLongPress={() => {
                     if (!selectionMode) setSelectionMode(true);
@@ -1146,7 +1146,7 @@ export function OpsScreen() {
                     return (
                       <TouchableOpacity
                         key={task.id}
-                        onPress={() => navigation.navigate('TaskDetail', { taskId: task.id, opsDomain })}
+                        onPress={() => navigation.navigate('TaskDetail', { taskId: task.id, opsWorkspace: opsDomain, opsDomain })}
                         activeOpacity={0.8}
                       >
                         <MobileCard style={styles.boardCard}>

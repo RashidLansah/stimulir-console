@@ -20,6 +20,7 @@ export function toCapabilityModeContext(value: string | null | undefined): Capab
 
 export function buildGovernCapabilityScope(input: {
   businessProfileId?: string | null;
+  opsWorkspace?: string | null;
   opsDomain: string;
   monthKey?: string | null;
   taskId?: string | null;
@@ -29,7 +30,8 @@ export function buildGovernCapabilityScope(input: {
   const filters = input.filters || undefined;
   return {
     businessProfileId: input.businessProfileId || undefined,
-    opsDomain: toCapabilityOpsDomain(input.opsDomain),
+    opsWorkspace: toCapabilityOpsDomain(input.opsWorkspace || input.opsDomain),
+    opsDomain: toCapabilityOpsDomain(input.opsWorkspace || input.opsDomain),
     monthKey: input.monthKey || undefined,
     taskId: input.taskId || undefined,
     mode: 'govern',
@@ -51,10 +53,21 @@ export function buildChatCapabilityScopeFromMetadata(metadata: Record<string, un
       ? value.map((item) => String(item || '').trim()).filter(Boolean)
       : []
   );
-  const rawDomain = String(meta.domain || meta.defaultOpsDomain || meta.default_ops_domain || '').trim();
+  const rawWorkspace = String(
+    meta.opsWorkspace ||
+    meta.ops_workspace ||
+    meta.domain ||
+    meta.defaultOpsWorkspace ||
+    meta.default_ops_workspace ||
+    meta.defaultOpsDomain ||
+    meta.default_ops_domain ||
+    ''
+  ).trim();
+  const opsWorkspace = toCapabilityOpsDomain(rawWorkspace);
   return {
     businessProfileId: String(meta.businessProfileId || meta.business_profile_id || '').trim() || undefined,
-    opsDomain: toCapabilityOpsDomain(rawDomain),
+    opsWorkspace,
+    opsDomain: opsWorkspace,
     monthKey: String(meta.monthKey || meta.month_key || '').trim() || undefined,
     taskId: String(meta.taskId || meta.task_id || '').trim() || undefined,
     topicId: String(meta.topicId || meta.topic_id || '').trim() || undefined,

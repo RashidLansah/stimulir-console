@@ -132,7 +132,7 @@ export function BusinessSwitcher({
       return fromPath;
     }
     try {
-      const last = localStorage.getItem('stimulir_last_ops_domain');
+      const last = localStorage.getItem('stimulir_last_ops_workspace') || localStorage.getItem('stimulir_last_ops_domain');
       if (isOpsWorkspace(last) && allowed.has(last)) {
         return last;
       }

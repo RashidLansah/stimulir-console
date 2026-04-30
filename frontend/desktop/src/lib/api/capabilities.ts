@@ -106,6 +106,7 @@ export interface CapabilityFilters {
 
 export interface CapabilityScope {
   businessProfileId?: string | null;
+  opsWorkspace?: CapabilityOpsDomain;
   opsDomain: CapabilityOpsDomain;
   monthKey?: string | null;
   taskId?: string | null;
@@ -322,9 +323,11 @@ export function mergeRuntimeExtAppCards(
 
 function cleanScope(scope: CapabilityScope): CapabilityScope {
   const s = scope || ({} as Partial<CapabilityScope>);
+  const opsWorkspace = s.opsWorkspace || s.opsDomain || 'finance_ops';
   return {
     businessProfileId: s.businessProfileId || undefined,
-    opsDomain: s.opsDomain || 'finance_ops',
+    opsWorkspace,
+    opsDomain: opsWorkspace,
     monthKey: s.monthKey || undefined,
     taskId: s.taskId || undefined,
     topicId: s.topicId || undefined,

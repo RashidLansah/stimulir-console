@@ -1,5 +1,5 @@
 import apiClient from '@/lib/api/client';
-import type { OpsDomain } from '@/lib/api/ops-bootstrap';
+import type { OpsWorkspace } from '@/lib/api/ops-bootstrap';
 
 export interface OpsHomeSnapshotBucket {
   key: string;
@@ -17,7 +17,8 @@ export interface OpsHomeSnapshotPreview {
 }
 
 export interface OpsHomeSnapshotResponse {
-  ops_domain: OpsDomain;
+  ops_workspace: OpsWorkspace;
+  ops_domain: OpsWorkspace;
   business_profile_id: string;
   business_name?: string | null;
   month?: string | null;
@@ -29,7 +30,8 @@ export interface OpsHomeSnapshotResponse {
 }
 
 export interface OpsHomeSnapshotParams {
-  ops_domain: OpsDomain;
+  ops_workspace?: OpsWorkspace;
+  ops_domain?: OpsWorkspace;
   business_profile_id: string;
   month?: string | null;
 }
@@ -39,7 +41,8 @@ export async function fetchOpsHomeSnapshot(
 ): Promise<OpsHomeSnapshotResponse> {
   const response = await apiClient.get('/api/v1/ops/home-snapshot', {
     params: {
-      ops_domain: params.ops_domain,
+      ops_workspace: params.ops_workspace || params.ops_domain || 'finance',
+      ops_domain: params.ops_domain || params.ops_workspace || 'finance',
       business_profile_id: params.business_profile_id,
       month: params.month || undefined,
     },

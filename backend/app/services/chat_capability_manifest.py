@@ -69,9 +69,19 @@ def build_capability_scope(
     if resolved_surface_mode not in {"chat", "govern"}:
         resolved_surface_mode = "govern" if "govern" in resolved_surface_mode else "chat"
 
+    resolved_ops_workspace = (
+        str(
+            ops_domain
+            or _read_text("ops_workspace", "opsWorkspace", "ops_domain", "opsDomain", "workspace_domain", "workspaceDomain", "domain")
+            or ""
+        ).strip()
+        or "finance_ops"
+    )
+
     return {
         "businessProfileId": str(business_profile_id or _read_text("business_profile_id", "businessProfileId") or "").strip() or None,
-        "opsDomain": str(ops_domain or "").strip() or "finance_ops",
+        "opsWorkspace": resolved_ops_workspace,
+        "opsDomain": resolved_ops_workspace,
         "monthKey": _read_text("month_key", "monthKey"),
         "taskId": _read_text("task_id", "taskId"),
         "topicId": _read_text("topic_id", "topicId"),

@@ -6,7 +6,7 @@ import { WorkerStatusPopover } from '@/components/tasks/WorkerStatusPanel';
 import { InboxPopover } from '@/components/inbox/InboxPopover';
 import { UserProfile } from '@/components/auth/UserProfile';
 import { useScopeStore } from '@/lib/stores/scope-store';
-import { publishOpsDomainContext, useBusiness } from '@/lib/business-context';
+import { publishOpsWorkspaceContext, useBusiness } from '@/lib/business-context';
 import { readContextPack, type ContextPack } from '@/lib/agent-chat/context-pack';
 import type { ChatAttachment } from '@/lib/types/agent-chat';
 import { ContextStudio as WorkspaceContextStudio, type ContextStudioPinnedItem } from '@/components/context-studio/ContextStudio';
@@ -25,7 +25,7 @@ import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useDesktopHeaderLayout } from '@/lib/hooks/useDesktopHeaderLayout';
 import { DesktopNavbarActionStrip, DesktopNavbarIdentity } from '@/components/layout/DesktopNavbar';
 import { emitLocalChatHistoryChanged } from '@/lib/agent-chat/history';
-import { getDefaultOpsDomain, getOnboardingGoal, hasCompletedFreeTierBootstrap, type OnboardingOpsDomain } from '@/lib/onboarding';
+import { getDefaultOpsWorkspace, getOnboardingGoal, hasCompletedFreeTierBootstrap, type OnboardingOpsWorkspace } from '@/lib/onboarding';
 import { readDesktopWorkspaceTasks } from '@/lib/ops/bootstrap-cache';
 import type { Task } from '@/components/tasks/TaskCard';
 import {
@@ -205,7 +205,7 @@ function isLegalTaskForHeader(task: Task): boolean {
   return false;
 }
 
-function matchesOpsDomainForHeader(task: Task, opsDomain: OnboardingOpsDomain): boolean {
+function matchesOpsDomainForHeader(task: Task, opsDomain: OnboardingOpsWorkspace): boolean {
   if (opsDomain === 'engineering') {
     return isEngineeringTaskForHeader(task);
   }
@@ -230,7 +230,7 @@ function dedupeTasksByIdForHeader(tasks: Task[]): Task[] {
 
 function mapRowsToScopedHeaderTasks(
   rows: Array<Record<string, any>>,
-  opsDomain: OnboardingOpsDomain,
+  opsDomain: OnboardingOpsWorkspace,
   monthScope: { year: number; month: number }
 ): Task[] {
   const scopedTasks = dedupeTasksByIdForHeader(
@@ -240,7 +240,8 @@ function mapRowsToScopedHeaderTasks(
 }
 
 interface ContextStudioProps {
-  opsDomain?: OnboardingOpsDomain;
+  opsWorkspace?: OnboardingOpsWorkspace;
+  opsDomain?: OnboardingOpsWorkspace;
   defaultThreadType?: 'task' | 'workspace' | 'setup';
 }
 
@@ -251,7 +252,8 @@ interface ContextStudioProps {
  * task-context semantics onto the generalized, workspace-agnostic Context Studio
  * component in `frontend/desktop/src/components/context-studio/ContextStudio.tsx`.
  */
-export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task' }: ContextStudioProps) {
+export function ContextStudio({ opsWorkspace, opsDomain: legacyOpsDomain, defaultThreadType = 'task' }: ContextStudioProps) {
+  const opsDomain = opsWorkspace || legacyOpsDomain || 'finance';
   const { taskId: routeTaskId = '' } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
@@ -280,8 +282,8 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
   const [setupFlowState, setSetupFlowState] = useState<SetupFlowState | null>(null);
   const [setupExtAppCards, setSetupExtAppCards] = useState<RuntimeExtAppCard[]>([]);
 
-  const activeOpsDomain: OnboardingOpsDomain = isSetupThread
-    ? setupFlowState?.defaultOpsDomain || getDefaultOpsDomain(user)
+  const activeOpsDomain: OnboardingOpsWorkspace = isSetupThread
+    ? setupFlowState?.defaultOpsWorkspace || setupFlowState?.defaultOpsDomain || getDefaultOpsWorkspace(user)
     : opsDomain;
   const opsContextDomain =
     activeOpsDomain === 'engineering'
@@ -320,7 +322,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
 
   useEffect(() => {
     if (threadType === 'setup') return;
-    publishOpsDomainContext(opsDomain, {
+    publishOpsWorkspaceContext(opsDomain, {
       basePath: `/ops/${opsDomain}`,
     });
   }, [opsDomain, threadType]);
@@ -880,14 +882,24 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
   }, [activeProfile?.id, location.hash, location.pathname, location.search, monthKey, opsDomain, threadType]);
 
   const handleEnterWorkspace = useCallback(
-    async (domain: OnboardingOpsDomain) => {
+    async (domain: OnboardingOpsWorkspace) => {
+      const domainTag =
+        domain === 'engineering'
+          ? 'engineering_ops'
+          : domain === 'growth'
+            ? 'growth_ops'
+            : domain === 'legal'
+              ? 'legal_ops'
+              : 'finance_ops';
       const promotedTopicId = `workspace:${
-        domain === 'engineering' ? 'engineering_ops' : domain === 'growth' ? 'growth_ops' : 'finance_ops'
+        domainTag
       }:${activeProfile?.id || 'global'}:${monthKey}`;
       if (activeChatSessionId) {
         updateLocalSessionMetadata(activeChatSessionId, (currentMetadata) => ({
           ...currentMetadata,
-          domain: domain === 'engineering' ? 'engineering_ops' : domain === 'growth' ? 'growth_ops' : 'finance_ops',
+          domain: domainTag,
+          opsWorkspace: domainTag,
+          opsDomain: domainTag,
           threadType: 'month_workspace',
           operationType:
             domain === 'engineering' ? 'engineering_delivery' : domain === 'growth' ? 'growth_ops' : 'month_end_close',
@@ -897,6 +909,7 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
           businessProfileId: activeProfile?.id,
           businessProfileName: activeProfile?.name,
           businessIndustry: activeProfile?.industry,
+          defaultOpsWorkspace: domain,
           defaultOpsDomain: domain,
           onboardingGoal: getOnboardingGoal(user) || undefined,
           subscriptionTier: hasCompletedFreeTierBootstrap(user) ? 'free' : undefined,
@@ -926,7 +939,8 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
       businessProfileId: activeProfile?.id,
       businessProfileName: activeProfile?.name,
       businessIndustry: activeProfile?.industry,
-      defaultOpsDomain: setupFlowState?.defaultOpsDomain || getDefaultOpsDomain(user),
+      defaultOpsWorkspace: setupFlowState?.defaultOpsWorkspace || setupFlowState?.defaultOpsDomain || getDefaultOpsWorkspace(user),
+      defaultOpsDomain: setupFlowState?.defaultOpsWorkspace || setupFlowState?.defaultOpsDomain || getDefaultOpsWorkspace(user),
       onboardingGoal: getOnboardingGoal(user) || undefined,
       subscriptionTier: hasCompletedFreeTierBootstrap(user) ? 'free' : undefined,
       setupStatus: setupFlowState?.status || 'draft',
@@ -1112,7 +1126,8 @@ export function ContextStudio({ opsDomain = 'finance', defaultThreadType = 'task
             businessProfileId: activeProfile?.id,
             businessProfileName: activeProfile?.name,
             businessIndustry: activeProfile?.industry,
-            defaultOpsDomain: setupFlowState?.defaultOpsDomain || activeOpsDomain,
+	            defaultOpsWorkspace: setupFlowState?.defaultOpsWorkspace || setupFlowState?.defaultOpsDomain || activeOpsDomain,
+	            defaultOpsDomain: setupFlowState?.defaultOpsWorkspace || setupFlowState?.defaultOpsDomain || activeOpsDomain,
             onboardingGoal: getOnboardingGoal(user) || undefined,
             subscriptionTier: hasCompletedFreeTierBootstrap(user) ? 'free' : undefined,
             setupStatus: threadType === 'setup' ? setupFlowState?.status || 'draft' : undefined,

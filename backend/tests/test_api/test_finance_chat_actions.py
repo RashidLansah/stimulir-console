@@ -914,6 +914,7 @@ def test_finance_chat_stream_routes_financial_model_setup_through_skill(finance_
     assert '<active_skill id="financial_modeling"' in stream_kwargs["system_prompt"]
     assert "<financial_modeling_setup_contract>" in stream_kwargs["system_prompt"]
     assert "do not generate a workbook artifact in this turn" in stream_kwargs["system_prompt"]
+    assert "Emit that choice as a compact inline HTML choice widget" in stream_kwargs["system_prompt"]
 
 
 def test_financial_model_baseline_choice_does_not_repeat_after_selection():

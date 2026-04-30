@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { BusinessProfile } from '@/components/profile/BusinessProfileCard';
-import { fetchOpsBootstrap, type OpsDomain, type OpsEmptyStatePrompt } from '@/lib/api/ops-bootstrap';
+import { fetchOpsBootstrap, type OpsWorkspace, type OpsEmptyStatePrompt } from '@/lib/api/ops-bootstrap';
 import { setRuntimeBusinessProfileId } from '@/lib/api/client';
 import { useAuth } from './auth/auth-context';
 import { traceLoad } from '@/lib/debug/load-trace';
@@ -20,29 +20,30 @@ const BusinessContext = createContext<BusinessContextType | undefined>(undefined
 const ACTIVE_PROFILE_STORAGE_KEY = 'stimulir_active_profile_id';
 const BUSINESS_CONTEXT_CACHE_PREFIX = 'stimulir:business_context:v1:';
 const BOOTSTRAP_QUERY_STALE_MS = 5 * 60_000;
+export const OPS_WORKSPACE_CONTEXT_EVENT = 'stimulir:ops-workspace-context-change';
 export const OPS_DOMAIN_CONTEXT_EVENT = 'stimulir:ops-domain-context-change';
 export const CAPABILITY_REFRESH_EVENT = 'stimulir:capability-refresh';
 
 type CachedBusinessContext = {
   ts: number;
-  opsDomain: OpsDomain;
+  opsWorkspace: OpsWorkspace;
   activeProfileId: string | null;
 };
 
-function businessContextCacheKey(userId: string, opsDomain: OpsDomain): string {
-  return `${BUSINESS_CONTEXT_CACHE_PREFIX}${userId}:${opsDomain}`;
+function businessContextCacheKey(userId: string, opsWorkspace: OpsWorkspace): string {
+  return `${BUSINESS_CONTEXT_CACHE_PREFIX}${userId}:${opsWorkspace}`;
 }
 
-function readCachedBusinessContext(userId: string, opsDomain: OpsDomain): CachedBusinessContext | null {
+function readCachedBusinessContext(userId: string, opsWorkspace: OpsWorkspace): CachedBusinessContext | null {
   if (!userId) return null;
   try {
-    const raw = localStorage.getItem(businessContextCacheKey(userId, opsDomain));
+    const raw = localStorage.getItem(businessContextCacheKey(userId, opsWorkspace));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as CachedBusinessContext | null;
     if (!parsed || typeof parsed !== 'object') return null;
     return {
       ts: Number((parsed as { ts?: number }).ts || 0),
-      opsDomain,
+      opsWorkspace,
       activeProfileId:
         typeof (parsed as { activeProfileId?: unknown }).activeProfileId === 'string'
           ? String((parsed as { activeProfileId?: string }).activeProfileId || '').trim() || null
@@ -55,16 +56,16 @@ function readCachedBusinessContext(userId: string, opsDomain: OpsDomain): Cached
 
 function writeCachedBusinessContext(
   userId: string,
-  opsDomain: OpsDomain,
+  opsWorkspace: OpsWorkspace,
   activeProfileId: string | null,
 ): void {
   if (!userId) return;
   try {
     localStorage.setItem(
-      businessContextCacheKey(userId, opsDomain),
+      businessContextCacheKey(userId, opsWorkspace),
       JSON.stringify({
         ts: Date.now(),
-        opsDomain,
+        opsWorkspace,
         activeProfileId,
       } satisfies CachedBusinessContext)
     );
@@ -73,14 +74,18 @@ function writeCachedBusinessContext(
   }
 }
 
-function resolveCurrentOpsDomain(): OpsDomain {
+function resolveCurrentOpsWorkspace(): OpsWorkspace {
   try {
     const pathname = String(window.location?.pathname || '');
     const fromPath = pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth|legal)(?:\/|$)/)?.[1];
     if (fromPath === 'finance' || fromPath === 'engineering' || fromPath === 'growth' || fromPath === 'legal') {
       return fromPath;
     }
-    const fromStorage = String(localStorage.getItem('stimulir_last_ops_domain') || '').trim();
+    const fromStorage = String(
+      localStorage.getItem('stimulir_last_ops_workspace') ||
+      localStorage.getItem('stimulir_last_ops_domain') ||
+      ''
+    ).trim();
     if (fromStorage === 'finance' || fromStorage === 'engineering' || fromStorage === 'growth' || fromStorage === 'legal') {
       return fromStorage;
     }
@@ -90,32 +95,36 @@ function resolveCurrentOpsDomain(): OpsDomain {
   return 'finance';
 }
 
-export function publishOpsDomainContext(domain: OpsDomain, options?: { basePath?: string | null }) {
+export function publishOpsWorkspaceContext(opsWorkspace: OpsWorkspace, options?: { basePath?: string | null }) {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem('stimulir_last_ops_domain', domain);
+    localStorage.setItem('stimulir_last_ops_workspace', opsWorkspace);
+    localStorage.setItem('stimulir_last_ops_domain', opsWorkspace);
     if (options?.basePath) {
       localStorage.setItem('stimulir_last_ops_base', options.basePath);
     }
   } catch {
     // ignore
   }
-  window.dispatchEvent(
-    new CustomEvent(OPS_DOMAIN_CONTEXT_EVENT, {
-      detail: {
-        domain,
-        basePath: options?.basePath || null,
-      },
-    })
-  );
+  const detail = {
+    opsWorkspace,
+    opsDomain: opsWorkspace,
+    workspace: opsWorkspace,
+    domain: opsWorkspace,
+    basePath: options?.basePath || null,
+  };
+  window.dispatchEvent(new CustomEvent(OPS_WORKSPACE_CONTEXT_EVENT, { detail }));
+  window.dispatchEvent(new CustomEvent(OPS_DOMAIN_CONTEXT_EVENT, { detail }));
 }
+
+export const publishOpsDomainContext = publishOpsWorkspaceContext;
 
 export function BusinessProvider({ children }: { children: React.ReactNode }) {
   const [activeProfile, setActiveProfileState] = useState<BusinessProfile | null>(null);
   const [profiles, setProfiles] = useState<BusinessProfile[]>([]);
   const [emptyStatePrompts, setEmptyStatePrompts] = useState<OpsEmptyStatePrompt[]>([]);
   const [loading, setLoading] = useState(false);
-  const [currentOpsDomain, setCurrentOpsDomain] = useState<OpsDomain>(() => resolveCurrentOpsDomain());
+  const [currentOpsWorkspace, setCurrentOpsWorkspace] = useState<OpsWorkspace>(() => resolveCurrentOpsWorkspace());
   const [requestedProfileId, setRequestedProfileId] = useState<string | null>(() => {
     try {
       return String(localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || '').trim() || null;
@@ -140,45 +149,48 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       }
       writeCachedBusinessContext(
         userId,
-        currentOpsDomain,
+        currentOpsWorkspace,
         nextProfileId,
       );
     },
-    [currentOpsDomain, userId]
+    [currentOpsWorkspace, userId]
   );
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const syncDomain = () => {
-      const nextDomain = resolveCurrentOpsDomain();
-      setCurrentOpsDomain((current) => (current === nextDomain ? current : nextDomain));
+    const syncWorkspace = () => {
+      const nextWorkspace = resolveCurrentOpsWorkspace();
+      setCurrentOpsWorkspace((current) => (current === nextWorkspace ? current : nextWorkspace));
     };
-    window.addEventListener(OPS_DOMAIN_CONTEXT_EVENT, syncDomain);
-    window.addEventListener('popstate', syncDomain);
-    window.addEventListener('hashchange', syncDomain);
+    window.addEventListener(OPS_WORKSPACE_CONTEXT_EVENT, syncWorkspace);
+    window.addEventListener(OPS_DOMAIN_CONTEXT_EVENT, syncWorkspace);
+    window.addEventListener('popstate', syncWorkspace);
+    window.addEventListener('hashchange', syncWorkspace);
     return () => {
-      window.removeEventListener(OPS_DOMAIN_CONTEXT_EVENT, syncDomain);
-      window.removeEventListener('popstate', syncDomain);
-      window.removeEventListener('hashchange', syncDomain);
+      window.removeEventListener(OPS_WORKSPACE_CONTEXT_EVENT, syncWorkspace);
+      window.removeEventListener(OPS_DOMAIN_CONTEXT_EVENT, syncWorkspace);
+      window.removeEventListener('popstate', syncWorkspace);
+      window.removeEventListener('hashchange', syncWorkspace);
     };
   }, []);
 
   const bootstrapParams = useMemo(() => {
     if (!user) return null;
     return {
-      ops_domain: currentOpsDomain,
+      ops_workspace: currentOpsWorkspace,
+      ops_domain: currentOpsWorkspace,
       month: monthScopeKeyFromStorage(),
       business_profile_id: requestedProfileId,
       skip: 0,
       limit: 50,
     } as const;
-  }, [currentOpsDomain, requestedProfileId, user]);
+  }, [currentOpsWorkspace, requestedProfileId, user]);
 
   const bootstrapQuery = useQuery({
     queryKey: [
       'ops-bootstrap',
       String(user?.id || 'anon'),
-      String(bootstrapParams?.ops_domain || 'finance'),
+      String(bootstrapParams?.ops_workspace || 'finance'),
       String(bootstrapParams?.month || ''),
       String(bootstrapParams?.business_profile_id || 'auto'),
     ],
@@ -271,7 +283,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!userId || !session?.access_token) return;
-    const cached = readCachedBusinessContext(userId, currentOpsDomain);
+    const cached = readCachedBusinessContext(userId, currentOpsWorkspace);
     if (!cached?.activeProfileId) return;
     const preferredId = String(requestedProfileId || cached.activeProfileId).trim();
     if (preferredId && preferredId !== requestedProfileId) {
@@ -279,15 +291,15 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     }
     traceLoad('business.cache.restore', {
       userId,
-      opsDomain: currentOpsDomain,
+      opsWorkspace: currentOpsWorkspace,
       profileCount: null,
       activeProfileId: preferredId || null,
     });
-  }, [currentOpsDomain, requestedProfileId, session?.access_token, userId]);
+  }, [currentOpsWorkspace, requestedProfileId, session?.access_token, userId]);
 
   useEffect(() => {
     setEmptyStatePrompts([]);
-  }, [currentOpsDomain]);
+  }, [currentOpsWorkspace]);
 
   const setActiveProfile = (profile: BusinessProfile | null) => {
     applyResolvedActiveProfile(profile);

@@ -146,23 +146,23 @@ const FEATURES: TutorFeature[] = [
   },
   {
     key: 'workspace_access',
-    label: 'Enable AI workspace domains',
+    label: 'Enable AI workspaces',
     category: 'workflows',
     version: 1,
     priority: 5,
-    completionSignal: 'at least one non-default domain enabled',
+    completionSignal: 'at least one non-default workspace enabled',
     routes: [PROFILES],
     targetIds: [
       'profile.workflows.workspace_access',
     ],
-    instruction: 'Enable the workspace domains your team needs -- finance, engineering, or growth.',
+    instruction: 'Enable the ops workspaces your team needs -- finance, engineering, or growth.',
     spokenHint:
-      'Pick which workspace domains to turn on. Each one gives the agent a different set of tools and context.',
+      'Pick which ops workspaces to turn on. Each one gives the agent a different set of tools and context.',
     conversationContext:
-      'The user can enable or disable AI workspace domains (finance, engineering, growth) from the ' +
-      'Workflows tab. By default only one domain is active. Enabling additional domains unlocks ' +
-      'domain-specific tools, prompts, and task types. The step completes when at least one ' +
-      'non-default domain has been explicitly enabled.',
+      'The user can enable or disable AI ops workspaces (finance, engineering, growth) from the ' +
+      'Workflows tab. By default only one workspace is active. Enabling additional workspaces unlocks ' +
+      'workspace-specific tools, prompts, and task types. The step completes when at least one ' +
+      'non-default workspace has been explicitly enabled.',
     prerequisiteKeys: ['profile_confirm'],
   },
   {
@@ -251,24 +251,24 @@ const FEATURES: TutorFeature[] = [
   },
   {
     key: 'domain_switch',
-    label: 'Switch between workspace domains',
+    label: 'Switch between ops workspaces',
     category: 'workspace',
     version: 1,
     priority: 10,
-    completionSignal: 'user has used 2+ domains',
+    completionSignal: 'user has used 2+ workspaces',
     routes: [CHAT_WORKSPACE],
     targetIds: [
       'desktop.header.domain_selector',
       'business.switcher.domain',
     ],
-    instruction: 'Switch to a different workspace domain to explore what each one offers.',
+    instruction: 'Switch to a different ops workspace to explore what each one offers.',
     spokenHint:
-      'Try switching between domains -- finance, engineering, or growth. Each one gives the agent a different toolkit.',
+      'Try switching between workspaces -- finance, engineering, or growth. Each one gives the agent a different toolkit.',
     conversationContext:
-      'The user should switch between at least two workspace domains (finance, engineering, growth). ' +
-      'The domain selector is in the desktop header and also available in the business switcher. ' +
-      'Each domain scopes the agent to different tools, integrations, and task types. The step ' +
-      'completes when the user has accessed at least two different domains.',
+      'The user should switch between at least two ops workspaces (finance, engineering, growth). ' +
+      'The workspace selector is in the desktop header and also available in the business switcher. ' +
+      'Each workspace scopes the agent to different tools, integrations, and task types. The step ' +
+      'completes when the user has accessed at least two different workspaces.',
     prerequisiteKeys: ['workspace_access'],
   },
 ];

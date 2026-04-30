@@ -113,7 +113,9 @@ function resolveDomainFallbackPath(): string {
     const lastBase = String(localStorage.getItem('stimulir_last_ops_base') || '').trim();
     if (lastBase.startsWith('/mobile/')) return lastBase;
 
-    const domain = String(localStorage.getItem('stimulir_last_ops_domain') || '').trim();
+    const domain = String(
+      localStorage.getItem('stimulir_last_ops_workspace') || localStorage.getItem('stimulir_last_ops_domain') || ''
+    ).trim();
     if (domain === 'engineering' || domain === 'growth' || domain === 'legal') return `/ops/${domain}/chat`;
   } catch {
     // ignore

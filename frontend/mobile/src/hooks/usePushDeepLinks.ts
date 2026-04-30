@@ -28,15 +28,15 @@ function getConsoleHost(): string {
 }
 
 function deepLinkFromParsed(parsed: ParsedDeepLink): string {
-  if (parsed.kind === 'ops-home') return `stimulir://ops/${parsed.opsDomain}`;
-  if (parsed.kind === 'ops-inbox') return `stimulir://ops/${parsed.opsDomain}/inbox`;
-  if (parsed.kind === 'ops-inbox-new') return `stimulir://ops/${parsed.opsDomain}/inbox/new`;
+  if (parsed.kind === 'ops-home') return `stimulir://ops/${parsed.opsWorkspace}`;
+  if (parsed.kind === 'ops-inbox') return `stimulir://ops/${parsed.opsWorkspace}/inbox`;
+  if (parsed.kind === 'ops-inbox-new') return `stimulir://ops/${parsed.opsWorkspace}/inbox/new`;
   if (parsed.kind === 'ops-inbox-session') {
-    return `stimulir://ops/${parsed.opsDomain}/inbox/${encodeURIComponent(parsed.sessionId)}`;
+    return `stimulir://ops/${parsed.opsWorkspace}/inbox/${encodeURIComponent(parsed.sessionId)}`;
   }
-  if (parsed.kind === 'ops-live') return `stimulir://ops/${parsed.opsDomain}/live`;
-  if (parsed.kind === 'ops-more') return `stimulir://ops/${parsed.opsDomain}/more`;
-  if (parsed.kind === 'task') return `stimulir://task/${encodeURIComponent(parsed.taskId)}?domain=${parsed.opsDomain}`;
+  if (parsed.kind === 'ops-live') return `stimulir://ops/${parsed.opsWorkspace}/live`;
+  if (parsed.kind === 'ops-more') return `stimulir://ops/${parsed.opsWorkspace}/more`;
+  if (parsed.kind === 'task') return `stimulir://task/${encodeURIComponent(parsed.taskId)}?workspace=${parsed.opsWorkspace}&domain=${parsed.opsWorkspace}`;
   if (parsed.kind === 'managed-auth') {
     const requestQuery = parsed.requestId ? `&request_id=${encodeURIComponent(parsed.requestId)}` : '';
     return `stimulir://managed-auth?url=${encodeURIComponent(parsed.url)}${requestQuery}`;
@@ -46,7 +46,7 @@ function deepLinkFromParsed(parsed: ParsedDeepLink): string {
     return `stimulir://managed-auth-complete${requestQuery}`;
   }
   if (parsed.kind === 'webapp') return `stimulir://webapp?url=${encodeURIComponent(parsed.url)}`;
-  return `stimulir://context/${encodeURIComponent(parsed.taskId)}?domain=${parsed.opsDomain}`;
+  return `stimulir://context/${encodeURIComponent(parsed.taskId)}?workspace=${parsed.opsWorkspace}&domain=${parsed.opsWorkspace}`;
 }
 
 function deepLinkFromMobilePath(path: string, search: string): string | null {

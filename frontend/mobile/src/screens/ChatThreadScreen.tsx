@@ -32,7 +32,7 @@ import {
   type LocalChatSession,
   upsertLocalChatSession,
 } from '../lib/chat-history';
-import { normalizeOpsDomain, toDomainTag } from '../navigation/domain-routing';
+import { normalizeOpsWorkspace, toWorkspaceTag } from '../navigation/domain-routing';
 import type { RootStackParamList } from '../navigation/types';
 import { fixturesEnabled, getFixtureChatSessions } from '../lib/parity-fixtures';
 import { MobileBottomTabs, type BottomTabKey } from '../components/mobile/MobileBottomTabs';
@@ -41,7 +41,7 @@ import { PreviewIndicator } from '../components/mobile/PreviewIndicator';
 import { parseArtifactsFromText, type ParsedArtifact } from '../lib/artifacts';
 import { useMonthScope, monthScopeKey, type MonthScope } from '../state/month-scope';
 import { useProfiles } from '../state/profile';
-import { useOpsDomain } from '../state/ops-domain';
+import { useOpsWorkspace } from '../state/ops-domain';
 import type { Task } from '../types/api';
 import type { OpsDomain } from '../lib/ops-domain';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '../lib/growth-board-mapper';
@@ -642,7 +642,7 @@ export function ChatThreadScreen() {
   const sendInFlightRef = useRef(false);
   const { monthScope } = useMonthScope();
   const { profiles, selectedProfileId, setSelectedProfileId, loading: profilesLoading } = useProfiles();
-  const { setOpsDomain } = useOpsDomain();
+  const { setOpsWorkspace } = useOpsWorkspace();
   const { availableWorkspaces, defaultWorkspace, getWorkspace, isWorkerAccessible, isWorkspaceAccessible } = useBusinessAiAccess(selectedProfileId);
   const compactWidth = windowWidth <= 440;
   const shortHeight = windowHeight <= 760;
@@ -652,7 +652,7 @@ export function ChatThreadScreen() {
   const toolbarIconSize = compactUi ? 18 : 20;
 
   const mode: 'new' | 'session' = route.name === 'ChatThreadSession' ? 'session' : 'new';
-  const routeDomain = normalizeOpsDomain(route.params?.opsDomain || 'finance');
+  const routeDomain = normalizeOpsWorkspace(route.params?.opsWorkspace || route.params?.opsDomain || 'finance');
   if (!sessionIdRef.current) {
     sessionIdRef.current = mode === 'session' ? String(route.params?.sessionId || '') : makeId('session');
   }
@@ -1196,7 +1196,9 @@ export function ChatThreadScreen() {
         mode: 'chat' as const,
         messages: payloadMessages,
         context: {
-          domain: toDomainTag(routeDomain),
+          domain: toWorkspaceTag(routeDomain),
+          opsWorkspace: toWorkspaceTag(routeDomain),
+          opsDomain: toWorkspaceTag(routeDomain),
           platform: 'mobile',
           modeContext: isTaskThread ? 'task_thread' : 'chat_thread',
           threadType: isTaskThread ? (effectiveTaskIds.length > 1 ? 'task_list_thread' : 'task_thread') : 'workspace_thread',
@@ -1463,13 +1465,13 @@ export function ChatThreadScreen() {
   useEffect(() => {
     if (!useHomeChrome || availableWorkspaces.length === 0) return;
     if (isWorkspaceAccessible(routeDomain)) return;
-    navigation.replace('ChatThreadNew', { opsDomain: defaultWorkspace, source: 'inbox' });
+    navigation.replace('ChatThreadNew', { opsWorkspace: defaultWorkspace, opsDomain: defaultWorkspace, source: 'inbox' });
   }, [availableWorkspaces.length, defaultWorkspace, isWorkspaceAccessible, navigation, routeDomain, useHomeChrome]);
 
   const handlePrimaryModeChange = useCallback(
     (next: PrimaryMode) => {
       if (next === 'govern' && governModeEnabled) {
-        navigation.navigate('Main', { screen: 'Home', params: { opsDomain: routeDomain } });
+        navigation.navigate('Main', { screen: 'Home', params: { opsWorkspace: routeDomain, opsDomain: routeDomain } });
       }
     },
     [governModeEnabled, navigation, routeDomain]
@@ -1477,7 +1479,7 @@ export function ChatThreadScreen() {
 
   const showHistoryShortcut = !isTaskThread && entrySource === 'inbox';
   const openChatHistory = useCallback(() => {
-    navigation.navigate('Main', { screen: 'Inbox', params: { opsDomain: routeDomain } });
+    navigation.navigate('Main', { screen: 'Inbox', params: { opsWorkspace: routeDomain, opsDomain: routeDomain } });
   }, [navigation, routeDomain]);
   const handleBackPress = useCallback(() => {
     if (showHistoryShortcut) {
@@ -1485,7 +1487,7 @@ export function ChatThreadScreen() {
       return;
     }
     if (!navigation.canGoBack()) {
-      navigation.replace('ChatThreadNew', { opsDomain: routeDomain, source: 'inbox' });
+      navigation.replace('ChatThreadNew', { opsWorkspace: routeDomain, opsDomain: routeDomain, source: 'inbox' });
       return;
     }
     navigation.goBack();
@@ -1493,12 +1495,12 @@ export function ChatThreadScreen() {
 
   const switchDomainToNewChat = useCallback(
     async (nextDomain: OpsDomain) => {
-      await setOpsDomain(nextDomain);
+      await setOpsWorkspace(nextDomain);
       setDomainPickerOpen(false);
       setToolsOpen(false);
-      navigation.replace('ChatThreadNew', { opsDomain: nextDomain, source: 'inbox' });
+      navigation.replace('ChatThreadNew', { opsWorkspace: nextDomain, opsDomain: nextDomain, source: 'inbox' });
     },
-    [navigation, setOpsDomain]
+    [navigation, setOpsWorkspace]
   );
 
   const bottomTabsActive: BottomTabKey = governModeEnabled
@@ -1513,11 +1515,11 @@ export function ChatThreadScreen() {
       if (screen === 'More') {
         navigation.navigate('Main', {
           screen: 'More',
-          params: { screen: 'MoreHome', params: { opsDomain: routeDomain } },
+          params: { screen: 'MoreHome', params: { opsWorkspace: routeDomain, opsDomain: routeDomain } },
         });
         return;
       }
-      navigation.navigate('Main', { screen, params: { opsDomain: routeDomain } });
+      navigation.navigate('Main', { screen, params: { opsWorkspace: routeDomain, opsDomain: routeDomain } });
     },
     [navigation, routeDomain]
   );
@@ -2015,7 +2017,7 @@ export function ChatThreadScreen() {
           onSelectProfile={(id) => {
             void setSelectedProfileId(id);
             setBusinessOpen(false);
-            navigation.replace('ChatThreadNew', { opsDomain: routeDomain, source: 'inbox' });
+            navigation.replace('ChatThreadNew', { opsWorkspace: routeDomain, opsDomain: routeDomain, source: 'inbox' });
           }}
           onClose={() => setBusinessOpen(false)}
         />
@@ -2115,10 +2117,10 @@ export function ChatThreadScreen() {
                     </View>
                     <View style={styles.toolBody}>
                       <View style={styles.toolTopRow}>
-                        <Text style={styles.toolName}>Domain</Text>
+                        <Text style={styles.toolName}>Workspace</Text>
                         <Text style={styles.toolHandle}>{domainOptions.length} available</Text>
                       </View>
-                      <Text style={styles.toolDesc}>Switch from {routeDomainLabel} to a fresh chat in another domain.</Text>
+                      <Text style={styles.toolDesc}>Switch from {routeDomainLabel} to a fresh chat in another workspace.</Text>
                     </View>
                   </TouchableOpacity>
                 ) : null}
@@ -2178,8 +2180,8 @@ export function ChatThreadScreen() {
             <Pressable style={styles.toolsSheet} onPress={(event) => event.stopPropagation()}>
               <View style={styles.toolsHeader}>
                 <View>
-                  <Text style={styles.toolsTitle}>Domain</Text>
-                  <Text style={styles.toolsSub}>Switch from {routeDomainLabel} to another enabled domain.</Text>
+                  <Text style={styles.toolsTitle}>Workspace</Text>
+                  <Text style={styles.toolsSub}>Switch from {routeDomainLabel} to another enabled workspace.</Text>
                 </View>
                 <TouchableOpacity style={styles.toolsClose} onPress={() => setDomainPickerOpen(false)}>
                   <Icon name="x" size={16} color={colors.foreground} />

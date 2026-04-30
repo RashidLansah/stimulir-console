@@ -18,7 +18,7 @@ import { fetchNotifications, markNotificationRead, openNotification } from '../l
 import { fixturesEnabled, getFixtureNotifications } from '../lib/parity-fixtures';
 import type { RootStackParamList } from '../navigation/types';
 import { useProfiles } from '../state/profile';
-import { useOpsDomain } from '../state/ops-domain';
+import { useOpsWorkspace } from '../state/ops-domain';
 import { parseServerDeepLinkPath } from '../navigation/domain-routing';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -26,7 +26,7 @@ type Nav = NativeStackNavigationProp<RootStackParamList>;
 export function NotificationsScreen() {
   const navigation = useNavigation<Nav>();
   const { selectedProfileId } = useProfiles();
-  const { opsDomain } = useOpsDomain();
+  const { opsWorkspace: opsDomain } = useOpsWorkspace();
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -89,7 +89,7 @@ export function NotificationsScreen() {
                 try {
                   if (fixturesEnabled) {
                     if (item.task_id) {
-                      navigation.navigate('TaskDetail', { taskId: item.task_id, opsDomain });
+                      navigation.navigate('TaskDetail', { taskId: item.task_id, opsWorkspace: opsDomain, opsDomain });
                     }
                     setItems((cur) => cur.map((n) => (n.id === item.id ? { ...n, is_read: true } : n)));
                     return;
@@ -97,21 +97,24 @@ export function NotificationsScreen() {
                   const res = await openNotification(item.id);
                   const parsed = parseServerDeepLinkPath(res.deep_link_path);
                   if (parsed?.kind === 'task') {
-                    navigation.navigate('TaskDetail', {
-                      taskId: parsed.taskId,
-                      opsDomain: parsed.opsDomain,
-                    });
-                  } else if (parsed?.kind === 'context') {
-                    navigation.navigate('TaskDetail', {
-                      taskId: parsed.taskId,
-                      opsDomain: parsed.opsDomain,
-                      focusAsk: true,
-                    });
-                  } else if (item.task_id) {
-                    navigation.navigate('TaskDetail', {
-                      taskId: item.task_id,
-                      opsDomain,
-                    });
+	                    navigation.navigate('TaskDetail', {
+	                      taskId: parsed.taskId,
+	                      opsWorkspace: parsed.opsWorkspace,
+	                      opsDomain: parsed.opsWorkspace,
+	                    });
+	                  } else if (parsed?.kind === 'context') {
+	                    navigation.navigate('TaskDetail', {
+	                      taskId: parsed.taskId,
+	                      opsWorkspace: parsed.opsWorkspace,
+	                      opsDomain: parsed.opsWorkspace,
+	                      focusAsk: true,
+	                    });
+	                  } else if (item.task_id) {
+	                    navigation.navigate('TaskDetail', {
+	                      taskId: item.task_id,
+	                      opsWorkspace: opsDomain,
+	                      opsDomain,
+	                    });
                   }
                 } catch {
                   // ignore

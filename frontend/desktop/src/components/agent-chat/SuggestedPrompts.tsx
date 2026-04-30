@@ -18,7 +18,10 @@ export function SuggestedPrompts({
 }: SuggestedPromptsProps) {
   if (hasMessages || prompts.length === 0) return null;
 
-  const rows = [prompts.slice(0, 4), prompts.slice(4, 7)].filter((row) => row.length > 0);
+  const rows: OpsEmptyStatePrompt[][] = [];
+  for (let index = 0; index < prompts.length; index += 4) {
+    rows.push(prompts.slice(index, index + 4));
+  }
 
   return (
     <div className={cn('mx-auto flex max-w-4xl flex-col items-center gap-3', className)}>

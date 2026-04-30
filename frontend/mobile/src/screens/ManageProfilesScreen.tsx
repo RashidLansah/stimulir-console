@@ -2544,9 +2544,9 @@ function BusinessProfileOverviewPanel({
       <ProfileOverviewPanel title="Stimulir Setup" icon="layers">
         <ProfileOverviewRow
           icon="grid"
-          label="Enabled Domains"
+          label="Enabled Workspaces"
           value={workspaceLabels.join(', ')}
-          meta={`${workspaceLabels.length} domain${workspaceLabels.length === 1 ? '' : 's'}`}
+          meta={`${workspaceLabels.length} workspace${workspaceLabels.length === 1 ? '' : 's'}`}
         />
         <ProfileOverviewRow
           icon="link"
@@ -6140,7 +6140,7 @@ function BusinessProfileEditorModal({
 
                 <View style={styles.inlineSection}>
                   <View style={styles.inlineSectionTitleRow}>
-                    <Text style={styles.inlineSectionTitle}>Audit Mode by Domain</Text>
+                    <Text style={styles.inlineSectionTitle}>Audit Mode by Workspace</Text>
                     {workspaceAuditFeature?.is_preview ? <PreviewIndicator /> : null}
                   </View>
                   <Text style={styles.tabPlaceholderBody}>

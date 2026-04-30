@@ -1,13 +1,14 @@
 import { fetchStartupJson } from '@/lib/api/startup-auth';
 import type { BusinessProfile } from '@/components/profile/BusinessProfileCard';
 
-export type OpsDomain = 'finance' | 'engineering' | 'growth' | 'legal';
+export type OpsWorkspace = 'finance' | 'engineering' | 'growth' | 'legal';
+export type OpsDomain = OpsWorkspace;
 
 export interface OpsBootstrapAiAccessToggle {
   scope: 'workspace' | 'worker' | 'feature';
   key: string;
   label: string;
-  workspace?: OpsDomain | null;
+  workspace?: OpsWorkspace | null;
   business_enabled: boolean;
   platform_enabled: boolean;
   effective_enabled: boolean;
@@ -20,8 +21,8 @@ export interface OpsBootstrapAiAccessToggle {
 export interface OpsBootstrapAiAccess {
   business_profile_id: string;
   is_superadmin: boolean;
-  default_workspace: OpsDomain | null;
-  available_workspaces: OpsDomain[];
+  default_workspace: OpsWorkspace | null;
+  available_workspaces: OpsWorkspace[];
   workspaces: OpsBootstrapAiAccessToggle[];
   workers: OpsBootstrapAiAccessToggle[];
   features: OpsBootstrapAiAccessToggle[];
@@ -46,7 +47,8 @@ export interface OpsEmptyStatePrompt {
 }
 
 export interface OpsBootstrapResponse {
-  ops_domain: OpsDomain;
+  ops_workspace: OpsWorkspace;
+  ops_domain: OpsWorkspace;
   month?: string | null;
   fetched_at: string;
   profiles: BusinessProfile[];
@@ -57,7 +59,8 @@ export interface OpsBootstrapResponse {
 }
 
 export interface OpsBootstrapParams {
-  ops_domain: OpsDomain;
+  ops_workspace?: OpsWorkspace;
+  ops_domain?: OpsWorkspace;
   month?: string | null;
   business_profile_id?: string | null;
   skip?: number;
@@ -73,7 +76,8 @@ export async function fetchOpsBootstrap(
     accessToken: options.accessToken,
     businessProfileId: params.business_profile_id || null,
     params: {
-      ops_domain: params.ops_domain,
+      ops_workspace: params.ops_workspace || params.ops_domain || 'finance',
+      ops_domain: params.ops_domain || params.ops_workspace || 'finance',
       month: params.month || undefined,
       business_profile_id: params.business_profile_id || undefined,
       skip: params.skip ?? 0,
