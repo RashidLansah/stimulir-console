@@ -3,7 +3,9 @@ import {
   isInlineWidgetArtifactPayload,
   normalizeMarkdownForDisplay,
   parseArtifactsFromText,
+  parseInlineContentBlocks,
   stripArtifactMarkupFromText,
+  stripControlMarkupFromText,
   toArtifactType,
 } from './parser';
 
@@ -82,6 +84,52 @@ describe('artifact parser', () => {
     ).toBe(false);
   });
 
+  it('parses fenced interactive html as an inline widget instead of markdown code', () => {
+    const html = `
+      <div data-stimulir-widget="seed-choice">
+        <h3>Choose seed data</h3>
+        <button onclick="sendPrompt('Start fresh')">Start fresh</button>
+      </div>
+    `;
+    const blocks = parseInlineContentBlocks(`Before\n\n\`\`\`html\n${html}\n\`\`\`\n\nAfter`);
+
+    expect(blocks).toEqual([
+      { kind: 'text', content: 'Before' },
+      { kind: 'html_widget', html: html.trim() },
+      { kind: 'text', content: 'After' },
+    ]);
+  });
+
+  it('hides transient streaming widget prefix shards before html arrives', () => {
+    expect(parseInlineContentBlocks('Summary ready.\n\n|', true)).toEqual([
+      { kind: 'text', content: 'Summary ready.' },
+      { kind: 'html_widget_loading' },
+    ]);
+    expect(parseInlineContentBlocks('Summary ready.\n\nI', true)).toEqual([
+      { kind: 'text', content: 'Summary ready.' },
+      { kind: 'html_widget_loading' },
+    ]);
+    expect(parseInlineContentBlocks('Summary ready.\n\n\u2502', true)).toEqual([
+      { kind: 'text', content: 'Summary ready.' },
+      { kind: 'html_widget_loading' },
+    ]);
+    expect(parseInlineContentBlocks('```html\n|', true)).toEqual([
+      { kind: 'html_widget_loading' },
+    ]);
+    expect(parseInlineContentBlocks('```html\n\u2502', true)).toEqual([
+      { kind: 'html_widget_loading' },
+    ]);
+  });
+
+  it('strips tool-intent and provider control payloads from visible text', () => {
+    const output = stripControlMarkupFromText(
+      'Ready.\n<tool_intents>{"tool":"x"}</tool_intents>\n<minimax:tool_call><invoke name="x"></invoke></minimax:tool_call>\nDone.',
+    );
+
+    expect(output).toBe('Ready.\n\nDone.');
+    expect(normalizeMarkdownForDisplay('Ready.\n```json\n{"tool_intents":[{"tool":"x"}]}\n```\nDone.')).toBe('Ready.\n\nDone.');
+  });
+
   it('strips complete artifact markup from visible content', () => {
     const text = `Intro\n<antArtifact identifier="a1" type="text/markdown" title="T"># hello</antArtifact>\nTail`;
     expect(stripArtifactMarkupFromText(text)).toBe('Intro\n\nTail');
@@ -125,6 +173,17 @@ describe('artifact parser', () => {
     expect(output).toContain('| --- | --- | --- | --- |');
     expect(output).toContain('| P2 | Supabase | needs_context | £18.56 |');
     expect(output).toContain('| P3 | Apple | pending | £49.99 |');
+  });
+
+  it('repairs provider-fused prose word/number spacing without changing month labels', () => {
+    const input = 'The9 blocked tasks came from16 April. Approve the6 auto-matched items by M12. Revenue is GBP90.00.';
+    const output = normalizeMarkdownForDisplay(input);
+
+    expect(output).toContain('The 9 blocked tasks');
+    expect(output).toContain('from 16 April');
+    expect(output).toContain('the 6 auto-matched items');
+    expect(output).toContain('M12');
+    expect(output).toContain('GBP 90.00');
   });
 
   it('repairs malformed leading "I" plus collapsed pipe rows', () => {

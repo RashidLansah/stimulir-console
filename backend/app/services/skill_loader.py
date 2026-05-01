@@ -42,6 +42,8 @@ class SkillDefinition:
     __slots__ = (
         "id", "name", "domain", "version", "trigger_patterns",
         "output_format", "requires_data", "context_vars", "widget_type", "inline",
+        "primary_capability", "primary_capability_args", "auto_dispatch_on_empty_tool_intent",
+        "auto_dispatch_requires_artifact",
         "skill_md_content", "schema",
     )
 
@@ -56,6 +58,11 @@ class SkillDefinition:
         self.context_vars: dict[str, Any] = schema.get("context_vars", {})
         self.widget_type: str = schema.get("widget_type", "")
         self.inline: bool = schema.get("inline", False)
+        self.primary_capability: str = str(schema.get("primary_capability") or "").strip()
+        primary_args = schema.get("primary_capability_args")
+        self.primary_capability_args: dict[str, Any] = primary_args if isinstance(primary_args, dict) else {}
+        self.auto_dispatch_on_empty_tool_intent: bool = bool(schema.get("auto_dispatch_on_empty_tool_intent", False))
+        self.auto_dispatch_requires_artifact: bool = bool(schema.get("auto_dispatch_requires_artifact", False))
         self.skill_md_content: str = skill_md
         self.schema: dict[str, Any] = schema
 
@@ -685,6 +692,10 @@ async def match_and_format_skill(
         "output_format": skill.output_format,
         "inline": skill.inline,
         "widget_type": skill.widget_type,
+        "primary_capability": skill.primary_capability,
+        "primary_capability_args": skill.primary_capability_args,
+        "auto_dispatch_on_empty_tool_intent": skill.auto_dispatch_on_empty_tool_intent,
+        "auto_dispatch_requires_artifact": skill.auto_dispatch_requires_artifact,
     }
     return context_block, metadata
 
@@ -734,6 +745,10 @@ def restore_skill_from_context(
         "output_format": skill.output_format,
         "inline": skill.inline,
         "widget_type": skill.widget_type,
+        "primary_capability": skill.primary_capability,
+        "primary_capability_args": skill.primary_capability_args,
+        "auto_dispatch_on_empty_tool_intent": skill.auto_dispatch_on_empty_tool_intent,
+        "auto_dispatch_requires_artifact": skill.auto_dispatch_requires_artifact,
     }
     return context_block, metadata
 

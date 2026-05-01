@@ -94,8 +94,9 @@ def build_workbook_artifact_authoring_contract(dataset_hint: str = "financial mo
         "- Input/assumption cells should be editable and should not contain formulas.\n"
         "- Set `capabilities.editable = true`, `capabilities.formulas = true`, `capabilities.export = true`, `capabilities.sortable = false`, and `capabilities.filterable = false` unless sorting/filtering is genuinely useful.\n"
         "- Include computed preview `value` fields for every formula cell so the workbook renders before export and recalculates after edits.\n"
+        "- If the workbook is large, keep each sheet compact rather than risking truncation; a complete valid workbook is better than an exhaustive partial one.\n"
         "- Do not stop early: close the root JSON object and then close the </antArtifact> tag.\n"
-        "- Before sending, validate mentally that every array/object is closed and the JSON would parse with `JSON.parse(...)`."
+        "- Before sending, validate mentally that every array/object is closed, every sheet has `columns` and `rows`, and the JSON would parse with `JSON.parse(...)`."
     )
 
 
@@ -549,6 +550,10 @@ def artifact_is_valid(artifact_type: str, content: str) -> Tuple[bool, str]:
         artifact_id = str(payload.get("grid_id") or payload.get("workbook_id") or "").strip()
         if not artifact_id:
             return False, "missing_fields:workbook_id" if artifact_type == WORKBOOK_ARTIFACT_TYPE else "missing_fields:grid_id"
+        if artifact_type == WORKBOOK_ARTIFACT_TYPE:
+            capabilities = payload.get("capabilities")
+            if not isinstance(capabilities, dict):
+                return False, "missing_fields:capabilities"
 
         model = payload.get("model")
         if not isinstance(model, dict):
@@ -599,10 +604,47 @@ def artifact_is_valid(artifact_type: str, content: str) -> Tuple[bool, str]:
             )
             if not has_multi_sheet_shape and not has_single_sheet_shape:
                 return False, "missing_fields:sheets"
+            if has_multi_sheet_shape:
+                sheet_items: list[Any] = []
+                for candidate in (sheets, tabs, detail_sections):
+                    if isinstance(candidate, list) and candidate:
+                        sheet_items = candidate
+                        break
+                if not all(isinstance(sheet, dict) for sheet in sheet_items):
+                    return False, "invalid_sheets_shape"
+                for sheet in sheet_items:
+                    columns = sheet.get("columns")
+                    rows = sheet.get("rows")
+                    values = sheet.get("values")
+                    if not isinstance(columns, list) or not columns:
+                        return False, "missing_fields:columns"
+                    if not all(isinstance(column, dict) for column in columns):
+                        return False, "invalid_columns_shape"
+                    if rows is not None:
+                        if not isinstance(rows, list):
+                            return False, "missing_fields:rows"
+                        if not all(isinstance(row, (dict, list)) for row in rows):
+                            return False, "invalid_rows_shape"
+                    elif values is not None:
+                        if not isinstance(values, list):
+                            return False, "missing_fields:rows"
+                    else:
+                        return False, "missing_fields:rows"
             if has_single_sheet_shape:
                 columns = model.get("columns")
                 if not isinstance(columns, list) or not columns:
                     return False, "missing_fields:columns"
+                if not all(isinstance(column, dict) for column in columns):
+                    return False, "invalid_columns_shape"
+                rows = model.get("rows")
+                values = model.get("values")
+                if rows is not None:
+                    if not isinstance(rows, list):
+                        return False, "missing_fields:rows"
+                    if not all(isinstance(row, (dict, list)) for row in rows):
+                        return False, "invalid_rows_shape"
+                elif values is not None and not isinstance(values, list):
+                    return False, "missing_fields:rows"
             return True, "ok"
 
         return False, "invalid_kind"

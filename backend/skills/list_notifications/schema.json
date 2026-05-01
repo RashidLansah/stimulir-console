@@ -1,0 +1,28 @@
+{
+  "id": "list_notifications",
+  "name": "List Notifications",
+  "domain": "",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "list notifications",
+    "show my notifications",
+    "what notifications do i have",
+    "unread notifications",
+    "recent notifications",
+    "notification summary",
+    "notifications for me",
+    "any new notifications",
+    "what's new",
+    "alerts and notifications",
+    "my alerts",
+    "notification count",
+    "how many notifications",
+    "pending notifications",
+    "notification history",
+    "view notifications",
+    "get notifications"
+  ],
+  "output_format": "json",
+  "requires_data": [],
+  "capability": "list_notifications"
+}

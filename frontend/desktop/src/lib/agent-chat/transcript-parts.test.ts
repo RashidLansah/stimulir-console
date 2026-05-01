@@ -128,6 +128,26 @@ describe('transcript-parts', () => {
     expect(String((parts[0] as { text?: string })?.text || '').trim()).toBe('Baseline ready.');
   });
 
+  it('strips restored tool-intent control JSON from text parts', () => {
+    const hydrated = hydrateMessageTranscript(
+      makeMessage({
+        content: 'Building the workbook.\n```json\n{"tool_intents":[{"tool":"generate_financial_model_workbook","args":{"sourcePromptRef":"latest_user_message"}}]}\n```',
+        contentParts: [
+          {
+            type: 'text',
+            text: 'Building the workbook.\n```json\n{"tool_intents":[{"tool":"generate_financial_model_workbook","args":{"sourcePromptRef":"latest_user_message"}}]}\n```',
+            streaming: false,
+          },
+        ],
+      }),
+    );
+
+    const parts = hydrated.contentParts || [];
+    expect(parts).toEqual([
+      { type: 'text', text: 'Building the workbook.', streaming: false },
+    ]);
+  });
+
   it('strips bare and escaped MiniMax tool-call markup restored from persisted transcripts', () => {
     const hydrated = hydrateMessageTranscript(
       makeMessage({

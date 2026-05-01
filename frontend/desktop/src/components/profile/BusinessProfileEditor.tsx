@@ -66,6 +66,7 @@ import {
   LedgerVatPeriodRecord,
   LedgerVatReturnRecord,
   PROVIDER_ICONS,
+  getProviderIcon,
   Integration,
   Provider,
 } from '@/lib/types/integration';
@@ -3371,13 +3372,14 @@ export function BusinessProfileEditor({
         <div className="space-y-2">
           {(rows as LedgerLiquiditySourceRecord[]).map((row) => {
             const selectedAccountId = row.mapped_account_id || '';
+            const providerIcon = getProviderIcon(row.provider);
             return (
               <div key={row.id} className="rounded-lg border border-border bg-secondary/10 p-3">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
-                      {PROVIDER_ICONS[row.provider] ? (
-                        <img src={PROVIDER_ICONS[row.provider]} alt={row.provider} className="h-5 w-5 rounded-sm object-contain" />
+                      {providerIcon ? (
+                        <img src={providerIcon} alt={row.provider} className="h-5 w-5 rounded-sm object-contain" />
                       ) : null}
                       <p className="text-sm font-semibold text-foreground">{row.display_name}</p>
                     </div>
@@ -3892,6 +3894,7 @@ export function BusinessProfileEditor({
         : ownerEmail
           ? `Connected by ${ownerEmail}`
           : null;
+    const providerIcon = getProviderIcon(provider.key);
 
     return (
       <div
@@ -3907,9 +3910,9 @@ export function BusinessProfileEditor({
       >
         <div className="flex items-start gap-3">
           <div className="h-9 w-9 sm:h-10 sm:w-10 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0 overflow-hidden">
-            {PROVIDER_ICONS[provider.key] ? (
+            {providerIcon ? (
               <img
-                src={PROVIDER_ICONS[provider.key]}
+                src={providerIcon}
                 alt={provider.display_name}
                 className={cn(
                   "h-7 w-7",

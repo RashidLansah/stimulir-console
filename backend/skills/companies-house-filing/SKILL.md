@@ -11,6 +11,18 @@ Drive UK Companies House filings end-to-end from a connected browser: authentica
 
 This skill covers every form that lives on WebFiling (`ewf.companieshouse.gov.uk`) plus the separate Registered Email Address service (`find-and-update.company-information.service.gov.uk/registered-email-address`). Address changes, officer appointments, PSC changes, share allotments, confirmation statements, and company name changes all follow a common pattern, with specifics per form captured in `references/`.
 
+## Output format
+
+Use **tool_intents** for filing preparation work. Do not emit raw HTML widgets or long filing packets directly in chat.
+
+When the user asks to prepare a filing, emit `generate_companies_house_filing_packet` with structured values you have inferred and `sourcePromptRef: "latest_user_message"` when the latest user message contains the source instructions:
+
+```json
+{"tool_intents":[{"tool":"generate_companies_house_filing_packet","operation":"action","args":{"filingIntent":"change registered office address","formCode":"AD01","companyName":"Example Ltd","companyNumber":"12345678","currentValues":{},"proposedValues":{},"sourcePromptRef":"latest_user_message"}}]}
+```
+
+The capability returns a queued worker card and a reviewable Markdown filing packet. Actual WebFiling submission is still a separate browser-confirmed workflow: pause for credentials, show the Check your answers screen, and ask for explicit confirmation before clicking Submit.
+
 ## When to use which form
 
 Pick the form based on what's changing. Full catalogue in `references/forms-catalog.md`. The most common:

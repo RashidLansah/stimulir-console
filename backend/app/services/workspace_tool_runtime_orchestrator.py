@@ -38,6 +38,9 @@ from app.services.credit_meter import (
     track_credits_usage,
 )
 from app.services.context_studio_artifacts import (
+    GRID_ARTIFACT_TYPE,
+    WORKBOOK_ARTIFACT_TYPE,
+    artifact_is_valid,
     extract_artifacts_from_text,
     normalize_chat_markdown_content,
     looks_like_html_style_fragment,
@@ -92,6 +95,13 @@ from app.services.tool_runtime.base import ToolIntent, normalize_tool_intent
 from app.services.runtime_policy import RuntimePolicy, get_runtime_policy
 
 logger = logging.getLogger(__name__)
+
+
+FINANCIAL_MODELING_RAW_ARTIFACT_ABORT_MESSAGE = (
+    "I stopped this because Financial Modeling started writing a raw workbook artifact. "
+    "Workbook generation must run through the `generate_financial_model_workbook` capability with structured assumptions. "
+    "Please provide explicit Bull/Bear scenario targets or deltas before generating."
+)
 
 
 @dataclass(frozen=True)
@@ -612,7 +622,7 @@ class StreamChunker:
 
     def __init__(self, sse_fn):
         self._sse = sse_fn  # function to serialize an SSE event dict → str
-        self._mode: str = "idle"  # idle | prose | widget | artifact | tool_call
+        self._mode: str = "idle"  # idle | prose | widget | artifact | tool_call | tool_intent
         self._chunk_idx: int = 0
         self._buffer: str = ""
         self._widget_tag: str = "div"  # tag name of the current widget root
@@ -629,8 +639,8 @@ class StreamChunker:
     def flush(self) -> list[str]:
         """Flush remaining buffer at end of stream."""
         events: list[str] = []
-        if self._mode in {"artifact", "tool_call"}:
-            # Artifact/tool-call markup is processed post-stream. Never leak it
+        if self._mode in {"artifact", "tool_call", "tool_intent"}:
+            # Artifact/tool-call/tool-intent markup is processed post-stream. Never leak it
             # as visible prose if the provider ends without a closing tag.
             self._buffer = ""
             return events
@@ -684,6 +694,11 @@ class StreamChunker:
                 consumed = self._drain_tool_call(events)
                 if not consumed:
                     break
+
+            elif self._mode == "tool_intent":
+                consumed = self._drain_tool_intent(events)
+                if not consumed:
+                    break
         return events
 
     def _drain_prose(self, events: list[str]) -> bool:
@@ -713,6 +728,17 @@ class StreamChunker:
             self._buffer = self._buffer[tool_call_match.start():]
             return True
 
+        tool_intent_start = self._find_tool_intent_start(self._buffer)
+        if tool_intent_start is not None:
+            prose = self._buffer[:tool_intent_start]
+            if prose.strip():
+                events.append(self._sse({"type": "content", "content": prose}))
+            events.append(self._sse({"type": "chunk_end", "chunk_id": f"c-{self._chunk_idx}"}))
+            self._chunk_idx += 1
+            self._mode = "tool_intent"
+            self._buffer = self._buffer[tool_intent_start:]
+            return True
+
         # Look for widget start: blank line followed by <div style= or <svg style=
         match = re.search(r"\n\s*\n\s*(?=<(?:div|svg)\b)", self._buffer, re.IGNORECASE)
         if match:
@@ -735,8 +761,8 @@ class StreamChunker:
                 return True
 
         # No widget or artifact transition found — emit safe prose
-        # Hold back enough tail to detect partial artifact, widget, or provider
-        # tool-call tags before they leak into visible prose.
+        # Hold back enough tail to detect partial artifact, widget, provider
+        # tool-call, or JSON tool-intent blocks before they leak into visible prose.
         hold = 32
         safe = len(self._buffer) - hold
         if safe > 0:
@@ -745,6 +771,39 @@ class StreamChunker:
             events.append(self._sse({"type": "content", "content": emit}))
             return True
         return False  # need more data
+
+    @classmethod
+    def _find_tool_intent_start(cls, text: str) -> int | None:
+        """Find a model-emitted tool_intents control block in a prose buffer."""
+        sample = str(text or "")
+        lowered = sample.lower()
+        if "tool_intents" not in lowered and "<tool_intents" not in lowered:
+            return None
+
+        candidates: list[int] = []
+        xml_index = lowered.find("<tool_intents")
+        if xml_index >= 0:
+            candidates.append(xml_index)
+
+        for match in re.finditer(r"```(?:json)?\s*\{[\s\S]{0,4096}?\"tool_intents\"", sample, re.IGNORECASE):
+            candidates.append(match.start())
+
+        for match in re.finditer(r"(?m)^\s*(?:json\s*)?(\{\s*\"tool_intents\")", sample, re.IGNORECASE):
+            candidates.append(match.start())
+
+        intent_index = lowered.find('"tool_intents"')
+        if intent_index >= 0:
+            fence_index = lowered.rfind("```", 0, intent_index)
+            if fence_index >= 0 and intent_index - fence_index <= 4096:
+                candidates.append(fence_index)
+
+            brace_index = lowered.rfind("{", 0, intent_index)
+            if brace_index >= 0 and intent_index - brace_index <= 2048:
+                prefix = sample[brace_index:intent_index]
+                if re.match(r"\{\s*\"?$", prefix):
+                    candidates.append(brace_index)
+
+        return min(candidates) if candidates else None
 
     def _drain_widget(self, events: list[str]) -> bool:
         """Process buffer in widget mode. Returns True if progress was made."""
@@ -809,6 +868,36 @@ class StreamChunker:
 
         return False
 
+    def _drain_tool_intent(self, events: list[str]) -> bool:
+        """Silently absorb JSON/XML tool-intent control blocks."""
+        stripped = self._buffer.lstrip()
+        lowered = stripped.lower()
+
+        if lowered.startswith("<tool_intents"):
+            close_match = re.search(r"</tool_intents\s*>", stripped, re.IGNORECASE)
+            if not close_match:
+                return False
+            self._buffer = stripped[close_match.end():]
+        elif lowered.startswith("```"):
+            first_newline = stripped.find("\n")
+            search_from = first_newline + 1 if first_newline >= 0 else 3
+            close_index = stripped.find("```", search_from)
+            if close_index < 0:
+                return False
+            self._buffer = stripped[close_index + 3 :]
+        else:
+            brace_index = stripped.find("{")
+            if brace_index < 0:
+                return False
+            end_index = WorkspaceToolRuntimeOrchestrator._find_balanced_json_object_end(stripped, brace_index)
+            if end_index is None:
+                return False
+            self._buffer = stripped[end_index:]
+
+        self._mode = "prose"
+        events.append(self._sse({"type": "chunk_start", "chunk_id": f"c-{self._chunk_idx}", "chunk_type": "prose"}))
+        return True
+
     @staticmethod
     def _find_balanced_close(html: str, tag_name: str) -> int:
         """Find end index (after closing tag) of the outermost balanced tag."""
@@ -843,6 +932,146 @@ class WorkspaceToolRuntimeOrchestrator:
         self.registry.register(MailToolAdapter(), "mailcli")
         self.registry.register(BrowserToolAdapter())
         self.registry.register(DeveloperWorkerToolAdapter(), "developer")
+
+    @staticmethod
+    def _active_tool_intent_skill(context: Optional[Dict[str, Any]]) -> dict[str, Any] | None:
+        active_skill = (context or {}).get("_active_skill")
+        if not isinstance(active_skill, dict):
+            return None
+        if str(active_skill.get("output_format") or "").strip().lower() != "tool_intents":
+            return None
+        return active_skill
+
+    @staticmethod
+    def _looks_like_unfinished_tool_intent_handoff(content: str) -> bool:
+        text = " ".join(str(content or "").strip().split()).lower()
+        if not text:
+            return True
+        patterns = (
+            r"\b(?:let me|i(?:'ll| will)|i can|i should)\s+(?:now\s+)?(?:emit|produce|send|call|invoke|run|trigger)\s+(?:the\s+)?(?:tool[_\s-]?intent|tool|capability|workflow)\b",
+            r"\b(?:emit|produce|send|call|invoke|run|trigger)ing?\s+(?:the\s+)?(?:tool[_\s-]?intent|tool|capability|workflow)\s+(?:now|next)\b",
+            r"\b(?:tool[_\s-]?intent|capability)\s+(?:now|next)\b",
+            r"\b(?:generating|creating|building)\s+(?:the\s+)?(?:artifact|workbook|report|packet)\s+(?:now|next)\b",
+        )
+        return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in patterns)
+
+    @staticmethod
+    def _tool_intent_continuation_prompt(
+        *,
+        active_skill: dict[str, Any],
+        latest_user_message: str,
+        previous_assistant_draft: str,
+    ) -> str:
+        skill_id = str(active_skill.get("skill_id") or active_skill.get("id") or "").strip()
+        skill_name = str(active_skill.get("skill_name") or active_skill.get("name") or skill_id or "matched skill").strip()
+        primary_capability = str(
+            active_skill.get("primary_capability")
+            or active_skill.get("primaryCapability")
+            or ""
+        ).strip()
+        capability_hint = (
+            f"\nPrimary capability declared by the skill schema: `{primary_capability}`."
+            if primary_capability
+            else ""
+        )
+        return (
+            "<tool_intent_turn_continuation>\n"
+            f"The previous assistant stream for `{skill_name}` (`{skill_id}`) ended without a valid `tool_intents` control block."
+            f"{capability_hint}\n"
+            "Continue the same turn. Follow the active skill instructions and capability manifest.\n"
+            "If the latest user request requires a capability/action/artifact and enough inputs are present, output ONLY a valid JSON object with `tool_intents`.\n"
+            "If inputs are missing, output exactly one concise user-facing question in plain text.\n"
+            "Do not describe that you will emit a tool intent. Do not mention this continuation instruction. Do not use code fences.\n"
+            "\nLatest user message:\n"
+            f"{latest_user_message.strip()}\n"
+            "\nPrevious assistant draft, if any:\n"
+            f"{previous_assistant_draft.strip() or '[empty]'}\n"
+            "</tool_intent_turn_continuation>"
+        )
+
+    async def _collect_direct_llm_text(
+        self,
+        *,
+        prompt: str,
+        system_prompt: str | None,
+    ) -> str:
+        collected = ""
+        async for event in self._iter_direct_llm_events(prompt=prompt, system_prompt=system_prompt):
+            if not isinstance(event, dict):
+                continue
+            event_type = str(event.get("type") or "").strip()
+            data = event.get("data") if isinstance(event.get("data"), dict) else {}
+            if event_type == "item.delta":
+                delta = str(data.get("delta") or event.get("delta") or "")
+                if delta:
+                    collected, _ = self._merge_stream_chunk(collected, delta)
+                continue
+            if event_type == "item.completed":
+                item = data.get("item") if isinstance(data.get("item"), dict) else event.get("item")
+                completed_text = ""
+                if isinstance(item, dict):
+                    item_content = item.get("content")
+                    if isinstance(item_content, list):
+                        for part in item_content:
+                            if isinstance(part, dict) and str(part.get("type") or "") == "text":
+                                text = part.get("text")
+                                if isinstance(text, str):
+                                    completed_text += text
+                if completed_text:
+                    collected, _ = self._merge_stream_chunk(collected, completed_text)
+                continue
+            if event_type == "error":
+                message = str(data.get("message") or event.get("error") or "LLM continuation failed")
+                raise RuntimeError(message)
+        return collected.strip()
+
+    async def _recover_tool_intent_continuation(
+        self,
+        *,
+        context: Optional[Dict[str, Any]],
+        messages: list[dict[str, Any]] | None,
+        system_prompt: str | None,
+        previous_assistant_draft: str,
+    ) -> tuple[list[dict[str, Any]], str]:
+        active_skill = self._active_tool_intent_skill(context)
+        if not active_skill:
+            return [], ""
+        if previous_assistant_draft.strip() and not self._looks_like_unfinished_tool_intent_handoff(previous_assistant_draft):
+            return [], ""
+
+        latest_user = str(
+            (context or {}).get("latestUserMessage")
+            or (context or {}).get("latest_user_message")
+            or self._latest_user_message(messages)
+            or ""
+        ).strip()
+        continuation_prompt = self._tool_intent_continuation_prompt(
+            active_skill=active_skill,
+            latest_user_message=latest_user,
+            previous_assistant_draft=previous_assistant_draft,
+        )
+        continuation_text = await self._collect_direct_llm_text(
+            prompt=continuation_prompt,
+            system_prompt=system_prompt,
+        )
+        if not continuation_text:
+            return [], ""
+        intents, _ = self._extract_stream_tool_intent_block(continuation_text)
+        if intents:
+            return intents, ""
+        recovered = self._recover_skill_tool_intents(
+            active_skill_id=str(active_skill.get("skill_id") or active_skill.get("id") or ""),
+            content=continuation_text,
+            messages=messages,
+        )
+        if recovered:
+            return recovered, ""
+        final_content, _ = self._finalize_stream_content(
+            continuation_text,
+            active_skill_id=str(active_skill.get("skill_id") or active_skill.get("id") or ""),
+            prompt_context=latest_user,
+        )
+        return [], final_content.strip()
 
     def resolve_lane(self, *, domain: str, context: Optional[Dict[str, Any]]) -> LaneDecision:
         ctx = context or {}
@@ -1607,6 +1836,138 @@ class WorkspaceToolRuntimeOrchestrator:
             self._sse({"type": "artifact_complete", "artifact": artifact_payload}),
         ]
 
+    @staticmethod
+    def _coerce_capability_artifact_payload(raw: Any) -> Dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        content = raw.get("content")
+        if isinstance(content, (dict, list)):
+            content = json.dumps(content, ensure_ascii=False)
+        content_text = str(content or "").strip()
+        artifact_type = str(raw.get("type") or raw.get("mimeType") or raw.get("mime_type") or "text/markdown").strip()
+        identifier = str(raw.get("identifier") or raw.get("id") or "").strip()
+        title = str(raw.get("title") or identifier or "Generated artifact").strip()
+        if not content_text or not artifact_type:
+            return None
+        return {
+            "id": str(raw.get("id") or identifier or "").strip() or identifier or title,
+            "identifier": identifier or str(raw.get("id") or "").strip() or title,
+            "title": title,
+            "type": artifact_type,
+            "content": content_text,
+        }
+
+    def _extract_capability_artifact_payloads(self, result: Any) -> List[Dict[str, Any]]:
+        if not isinstance(result, dict):
+            return []
+
+        candidates: list[Any] = [
+            result.get("artifactPayload"),
+            result.get("artifact_payload"),
+            result.get("artifact"),
+            result.get("gridArtifact"),
+            result.get("markdownArtifact"),
+        ]
+        data = result.get("data")
+        if isinstance(data, dict):
+            candidates.extend(
+                [
+                    data.get("artifactPayload"),
+                    data.get("artifact_payload"),
+                    data.get("artifact"),
+                    data.get("gridArtifact"),
+                    data.get("markdownArtifact"),
+                ]
+            )
+        cards = result.get("cards") if isinstance(result.get("cards"), list) else []
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            payload = card.get("payload") if isinstance(card.get("payload"), dict) else {}
+            candidates.extend(
+                [
+                    payload.get("artifactPayload"),
+                    payload.get("artifact_payload"),
+                    payload.get("artifact"),
+                    payload.get("gridArtifact"),
+                    payload.get("markdownArtifact"),
+                ]
+            )
+
+        artifacts: list[Dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for candidate in candidates:
+            artifact = self._coerce_capability_artifact_payload(candidate)
+            if not artifact:
+                continue
+            artifact = self._canonicalize_stream_artifact(artifact)
+            key = (str(artifact.get("identifier") or artifact.get("id") or ""), str(artifact.get("type") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            artifacts.append(artifact)
+        return artifacts
+
+    def _emit_capability_artifact_events(self, result: Any) -> List[str]:
+        events: list[str] = []
+        for artifact in self._extract_capability_artifact_payloads(result):
+            events.extend(self._emit_artifact_events(artifact))
+        return events
+
+    @staticmethod
+    def _serialize_valid_spreadsheet_payload(payload: dict[str, Any], artifact_type: str) -> str | None:
+        if artifact_type == WORKBOOK_ARTIFACT_TYPE:
+            payload = dict(payload)
+            payload["type"] = WORKBOOK_ARTIFACT_TYPE
+            workbook_id = str(payload.get("workbook_id") or payload.get("grid_id") or payload.get("id") or "workbook-artifact").strip()
+            payload["workbook_id"] = workbook_id
+            payload["grid_id"] = str(payload.get("grid_id") or workbook_id).strip() or workbook_id
+            capabilities = payload.get("capabilities") if isinstance(payload.get("capabilities"), dict) else {}
+            payload["capabilities"] = {"editable": True, "formulas": True, "sortable": False, "filterable": False, "export": True, **capabilities}
+            model = payload.get("model")
+            if isinstance(model, dict) and str(model.get("kind") or "").strip() == "workbook":
+                payload["model"] = {**model, "kind": "sheet"}
+        elif artifact_type == GRID_ARTIFACT_TYPE:
+            payload = dict(payload)
+            payload["type"] = GRID_ARTIFACT_TYPE
+            grid_id = str(payload.get("grid_id") or payload.get("id") or "grid-artifact").strip()
+            payload["grid_id"] = grid_id
+            capabilities = payload.get("capabilities") if isinstance(payload.get("capabilities"), dict) else {}
+            payload["capabilities"] = {"editable": True, **capabilities}
+        else:
+            return None
+
+        payload["schema_version"] = str(payload.get("schema_version") or "1.0.0")
+        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        ok, _ = artifact_is_valid(artifact_type, content)
+        return content if ok else None
+
+    def _canonicalize_stream_artifact(
+        self,
+        artifact: Dict[str, Any],
+        *,
+        prompt_context: str = "",
+    ) -> Dict[str, Any]:
+        artifact_type = str(artifact.get("type") or "").strip()
+        if artifact_type not in {GRID_ARTIFACT_TYPE, WORKBOOK_ARTIFACT_TYPE}:
+            return artifact
+
+        content = str(artifact.get("content") or "")
+        ok, _ = artifact_is_valid(artifact_type, content)
+        if ok:
+            return artifact
+
+        with contextlib.suppress(Exception):
+            from app.services.grid_to_xlsx import parse_grid_artifact_payload
+
+            parsed = parse_grid_artifact_payload(content)
+            if isinstance(parsed, dict):
+                serialized = self._serialize_valid_spreadsheet_payload(parsed, artifact_type)
+                if serialized:
+                    return {**artifact, "content": serialized}
+
+        return artifact
+
     def _extract_tool_intents(self, context: Optional[Dict[str, Any]]) -> List[ToolIntent]:
         ctx = context or {}
         raw = ctx.get("tool_intents")
@@ -2137,7 +2498,11 @@ class WorkspaceToolRuntimeOrchestrator:
         content: str,
         messages: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        if str(active_skill_id or "").strip() != "send_via_email":
+        skill_id = str(active_skill_id or "").strip()
+        if skill_id == "financial_modeling":
+            return []
+
+        if skill_id != "send_via_email":
             return []
 
         current = cls._parse_send_email_preview(content)
@@ -2204,11 +2569,73 @@ class WorkspaceToolRuntimeOrchestrator:
             args["body"] = body
         return [{"tool": "send_via_email", "args": args}]
 
+    @staticmethod
+    def _default_tool_intents_for_active_skill(context: Optional[Dict[str, Any]]) -> list[dict[str, Any]]:
+        active_skill = (context or {}).get("_active_skill")
+        if not isinstance(active_skill, dict):
+            return []
+        if str(active_skill.get("output_format") or "").strip().lower() != "tool_intents":
+            return []
+        auto_dispatch = active_skill.get("auto_dispatch_on_empty_tool_intent")
+        if isinstance(auto_dispatch, str):
+            auto_dispatch = auto_dispatch.strip().lower() in {"1", "true", "yes", "on"}
+        if not auto_dispatch:
+            return []
+        requires_artifact = active_skill.get("auto_dispatch_requires_artifact")
+        if isinstance(requires_artifact, str):
+            requires_artifact = requires_artifact.strip().lower() in {"1", "true", "yes", "on"}
+        if requires_artifact:
+            artifact_required = bool(
+                (context or {}).get("artifact_required")
+                or (context or {}).get("artifactRequired")
+                or (context or {}).get("require_artifact")
+                or (context or {}).get("requireArtifact")
+            )
+            if not artifact_required:
+                return []
+        tool_key = str(
+            active_skill.get("primary_capability")
+            or active_skill.get("primaryCapability")
+            or ""
+        ).strip()
+        if not tool_key:
+            return []
+        raw_args = (
+            active_skill.get("primary_capability_args")
+            if isinstance(active_skill.get("primary_capability_args"), dict)
+            else active_skill.get("primaryCapabilityArgs")
+        )
+        args = dict(raw_args) if isinstance(raw_args, dict) else {}
+        return [{"tool": tool_key, "args": args}]
+
+    def _financial_modeling_raw_artifact_abort_events(self) -> list[str]:
+        return [
+            self._sse({"type": "phase", "phase": "finalizing"}),
+            self._sse(
+                {
+                    "type": "item.completed",
+                    "data": {
+                        "item": {
+                            "item_id": "item-final",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": FINANCIAL_MODELING_RAW_ARTIFACT_ABORT_MESSAGE,
+                                }
+                            ],
+                        }
+                    },
+                }
+            ),
+            self._sse({"type": "done"}),
+        ]
+
     def _finalize_stream_content(
         self,
         content: str,
         *,
         active_skill_id: str | None = None,
+        prompt_context: str = "",
     ) -> tuple[str, List[Dict[str, Any]]]:
         raw_content = str(content or "")
         if not raw_content.strip():
@@ -2222,6 +2649,16 @@ class WorkspaceToolRuntimeOrchestrator:
         artifacts = extract_artifacts_from_text(raw_content)
         # Filter out artifacts that contain sendPrompt — these are inline widgets, not document artifacts
         artifacts = [a for a in artifacts if "sendPrompt(" not in str(a.get("content") or "")]
+        artifacts = [
+            self._canonicalize_stream_artifact(artifact, prompt_context=prompt_context or raw_content)
+            for artifact in artifacts
+        ]
+        if str(active_skill_id or "").strip() == "financial_modeling":
+            # Financial Modeling workbooks must be produced through the
+            # generate_financial_model_workbook capability. Raw model-emitted
+            # artifacts skip the structured assumption contract and make the
+            # flow look deterministic/canned, so suppress every artifact here.
+            artifacts = []
         if not artifacts:
             # Skip artifact wrapping for interactive inline widgets (they have sendPrompt calls).
             # These render inline in the chat via the frontend's InlineHtmlWidget, not in the artifact pane.
@@ -2819,6 +3256,7 @@ class WorkspaceToolRuntimeOrchestrator:
         # the tool loop manages its own tool call/result pairs within the loop.
         # Sending orphaned tool or tool_calls messages causes provider rejection:
         # "Message has tool role, but there was no previous assistant message with a tool call!"
+        prompt = self._build_prompt(messages=messages, system_prompt=system_prompt)
         conversation: List[Dict[str, Any]] = []
         # Inject capability manifest + tool_intent schema into system prompt
         augmented_system = (system_prompt or "") + tool_intent_instruction
@@ -2971,6 +3409,7 @@ class WorkspaceToolRuntimeOrchestrator:
                     final_content, recovered_artifacts = self._finalize_stream_content(
                         text_content,
                         active_skill_id=_active_skill_id,
+                        prompt_context=prompt,
                     )
                     if recovered_artifacts:
                         yield self._sse({"type": "phase", "phase": "validating_artifact"})
@@ -3051,6 +3490,7 @@ class WorkspaceToolRuntimeOrchestrator:
                         authorized_scope=authorized_scope,
                         confirmed=False,
                     )
+                    await db.commit()
 
                     # Check if the result indicates a pending confirmation
                     # (execute_capability may still return a confirmation result
@@ -3112,6 +3552,9 @@ class WorkspaceToolRuntimeOrchestrator:
                     if _cards:
                         _tool_result_payload["_extAppCards"] = _cards
                     _tool_result_payload["_invocationId"] = _invocation_id
+
+                    for _evt in self._emit_capability_artifact_events(result):
+                        yield _evt
 
                     yield self._sse({
                         "type": "tool_call_result",
@@ -3416,6 +3859,225 @@ class WorkspaceToolRuntimeOrchestrator:
 
         stream_started_at = time.monotonic()
 
+        def _hydrate_capability_latest_user_message(scope: dict[str, Any]) -> None:
+            if scope.get("latestUserMessage"):
+                return
+            latest_user = str(
+                (context or {}).get("latestUserMessage")
+                or (context or {}).get("latest_user_message")
+                or (context or {}).get("lastUserMessage")
+                or (context or {}).get("last_user_message")
+                or (context or {}).get("userPrompt")
+                or (context or {}).get("user_prompt")
+                or ""
+            ).strip()
+            if not latest_user:
+                latest_user = self._latest_user_message(messages)
+            if latest_user:
+                scope["latestUserMessage"] = latest_user
+                scope["latest_user_message"] = latest_user
+
+        async def _emit_capability_tool_intents(
+            intents: list[dict[str, Any]],
+            *,
+            lane_label: str,
+        ) -> AsyncGenerator[str, None]:
+            nonlocal _skill_activation_emitted
+            if not intents:
+                return
+            if not _skill_activation_emitted:
+                _skill_activated_event = _build_skill_event("skill_activated")
+                if _skill_activated_event:
+                    logger.info(
+                        "[skill-flow] activated skill=%s name=%s lane=%s domain=%s intents=%d",
+                        _active_skill_id or "?",
+                        _active_skill_name or "?",
+                        lane_label,
+                        domain,
+                        len(intents),
+                    )
+                    yield _skill_activated_event
+                _skill_activation_emitted = True
+
+            from app.api.business_scope import BusinessScope, authorize_business_profile_access_or_superadmin
+            from app.services.capabilities_gateway import (
+                CapabilityExecutionError,
+                execute_capability,
+                get_capability_definition,
+                normalize_capability_key,
+            )
+            from app.services.chat_capability_manifest import build_capability_scope
+
+            _DOMAIN_TO_OPS = {
+                "finance": "finance_ops",
+                "growth": "growth_ops",
+                "engineering": "engineering_ops",
+                "legal": "legal_ops",
+            }
+            _ops = _DOMAIN_TO_OPS.get(domain.strip().lower(), domain) if domain else "finance_ops"
+            _cap_scope = build_capability_scope(
+                context=context or {},
+                business_profile_id=str((context or {}).get("business_profile_id") or ""),
+                ops_domain=_ops,
+                mode="chat",
+            )
+            _hydrate_capability_latest_user_message(_cap_scope)
+
+            _auth_scope = None
+            _bp_id = self._resolve_business_profile_id(context)
+            if _bp_id:
+                try:
+                    _profile = await authorize_business_profile_access_or_superadmin(
+                        db=db,
+                        business_profile_id=_bp_id,
+                        current_user=current_user,
+                    )
+                    _auth_scope = BusinessScope(business_profile_id=_bp_id, profile=_profile)
+                except Exception:
+                    logger.debug("Capability auth scope resolution failed", exc_info=True)
+
+            for _intent in intents:
+                if not isinstance(_intent, dict):
+                    continue
+                _raw_key = str(
+                    _intent.get("tool")
+                    or _intent.get("tool_name")
+                    or _intent.get("toolName")
+                    or _intent.get("name")
+                    or ""
+                ).strip()
+                if not _raw_key:
+                    continue
+                _key = normalize_capability_key(_raw_key) or _raw_key
+                _args = _intent.get("args")
+                if _args is None and isinstance(_intent.get("arguments"), dict):
+                    _args = _intent.get("arguments")
+                _args = _args or {}
+                _args = self._repair_growth_content_chain_args(
+                    tool_key=_key,
+                    args=dict(_args),
+                    messages=messages,
+                )
+                try:
+                    get_capability_definition(_key)
+                    yield self._sse({"type": "phase", "phase": "validating_artifact"})
+                    yield self._sse(
+                        {
+                            "type": "tool_call_start",
+                            "tool_name": _key,
+                            "tool_call_id": f"skill_{_key}",
+                            "arguments": _args,
+                        }
+                    )
+                    _inv, _result = await execute_capability(
+                        db=db,
+                        request=http_request,
+                        current_user=current_user,
+                        key=_key,
+                        scope=_cap_scope,
+                        args=_args,
+                        authorized_scope=_auth_scope,
+                        confirmed=False,
+                    )
+                    await db.commit()
+                    await _persist_post_stream_capability_result(
+                        db,
+                        execution_id=_skill_execution_id,
+                        capability_key=_key,
+                        invocation=_inv,
+                        result=_result,
+                        execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                    )
+
+                    _cards = _result.get("cards") or [] if isinstance(_result, dict) else []
+                    if _cards:
+                        yield self._sse(
+                            {
+                                "type": "ext_app_cards",
+                                "invocationId": str(_inv.id),
+                                "cards": _cards,
+                                "capability": _key,
+                            }
+                        )
+
+                    _ui_actions = _result.get("uiActions") or [] if isinstance(_result, dict) else []
+                    if _ui_actions:
+                        yield self._sse({"type": "ui_actions", "actions": _ui_actions})
+
+                    for _evt in self._emit_capability_artifact_events(_result):
+                        yield _evt
+
+                    _invocation_id = str(_inv.id) if _inv else ""
+                    _result_with_cards = dict(_result) if isinstance(_result, dict) else {"success": True}
+                    if _cards:
+                        _result_with_cards["_extAppCards"] = _cards
+                        _result_with_cards["_invocationId"] = _invocation_id
+                    yield self._sse(
+                        {
+                            "type": "tool_call_result",
+                            "tool_name": _key,
+                            "tool_call_id": f"skill_{_key}",
+                            "result": _result_with_cards,
+                            "success": bool(_result.get("success")) if isinstance(_result, dict) else True,
+                        }
+                    )
+                except CapabilityExecutionError as _exc:
+                    await _update_skill_execution_outcome_durable(
+                        db,
+                        execution_id=_skill_execution_id,
+                        outcome="failed",
+                        capability_keys=[_key],
+                        execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                    )
+                    yield self._sse(
+                        {
+                            "type": "tool_call_error",
+                            "tool_name": _key,
+                            "tool_call_id": f"skill_{_key}",
+                            "error": _exc.message if hasattr(_exc, "message") else str(_exc),
+                        }
+                    )
+                except Exception as _exc:
+                    await _update_skill_execution_outcome_durable(
+                        db,
+                        execution_id=_skill_execution_id,
+                        outcome="failed",
+                        capability_keys=[_key],
+                        execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                    )
+                    logger.error("Skill capability failed for %s: %s", _key, _exc, exc_info=True)
+                    yield self._sse(
+                        {
+                            "type": "tool_call_error",
+                            "tool_name": _key,
+                            "tool_call_id": f"skill_{_key}",
+                            "error": f"Action failed: {_exc}",
+                        }
+                    )
+
+        default_skill_tool_intents = self._default_tool_intents_for_active_skill(context)
+        if default_skill_tool_intents:
+            display_label = _active_skill_name or _active_skill_id or "Skill"
+            yield self._runtime_selected_event(lane="skill", label=display_label)
+            yield self._sse({"type": "phase", "phase": "analyzing"})
+            _skill_matched_event = _build_skill_event("skill_matched")
+            if _skill_matched_event:
+                logger.info(
+                    "[skill-flow] matched skill=%s name=%s lane=skill domain=%s",
+                    _active_skill_id or "?",
+                    _active_skill_name or "?",
+                    domain,
+                )
+                yield _skill_matched_event
+            async for _line in _emit_capability_tool_intents(
+                default_skill_tool_intents,
+                lane_label="skill",
+            ):
+                yield _line
+            yield self._sse({"type": "phase", "phase": "finalizing"})
+            yield self._sse({"type": "done"})
+            return
+
         if adaptive_direct_lane or use_workspace_coding_runtime or not decision.use_sandbox:
             # ----------------------------------------------------------
             # Chat runtime lane:
@@ -3586,6 +4248,19 @@ class WorkspaceToolRuntimeOrchestrator:
                                     if visible_delta.strip():
                                         probe = f"{artifact_marker_window}{visible_delta}".lower()
                                         artifact_marker_window = probe[-256:]
+                                        if str(_active_skill_id or "").strip() == "financial_modeling" and "<antartifact" in probe:
+                                            chunker.clear_pending_buffer()
+                                            if _skill_execution_id:
+                                                with contextlib.suppress(Exception):
+                                                    await _update_skill_execution_outcome_durable(
+                                                        db,
+                                                        execution_id=_skill_execution_id,
+                                                        outcome="no_tool_intent",
+                                                        execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                                                    )
+                                            for _evt in self._financial_modeling_raw_artifact_abort_events():
+                                                yield _evt
+                                            return
                                         if (not artifact_phase_emitted) and ("<antartifact" in probe):
                                             artifact_phase_emitted = True
                                             yield self._sse({"type": "phase", "phase": "validating_artifact"})
@@ -3610,6 +4285,19 @@ class WorkspaceToolRuntimeOrchestrator:
                                                 if isinstance(text, str):
                                                     completed_text += text
                                 if completed_text:
+                                    if str(_active_skill_id or "").strip() == "financial_modeling" and "<antartifact" in completed_text.lower():
+                                        chunker.clear_pending_buffer()
+                                        if _skill_execution_id:
+                                            with contextlib.suppress(Exception):
+                                                await _update_skill_execution_outcome_durable(
+                                                    db,
+                                                    execution_id=_skill_execution_id,
+                                                    outcome="no_tool_intent",
+                                                    execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
+                                                )
+                                        for _evt in self._financial_modeling_raw_artifact_abort_events():
+                                            yield _evt
+                                        return
                                     if not content_emitted:
                                         if not writing_phase_emitted and not artifact_phase_emitted:
                                             writing_phase_emitted = True
@@ -3723,7 +4411,43 @@ class WorkspaceToolRuntimeOrchestrator:
             for _evt in chunker.flush():
                 yield _evt
 
-            if not content_emitted:
+            default_skill_tool_intents: list[dict[str, Any]] = []
+            control_only_tool_intent = False
+            continuation_tool_intents: list[dict[str, Any]] = []
+            continuation_visible_content = ""
+            if not content_emitted and streamed_text_accumulated:
+                try:
+                    _control_intents, _ = self._extract_stream_tool_intent_block(streamed_text_accumulated)
+                    control_only_tool_intent = bool(_control_intents)
+                except Exception:
+                    control_only_tool_intent = False
+            if not content_emitted and not control_only_tool_intent:
+                default_skill_tool_intents = self._default_tool_intents_for_active_skill(context)
+
+            if not control_only_tool_intent and not default_skill_tool_intents:
+                try:
+                    continuation_tool_intents, continuation_visible_content = await self._recover_tool_intent_continuation(
+                        context=context,
+                        messages=messages,
+                        system_prompt=direct_system_prompt,
+                        previous_assistant_draft=streamed_text_accumulated,
+                    )
+                except Exception as exc:
+                    logger.warning("Tool-intent continuation failed: %s", exc, exc_info=True)
+                    continuation_tool_intents = []
+                    continuation_visible_content = ""
+                if continuation_tool_intents and not content_emitted:
+                    control_only_tool_intent = True
+                if continuation_visible_content and not content_emitted:
+                    content_emitted = True
+                    streamed_text_accumulated = continuation_visible_content
+
+            if (
+                not content_emitted
+                and not control_only_tool_intent
+                and not default_skill_tool_intents
+                and not continuation_tool_intents
+            ):
                 error_code = "coding_runtime_no_content" if active_runtime_kind == "coding_runtime" else "llm_no_content"
                 failure_detail = (
                     "Workspace coding runtime turn ended without assistant response content."
@@ -3755,7 +4479,14 @@ class WorkspaceToolRuntimeOrchestrator:
                 final_content, recovered_artifacts = self._finalize_stream_content(
                     streamed_text_accumulated,
                     active_skill_id=_active_skill_id,
+                    prompt_context=prompt,
                 )
+                if continuation_visible_content:
+                    final_content = continuation_visible_content
+                    recovered_artifacts = []
+                elif continuation_tool_intents and self._looks_like_unfinished_tool_intent_handoff(final_content):
+                    final_content = "Starting the requested workflow."
+                    recovered_artifacts = []
                 if recovered_artifacts:
                     if not artifact_phase_emitted:
                         artifact_phase_emitted = True
@@ -3787,7 +4518,9 @@ class WorkspaceToolRuntimeOrchestrator:
             # execute deterministic capabilities and surface the raw results
             # as tool_call_result events. This keeps the streaming UX intact
             # for runtimes that do not run a full multi-turn tool loop.
-            if content_emitted and streamed_text_accumulated:
+            if (content_emitted or control_only_tool_intent or default_skill_tool_intents or continuation_tool_intents) and (
+                streamed_text_accumulated or default_skill_tool_intents or continuation_tool_intents
+            ):
                 try:
                     _intents, _intent_span = self._extract_stream_tool_intent_block(streamed_text_accumulated)
                     _recovered_intents: list[dict[str, Any]] = []
@@ -3798,6 +4531,10 @@ class WorkspaceToolRuntimeOrchestrator:
                             messages=messages,
                         )
                         _intents = _recovered_intents
+                    if not _intents and continuation_tool_intents:
+                        _intents = continuation_tool_intents
+                    if not _intents and default_skill_tool_intents:
+                        _intents = default_skill_tool_intents
                     if _intents:
                             if _recovered_intents and not _intent_span and str(_active_skill_id or "").strip() == "send_via_email":
                                 _clean_preview = self._strip_send_email_preview_noise(streamed_text_accumulated)
@@ -3834,6 +4571,7 @@ class WorkspaceToolRuntimeOrchestrator:
                                 ops_domain=_ops,
                                 mode="chat",
                             )
+                            _hydrate_capability_latest_user_message(_cap_scope)
 
                             # Resolve business scope for capability execution
                             _auth_scope = None
@@ -3924,6 +4662,9 @@ class WorkspaceToolRuntimeOrchestrator:
                                             "type": "ui_actions",
                                             "actions": _ui_actions,
                                         })
+
+                                    for _evt in self._emit_capability_artifact_events(_result):
+                                        yield _evt
 
                                     _invocation_id = str(_inv.id) if _inv else ""
                                     _result_with_cards = dict(_result) if isinstance(_result, dict) else {"success": True}
@@ -4341,6 +5082,19 @@ class WorkspaceToolRuntimeOrchestrator:
                                 )
                                 probe = f"{artifact_marker_window}{delta}".lower()
                                 artifact_marker_window = probe[-256:]
+                                if str(_active_skill_id or "").strip() == "financial_modeling" and "<antartifact" in probe:
+                                    chunker.clear_pending_buffer()
+                                    if _skill_execution_id:
+                                        with contextlib.suppress(Exception):
+                                            await _update_skill_execution_outcome_durable(
+                                                db,
+                                                execution_id=_skill_execution_id,
+                                                outcome="no_tool_intent",
+                                                execution_time_ms=int((time.monotonic() - run_started_at) * 1000),
+                                            )
+                                    for _evt in self._financial_modeling_raw_artifact_abort_events():
+                                        yield _evt
+                                    return
                                 if (not artifact_phase_emitted) and ("<antartifact" in probe):
                                     artifact_phase_emitted = True
                                     yield self._sse({"type": "phase", "phase": "validating_artifact"})
@@ -4357,6 +5111,19 @@ class WorkspaceToolRuntimeOrchestrator:
                             item = data.get("item") if isinstance(data.get("item"), dict) else event.get("item")
                             completed_text = _extract_text_from_item_payload(item)
                             if completed_text:
+                                if str(_active_skill_id or "").strip() == "financial_modeling" and "<antartifact" in completed_text.lower():
+                                    chunker.clear_pending_buffer()
+                                    if _skill_execution_id:
+                                        with contextlib.suppress(Exception):
+                                            await _update_skill_execution_outcome_durable(
+                                                db,
+                                                execution_id=_skill_execution_id,
+                                                outcome="no_tool_intent",
+                                                execution_time_ms=int((time.monotonic() - run_started_at) * 1000),
+                                            )
+                                    for _evt in self._financial_modeling_raw_artifact_abort_events():
+                                        yield _evt
+                                    return
                                 if not content_emitted:
                                     if not writing_phase_emitted and not artifact_phase_emitted:
                                         writing_phase_emitted = True
@@ -4571,7 +5338,47 @@ class WorkspaceToolRuntimeOrchestrator:
         for _evt in chunker.flush():
             yield _evt
 
-        if not content_emitted and not non_text_output_emitted and not awaiting_agent_input:
+        default_skill_tool_intents: list[dict[str, Any]] = []
+        control_only_tool_intent = False
+        control_only_intents: list[dict[str, Any]] = []
+        continuation_tool_intents: list[dict[str, Any]] = []
+        continuation_visible_content = ""
+        if not content_emitted and streamed_text_accumulated:
+            try:
+                control_only_intents, _ = self._extract_stream_tool_intent_block(streamed_text_accumulated)
+                control_only_tool_intent = bool(control_only_intents)
+            except Exception:
+                control_only_tool_intent = False
+                control_only_intents = []
+        if not content_emitted and not control_only_tool_intent:
+            default_skill_tool_intents = self._default_tool_intents_for_active_skill(context)
+
+        if not control_only_tool_intent and not default_skill_tool_intents:
+            try:
+                continuation_tool_intents, continuation_visible_content = await self._recover_tool_intent_continuation(
+                    context=context,
+                    messages=messages,
+                    system_prompt=system_prompt,
+                    previous_assistant_draft=streamed_text_accumulated,
+                )
+            except Exception as exc:
+                logger.warning("Tool-intent continuation failed: %s", exc, exc_info=True)
+                continuation_tool_intents = []
+                continuation_visible_content = ""
+            if continuation_tool_intents and not content_emitted:
+                control_only_tool_intent = True
+            if continuation_visible_content and not content_emitted:
+                content_emitted = True
+                streamed_text_accumulated = continuation_visible_content
+
+        if (
+            not content_emitted
+            and not non_text_output_emitted
+            and not awaiting_agent_input
+            and not control_only_tool_intent
+            and not default_skill_tool_intents
+            and not continuation_tool_intents
+        ):
             error_code = "sandbox_no_content" if decision.mode == "force" else "llm_no_content"
             error_message = (
                 "Code Runtime turn ended without assistant response content."
@@ -4592,7 +5399,14 @@ class WorkspaceToolRuntimeOrchestrator:
             final_content, recovered_artifacts = self._finalize_stream_content(
                 streamed_text_accumulated,
                 active_skill_id=_active_skill_id,
+                prompt_context=prompt,
             )
+            if continuation_visible_content:
+                final_content = continuation_visible_content
+                recovered_artifacts = []
+            elif continuation_tool_intents and self._looks_like_unfinished_tool_intent_handoff(final_content):
+                final_content = "Starting the requested workflow."
+                recovered_artifacts = []
             if recovered_artifacts and not artifact_event_seen:
                 if not artifact_phase_emitted:
                     artifact_phase_emitted = True
@@ -4627,7 +5441,7 @@ class WorkspaceToolRuntimeOrchestrator:
             # Some runtimes stream plain text containing tool_intents without
             # running a full multi-turn tool loop. Execute those deterministic
             # capabilities here so the chat can still surface live tool results.
-            if streamed_text_accumulated:
+            if streamed_text_accumulated or continuation_tool_intents:
                 try:
                     _intents, _intent_span = self._extract_stream_tool_intent_block(streamed_text_accumulated)
                     _recovered_intents: list[dict[str, Any]] = []
@@ -4638,6 +5452,8 @@ class WorkspaceToolRuntimeOrchestrator:
                             messages=messages,
                         )
                         _intents = _recovered_intents
+                    if not _intents and continuation_tool_intents:
+                        _intents = continuation_tool_intents
                     if _intents:
                             if _recovered_intents and not _intent_span and str(_active_skill_id or "").strip() == "send_via_email":
                                 _clean_preview = self._strip_send_email_preview_noise(streamed_text_accumulated)
@@ -4675,6 +5491,7 @@ class WorkspaceToolRuntimeOrchestrator:
                                 ops_domain=_ops,
                                 mode="chat",
                             )
+                            _hydrate_capability_latest_user_message(_cap_scope)
 
                             _auth_scope = None
                             _bp_id = self._resolve_business_profile_id(context)
@@ -4757,6 +5574,9 @@ class WorkspaceToolRuntimeOrchestrator:
                                     if _ui_actions:
                                         yield self._sse({"type": "ui_actions", "actions": _ui_actions})
 
+                                    for _evt in self._emit_capability_artifact_events(_result):
+                                        yield _evt
+
                                     _invocation_id = str(_inv.id) if _inv else ""
                                     _result_with_cards = dict(_result) if isinstance(_result, dict) else {"success": True}
                                     if _cards:
@@ -4807,48 +5627,58 @@ class WorkspaceToolRuntimeOrchestrator:
                 except ValueError:
                     pass
 
-            if _active_skill_id:
-                persisted_outcome = await _persist_stream_skill_terminal_outcome(
-                    db,
-                    execution_id=_skill_execution_id,
-                    active_skill_output_format=_active_skill_output_format(context),
-                    skill_activated=_skill_activation_emitted,
-                    content_emitted=content_emitted,
-                    non_text_output_emitted=non_text_output_emitted,
-                    execution_time_ms=int((time.monotonic() - run_started_at) * 1000),
-                )
-                if persisted_outcome == "no_tool_intent":
-                    logger.info(
-                        "[skill-flow] no_tool_intent skill=%s name=%s lane=%s domain=%s",
-                        _active_skill_id or "?",
-                        _active_skill_name or "?",
-                        active_source_kind,
-                        domain,
-                    )
+        if not content_emitted and (control_only_tool_intent or default_skill_tool_intents or continuation_tool_intents):
+            _intents = control_only_intents or continuation_tool_intents or default_skill_tool_intents
+            async for _line in _emit_capability_tool_intents(
+                _intents,
+                lane_label=active_source_kind,
+            ):
+                yield _line
+            if not finalizing_phase_emitted:
+                yield self._sse({"type": "phase", "phase": "finalizing"})
 
-            run_duration_seconds = max(time.monotonic() - run_started_at, 0.0)
-            total_tool_actions = deterministic_tool_action_count + runtime_tool_action_count
-            run_cost = calculate_agent_run_credits(
-                duration_seconds=run_duration_seconds,
-                tool_action_count=total_tool_actions,
-                domain_count=domain_count,
+        if _active_skill_id:
+            persisted_outcome = await _persist_stream_skill_terminal_outcome(
+                db,
+                execution_id=_skill_execution_id,
+                active_skill_output_format=_active_skill_output_format(context),
+                skill_activated=_skill_activation_emitted,
+                content_emitted=content_emitted,
+                non_text_output_emitted=non_text_output_emitted,
+                execution_time_ms=int((time.monotonic() - run_started_at) * 1000),
             )
-            if customer_id:
-                try:
-                    await self._track_credits_usage(
-                        customer_id=customer_id,
-                        value=run_cost.total_credits,
-                        current_user=current_user,
-                        customer_data=customer_data,
-                    )
-                except AutumnError as exc:
-                    logger.warning(
-                        "Autumn credit track failed customer_id=%s chat_session_id=%s credits=%s: %s",
-                        customer_id,
-                        chat_session_id,
-                        run_cost.total_credits,
-                        exc.message,
-                    )
+            if persisted_outcome == "no_tool_intent":
+                logger.info(
+                    "[skill-flow] no_tool_intent skill=%s name=%s lane=%s domain=%s",
+                    _active_skill_id or "?",
+                    _active_skill_name or "?",
+                    active_source_kind,
+                    domain,
+                )
+
+        run_duration_seconds = max(time.monotonic() - run_started_at, 0.0)
+        total_tool_actions = deterministic_tool_action_count + runtime_tool_action_count
+        run_cost = calculate_agent_run_credits(
+            duration_seconds=run_duration_seconds,
+            tool_action_count=total_tool_actions,
+            domain_count=domain_count,
+        )
+        if customer_id:
+            try:
+                await self._track_credits_usage(
+                    customer_id=customer_id,
+                    value=run_cost.total_credits,
+                    current_user=current_user,
+                    customer_data=customer_data,
+                )
+            except AutumnError as exc:
+                logger.warning(
+                    "Autumn credit track failed customer_id=%s chat_session_id=%s credits=%s: %s",
+                    customer_id,
+                    chat_session_id,
+                    run_cost.total_credits,
+                    exc.message,
+                )
 
         yield self._sse({"type": "done"})
 

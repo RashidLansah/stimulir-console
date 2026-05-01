@@ -85,6 +85,7 @@ def build_capability_scope(
         "taskId": _read_text("task_id", "taskId"),
         "topicId": _read_text("topic_id", "topicId"),
         "sessionId": _read_text("chat_session_id", "session_id", "sessionId"),
+        "latestUserMessage": _read_text("latest_user_message", "latestUserMessage", "last_user_message", "lastUserMessage", "user_prompt", "userPrompt"),
         "mode": resolved_surface_mode,
         "modeContext": _read_text("mode_context", "modeContext", "thread_type", "threadType") or default_mode_context,
         "filters": {
@@ -140,6 +141,12 @@ def render_capability_manifest(
             "When the user pins a bank statement PDF/image and asks to create bank transaction tasks, import the statement, or ingest it for reconciliation, "
             "prefer `ingest_bank_statement` using the pinned attachment's `document_id` when present, and include the pinned attachment's `file_url` as the fileUrl fallback. "
             "Do not refuse just because the statement arrived as a chat attachment; the capability is the supported path."
+        )
+    if any(str(row.get("key") or "") == "generate_financial_model_workbook" for row in rows):
+        lines.append(
+            "When the Financial Modeling skill has enough assumptions to create a forecast/model workbook, prefer `generate_financial_model_workbook`. "
+            "Use `sourcePromptRef: \"latest_user_message\"` instead of copying the full prompt, and put only compact structured values in `assumptions`; "
+            "do not serialize a full workbook JSON payload yourself."
         )
     if any(str(row.get("key") or "") == "generate_growth_content_chain" for row in rows):
         lines.append(

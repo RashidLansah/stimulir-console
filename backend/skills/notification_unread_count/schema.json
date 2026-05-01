@@ -1,0 +1,31 @@
+{
+  "id": "notification_unread_count",
+  "name": "Notification Unread Count",
+  "domain": "",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "unread notification count",
+    "how many notifications",
+    "my unread notifications",
+    "notification count",
+    "how many new notifications",
+    "unread count",
+    "show my notifications",
+    "notification status",
+    "new notifications count",
+    "notifications i have",
+    "unread messages count",
+    "how many messages",
+    "notification summary",
+    "count of unread",
+    "pending notifications",
+    "how many unread",
+    "total unread notifications",
+    "notifications unread"
+  ],
+  "output_format": "tool_intent",
+  "requires_data": [],
+  "widget_type": "application/vnd.stimulir.widget+html",
+  "inline": true,
+  "max_widget_chars": 500
+}

@@ -62,6 +62,10 @@ def test_restore_skill_from_context_rehydrates_known_skill(monkeypatch):
       "output_format": "inline_widget",
       "inline": True,
       "widget_type": "",
+      "primary_capability": "",
+      "primary_capability_args": {},
+      "auto_dispatch_on_empty_tool_intent": False,
+      "auto_dispatch_requires_artifact": False,
     }
 
 

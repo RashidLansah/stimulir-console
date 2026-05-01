@@ -10,6 +10,116 @@ export type InlineContentBlock =
   | { kind: 'html_widget_loading' };
 
 const DEFAULT_TYPE: ArtifactType = 'text/markdown';
+const INLINE_WIDGET_ROOT_TAGS = '(?:div|section|article|form|main|aside|svg|html)';
+const INLINE_WIDGET_ROOT_TAG_NAMES = 'div|section|article|form|main|aside|svg|html';
+const INLINE_WIDGET_ROOT_OPEN_RE = new RegExp(`(<${INLINE_WIDGET_ROOT_TAGS}\\b[^>]*>)`, 'i');
+const INLINE_WIDGET_ROOT_PARTIAL_RE = new RegExp(`<${INLINE_WIDGET_ROOT_TAGS}\\b[^>]*(?:style\\s*=\\s*"[^"]*)?$`, 'i');
+const INLINE_WIDGET_ROOT_OPEN_GLOBAL_RE = new RegExp(`<${INLINE_WIDGET_ROOT_TAGS}\\b[^>]*>`, 'gi');
+const INLINE_WIDGET_ROOT_CLOSE_GLOBAL_RE = new RegExp(`</${INLINE_WIDGET_ROOT_TAGS}\\s*>`, 'gi');
+const STREAMING_WIDGET_PREFIX_SHARD_RE = /^[|I`~\u2502\u2503\u2506\u2507\u258c\u258d\u258e\u258f\u2590]+$/i;
+
+export function stripControlMarkupFromText(content: string): string {
+  if (!content) return '';
+  return String(content)
+    .replace(/<tool_intent_schema\b[^>]*>[\s\S]*?<\/tool_intent_schema>/gi, '')
+    .replace(/<tool_intents\b[^>]*>[\s\S]*?<\/tool_intents>/gi, '')
+    .replace(/<available_capabilities\b[^>]*>[\s\S]*?<\/available_capabilities>/gi, '')
+    .replace(/<minimax:tool_call\b[^>]*>[\s\S]*?<\/minimax:tool_call>/gi, '')
+    .replace(/<tool_call\b[^>]*>[\s\S]*?<\/tool_call>/gi, '')
+    .replace(/(?:\s*<invoke\b[^>]*>[\s\S]*?<\/invoke>\s*)+/gi, '')
+    .replace(/&lt;minimax:tool_call\b[\s\S]*?&lt;\/minimax:tool_call&gt;/gi, '')
+    .replace(/&lt;tool_call\b[\s\S]*?&lt;\/tool_call&gt;/gi, '')
+    .replace(/(?:\s*&lt;invoke\b[\s\S]*?&lt;\/invoke&gt;\s*)+/gi, '')
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '')
+    .replace(/```(?:json)?\s*\n?\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*\n?\s*```/gi, '')
+    .replace(/(?:^|\n)\s*\{\s*"tool_intents"\s*:\s*\[[\s\S]*?\]\s*\}\s*(?=\n|$)/gi, '')
+    .replace(/```(?:json)?\s*\{[\s\S]*?"(?:tool(?:_name)?|tol|name)"\s*:\s*"send_via_email"[\s\S]*?\}\s*```/gi, '')
+    .replace(/(?:^|\n)\s*(?:json)?\s*\{[\s\S]*?"(?:tool(?:_name)?|tol|name)"\s*:\s*"send_via_email"[\s\S]*?\}\s*(?=\n|$)/gi, '')
+    .replace(/["',\s]*"(?:template_id|sender_identity|attach_xlsx|artifact_title|artifact_type|artifact_content|to_email|cc|bcc|subject|body)"\s*:\s*[\s\S]*?\}\s*\]\s*\}\s*$/gi, '')
+    .replace(/\b(?:formal_report|internal_update|client_deliverable|brief_summary)\b\s+\b(?:gmail|stimulir)\b\s+\b(?:true|false)\b[\s\S]*?(?:text\/html|text\/markdown|application\/vnd\.stimulir\.[^\s]+)\s*$/gi, '')
+    .replace(/<\/?tool_intent_schema[^>]*>/gi, '')
+    .replace(/<\/?tool_intents[^>]*>/gi, '')
+    .replace(/<\/?available_capabilities[^>]*>/gi, '')
+    .replace(/&lt;\/?(?:minimax:tool_call|tool_call|invoke|parameter)[\s\S]*?&gt;/gi, '')
+    .replace(/<\/?minimax:tool_call[^>]*>/gi, '')
+    .replace(/<\/?tool_call[^>]*>/gi, '')
+    .replace(/<\/?invoke[^>]*>/gi, '')
+    .replace(/<\/?parameter[^>]*>/gi, '')
+    .replace(/\bminimax:tool_call\b/gi, '')
+    .replace(/<\/?think[^>]*>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function looksLikeInlineWidgetHtml(value: string): boolean {
+  const html = String(value || '').trim();
+  if (!html) return false;
+  const lower = html.toLowerCase();
+  const hasInteractiveBridge =
+    lower.includes('sendprompt(') ||
+    lower.includes('data-stimulir-widget') ||
+    /\bonclick\s*=/.test(lower);
+  const hasWidgetRoot = INLINE_WIDGET_ROOT_OPEN_RE.test(html);
+  if (!hasWidgetRoot) return false;
+  const tagCount = (html.match(/<[a-z][^>]*>/gi) || []).length;
+  return hasInteractiveBridge || (tagCount >= 3 && html.length >= 180);
+}
+
+function unwrapInlineWidgetCodeFences(value: string): string {
+  return String(value || '').replace(
+    /```(?:html|svg|xml|markup)\s*\n([\s\S]*?)```/gi,
+    (match, body) => {
+      const html = String(body || '').trim();
+      return looksLikeInlineWidgetHtml(html) ? `\n${html}\n` : match;
+    },
+  );
+}
+
+function isSubstantialInlineWidgetHtml(value: string): boolean {
+  const html = String(value || '').trim();
+  if (!html) return false;
+  const tagCount = (html.match(/<[a-z][^>]*>/gi) || []).length;
+  return looksLikeInlineWidgetHtml(html) || (tagCount >= 3 && html.length >= 200);
+}
+
+function trimStreamingWidgetPrefixNoise(value: string): { content: string; loading: boolean; changed: boolean } {
+  const source = String(value || '');
+  if (!source.trim()) return { content: '', loading: false, changed: source.length > 0 };
+
+  const fencePrefixMatch = /(?:^|\n)(```(?:html|svg|xml|markup)?\s*(?:\n\s*[|I`~\u2502\u2503\u2506\u2507\u258c\u258d\u258e\u258f\u2590\s]*)?)$/i.exec(source);
+  if (fencePrefixMatch && typeof fencePrefixMatch.index === 'number') {
+    return {
+      content: source.slice(0, fencePrefixMatch.index).trimEnd(),
+      loading: true,
+      changed: true,
+    };
+  }
+
+  const trailingLineMatch = /(?:^|\n)([^\n]*)$/.exec(source);
+  const trailingLine = String(trailingLineMatch?.[1] || '');
+  const trimmedLine = trailingLine.trim();
+  if (!trimmedLine) return { content: source, loading: false, changed: false };
+
+  const isStructuralShard =
+    trimmedLine.length <= 12 &&
+    (
+      STREAMING_WIDGET_PREFIX_SHARD_RE.test(trimmedLine) ||
+      /^<\/?$/.test(trimmedLine) ||
+      /^<\/?(?:d|di|div|s|se|sec|sect|secti|sectio|section|a|ar|art|arti|artic|articl|article|f|fo|for|form|sv|svg|h|ht|htm|html)$/i.test(trimmedLine)
+    );
+  if (!isStructuralShard) return { content: source, loading: false, changed: false };
+
+  const lineStart = Math.max(
+    source.lastIndexOf('\n'),
+    0,
+  );
+  const content = lineStart > 0 ? source.slice(0, lineStart).trimEnd() : '';
+  return {
+    content,
+    loading: true,
+    changed: true,
+  };
+}
 
 function normalizeType(type?: string): ArtifactType {
   if (!type) return DEFAULT_TYPE;
@@ -482,11 +592,17 @@ function wrapBareDiffBlocks(lines: string[]): string[] {
   return wrapped;
 }
 
+function repairFusedProseTokens(value: string): string {
+  return String(value || '')
+    .replace(/\b(The|the|From|from|On|on|For|for|Of|of|With|with|And|and|Or|or|In|in|To|to)(\d{1,4})(?=\b)/g, '$1 $2')
+    .replace(/\b(GBP|USD|EUR)(\d+(?:[.,]\d+)?)/g, '$1 $2');
+}
+
 // Render-only markdown normalization.
 // Keeps content mostly intact while repairing a known provider failure mode where
 // an entire markdown table is collapsed onto one line.
 export function normalizeMarkdownForDisplay(content: string): string {
-  const normalized = stripThinkBlocks(String(content || ''))
+  const normalized = stripControlMarkupFromText(stripThinkBlocks(String(content || '')))
     .replace(/\r\n/g, '\n')
     // Strip orphan tool_intents JSON code fences that leak into visible text
     .replace(/```(?:json)?\s*\n?\s*\{\s*"tool_intents"\s*:[\s\S]*?\}\s*\n?\s*```/gi, '')
@@ -499,9 +615,10 @@ export function normalizeMarkdownForDisplay(content: string): string {
     .replace(/["',\s]*"(?:template_id|sender_identity|attach_xlsx|artifact_title|artifact_type|artifact_content|to_email|cc|bcc|subject|body)"\s*:\s*[\s\S]*?\}\s*\]\s*\}\s*$/gi, '')
     .replace(/\b(?:formal_report|internal_update|client_deliverable|brief_summary)\b\s+\b(?:gmail|stimulir)\b\s+\b(?:true|false)\b[\s\S]*?(?:text\/html|text\/markdown|application\/vnd\.stimulir\.[^\s]+)\s*$/gi, '');
   if (!normalized.trim()) return '';
+  const repairedSpacing = repairFusedProseTokens(normalized);
   const financeHeading =
     '(?:Situation|Stance|Business Stake|Confidence(?: Reason)?|Next (?:Action|Move)|Decision|Bottom Line)';
-  const repairedHeadings = normalized
+  const repairedHeadings = repairedSpacing
     .replace(/(^|\n)(#{1,6})(?=[A-Za-z£$€(])/g, '$1$2 ')
     .replace(/(Report)\s*(Generated:)/g, '$1\n\n$2')
     .replace(/(Generated:[^\n]*?)\s*(Status:)/g, '$1\n\n$2')
@@ -729,7 +846,7 @@ export function stripArtifactMarkupFromText(text: string): string {
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  return cleaned;
+  return stripControlMarkupFromText(cleaned);
 }
 
 export function toArtifactType(type?: string): ArtifactType {
@@ -751,18 +868,17 @@ export function toArtifactType(type?: string): ArtifactType {
  * are represented as `html_widget_loading` placeholders instead of raw text.
  */
 export function parseInlineContentBlocks(text: string, streaming = false): InlineContentBlock[] {
-  const source = String(text || '').trim();
+  const source = unwrapInlineWidgetCodeFences(stripControlMarkupFromText(String(text || ''))).trim();
   if (!source) return [];
 
   const blocks: InlineContentBlock[] = [];
-  // Match substantial HTML blocks: starts with <div or <svg with a style attribute,
+  // Match substantial HTML blocks: starts with a widget-capable root tag,
   // balanced to the outermost closing tag of the same type.
   // We use a greedy approach: find the opening tag, then find its matching close.
   let remaining = source;
 
   while (remaining.length > 0) {
-    // Find the next HTML widget opening: <div or <svg with style=
-    const openMatch = /(<(?:div|svg)\b[^>]*\bstyle\s*=\s*"[^"]*"[^>]*>)/i.exec(remaining);
+    const openMatch = INLINE_WIDGET_ROOT_OPEN_RE.exec(remaining);
     if (!openMatch) {
       // No more HTML widgets — rest is text
       if (remaining.trim()) blocks.push({ kind: 'text', content: remaining.trim() });
@@ -770,7 +886,7 @@ export function parseInlineContentBlocks(text: string, streaming = false): Inlin
     }
 
     const openIdx = openMatch.index;
-    const tagName = /<(div|svg)\b/i.exec(openMatch[1])![1].toLowerCase();
+    const tagName = new RegExp(`<(${INLINE_WIDGET_ROOT_TAG_NAMES})\\b`, 'i').exec(openMatch[1])![1].toLowerCase();
 
     // Push text before this HTML block
     const before = remaining.slice(0, openIdx).trim();
@@ -804,7 +920,7 @@ export function parseInlineContentBlocks(text: string, streaming = false): Inlin
         blocks.push({ kind: 'html_widget_loading' });
       } else {
         const html = htmlStart.trim();
-        if (html.length >= 100 && (html.match(/<[a-z][^>]*>/gi) || []).length >= 3) {
+        if (isSubstantialInlineWidgetHtml(html)) {
           blocks.push({ kind: 'html_widget', html });
         } else if (html) {
           blocks.push({ kind: 'text', content: html });
@@ -817,8 +933,7 @@ export function parseInlineContentBlocks(text: string, streaming = false): Inlin
     remaining = htmlStart.slice(endIdx).trim();
 
     // Validate it's substantial enough to be a widget
-    const tagCount = (htmlBlock.match(/<[a-z][^>]*>/gi) || []).length;
-    if (tagCount >= 3 && htmlBlock.length >= 200) {
+    if (isSubstantialInlineWidgetHtml(htmlBlock)) {
       blocks.push({ kind: 'html_widget', html: htmlBlock });
     } else {
       blocks.push({ kind: 'text', content: htmlBlock });
@@ -842,8 +957,15 @@ export function parseInlineContentBlocks(text: string, streaming = false): Inlin
   if (streaming && merged.length > 0) {
     const last = merged[merged.length - 1];
     if (last.kind === 'text') {
+      const trimmedNoise = trimStreamingWidgetPrefixNoise(last.content);
+      if (trimmedNoise.changed) {
+        last.content = trimmedNoise.content.trim();
+        if (!last.content) merged.pop();
+        if (trimmedNoise.loading) merged.push({ kind: 'html_widget_loading' });
+        return merged;
+      }
       // Check for trailing partial HTML tag or substantial HTML fragment
-      const trailingHtml = /<(?:div|svg)\b[^>]*(?:style\s*=\s*"[^"]*)?$/i.exec(last.content);
+      const trailingHtml = INLINE_WIDGET_ROOT_PARTIAL_RE.exec(last.content);
       if (trailingHtml) {
         last.content = last.content.slice(0, trailingHtml.index).trim();
         if (!last.content) merged.pop();
@@ -851,13 +973,17 @@ export function parseInlineContentBlocks(text: string, streaming = false): Inlin
       } else {
         // Also catch when partial HTML has started accumulating (open tags without closes)
         const tail = last.content.slice(-300);
-        const openTags = (tail.match(/<(?:div|svg)\b[^>]*>/gi) || []).length;
-        const closeTags = (tail.match(/<\/(?:div|svg)\s*>/gi) || []).length;
+        const openTags = (tail.match(INLINE_WIDGET_ROOT_OPEN_GLOBAL_RE) || []).length;
+        const closeTags = (tail.match(INLINE_WIDGET_ROOT_CLOSE_GLOBAL_RE) || []).length;
         if (openTags > closeTags && openTags >= 2) {
           // Strip from the first unmatched open tag
           const firstOpen = last.content.lastIndexOf('<div style=');
           const altOpen = last.content.lastIndexOf('<svg ');
-          const cutPoint = Math.max(firstOpen, altOpen);
+          const genericOpen = Math.max(
+            ...Array.from(last.content.matchAll(new RegExp(`<${INLINE_WIDGET_ROOT_TAGS}\\b`, 'gi'))).map((match) => match.index ?? -1),
+            -1,
+          );
+          const cutPoint = Math.max(firstOpen, altOpen, genericOpen);
           if (cutPoint > 0) {
             last.content = last.content.slice(0, cutPoint).trim();
             if (!last.content) merged.pop();
@@ -879,7 +1005,7 @@ export function parseInlineContentBlocks(text: string, streaming = false): Inlin
 function findHeuristicHtmlEnd(html: string): number {
   // Strategy 1: Look for a closing </div> or </svg> followed by text content
   // This catches the transition from widget HTML back to prose regardless of blank lines.
-  const closeFollowedByText = /<\/(?:div|svg)\s*>\s*\n+\s*([A-Za-z*#>\-\d"'])/g;
+  const closeFollowedByText = new RegExp(`</${INLINE_WIDGET_ROOT_TAGS}\\s*>\\s*\\n+\\s*([A-Za-z*#>\\-\\d"'])`, 'g');
   let bestEnd = -1;
   let match: RegExpExecArray | null;
   while ((match = closeFollowedByText.exec(html)) !== null) {

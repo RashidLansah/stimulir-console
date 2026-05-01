@@ -188,6 +188,24 @@ source = source.replace(old_create, new_create, 1)
 path.write_text(source, encoding="utf-8")
 PY
 
+# Patch embedded doccli to avoid reusing stale Postgres connections after long
+# local execution-engine uptime.
+RUN python3 - <<'PY'
+from pathlib import Path
+
+path = Path("/opt/tools/doccli/app/db.py")
+source = path.read_text(encoding="utf-8")
+old = '        _engine = create_async_engine(settings.DOCCLI_DATABASE_URL, future=True, echo=False)\n'
+new = '''        engine_kwargs = {"future": True, "echo": False}
+        if not str(settings.DOCCLI_DATABASE_URL or "").startswith("sqlite"):
+            engine_kwargs.update({"pool_pre_ping": True, "pool_recycle": 300})
+        _engine = create_async_engine(settings.DOCCLI_DATABASE_URL, **engine_kwargs)
+'''
+if old not in source:
+    raise SystemExit("Unable to patch embedded doccli database pool handling")
+path.write_text(source.replace(old, new, 1), encoding="utf-8")
+PY
+
 # Install dependencies used by embedded tool APIs.
 RUN pip install --no-cache-dir \
     "sqlalchemy[asyncio]>=2.0.25" \

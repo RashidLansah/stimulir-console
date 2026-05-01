@@ -147,8 +147,49 @@ describe('ChatMessage', () => {
       // Ensure legacy pulse cursor is gone.
       const cursor = container.querySelector('span.animate-pulse.rounded-full');
       expect(cursor).toBeNull();
+      const blockCursor = container.querySelector('span.inline-block.h-3.w-1.animate-pulse');
+      expect(blockCursor).toBeNull();
       // Inline stream activity icon was removed; progress is shown by the activity row.
       expect(screen.queryByTestId('stream-activity-icon')).toBeNull();
+    });
+
+    it('does not render a standalone cursor after streaming content parts', () => {
+      const { container } = render(
+        <ChatMessage
+          message={makeMessage({
+            status: 'streaming',
+            content: 'Your April close has 49 tasks.',
+            contentParts: [
+              {
+                type: 'text',
+                text: 'Your April close has 49 tasks.',
+                streaming: true,
+              },
+            ],
+          })}
+          isStreaming
+        />
+      );
+
+      expect(container.querySelector('span.inline-block.h-3.w-1.animate-pulse')).toBeNull();
+      expect(screen.getByText(/Your April close has 49 tasks/)).toBeTruthy();
+    });
+
+    it('keeps active skill-matched activity rows labeled with the skill', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            status: 'streaming',
+            content: 'Checking status.',
+            skillName: 'Finance Task Status',
+            activity: 'Finance Task Status',
+          })}
+          isStreaming
+        />
+      );
+
+      expect(screen.getByText('Finance Task Status...')).toBeTruthy();
+      expect(screen.queryByText('Calling ext-apps...')).toBeNull();
     });
 
     it('keeps reasoning anchored above content and shows activity below content', () => {
@@ -360,6 +401,29 @@ describe('ChatMessage', () => {
       expect(screen.getByText('Review the flagged queue next.')).toBeTruthy();
     });
 
+    it('labels streaming widget placeholders with the active skill', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            status: 'streaming',
+            skillName: 'Financial Modeling',
+            contentParts: [
+              {
+                type: 'widget',
+                html: '',
+                streaming: true,
+                widgetId: 'financial-model-baseline',
+              },
+            ],
+          })}
+          isStreaming
+        />
+      );
+
+      expect(screen.getByText('Preparing Financial Modeling widget...')).toBeTruthy();
+      expect(screen.queryByText('Rendering interactive widget...')).toBeNull();
+    });
+
     it('normalizes financial-model baseline widgets into card CTA layout', () => {
       const baselineWidgetHtml = `
         <div style="max-width:100%;padding:14px;border:1px solid #dbe2ea;border-radius:12px;background:#f8fafc;">
@@ -391,6 +455,35 @@ describe('ChatMessage', () => {
       expect(srcDoc).toContain('How should I seed the model?');
       expect(srcDoc).toContain('Use existing baseline — pull Stripe revenue and workspace data');
       expect(srcDoc).toContain('Start fresh — enter assumptions without using connected data');
+    });
+
+    it('renders fenced interactive html as a widget instead of a code block', () => {
+      const widgetHtml = `
+        <div data-stimulir-widget="choice-panel">
+          <h3>Choose source</h3>
+          <button onclick="sendPrompt('Start fresh')">Start fresh</button>
+        </div>
+      `;
+
+      const { container } = render(
+        <ChatMessage
+          message={makeMessage({
+            content: `Pick one:\n\n\`\`\`html\n${widgetHtml}\n\`\`\``,
+            contentParts: [
+              {
+                type: 'text',
+                text: `Pick one:\n\n\`\`\`html\n${widgetHtml}\n\`\`\``,
+              },
+            ],
+          })}
+        />
+      );
+
+      const iframe = screen.getByTitle('Interactive widget');
+      expect(iframe).toBeTruthy();
+      expect(iframe.getAttribute('srcdoc') || '').toContain('data-stimulir-widget="choice-panel"');
+      expect(container.textContent).not.toContain('```html');
+      expect(container.textContent).not.toContain('onclick=');
     });
 
     it('renders visible prose when legacy content exists but contentParts only contains an empty reasoning placeholder', () => {
@@ -516,6 +609,31 @@ describe('ChatMessage', () => {
       expect(screen.getByText('search_docs')).toBeTruthy();
     });
 
+    it('uses the active skill label for running tool calls', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            status: 'streaming',
+            skillName: 'Financial Modeling',
+            toolCalls: [
+              {
+                id: 'generate_financial_model_workbook:inv-1',
+                name: 'generate_financial_model_workbook',
+                arguments: { sourcePromptRef: 'latest_user_message' },
+                status: 'running',
+              },
+            ],
+          })}
+          isStreaming
+        />
+      );
+
+      expect(screen.getByText('Financial Modeling...')).toBeTruthy();
+      expect(screen.queryByText('Calling ext-apps...')).toBeNull();
+      expect(screen.queryByText('generate_financial_model_workbook')).toBeNull();
+      expect(screen.queryByText('Running...')).toBeNull();
+    });
+
     it('shows expanded tool call content when toggled', () => {
       render(
         <ChatMessage
@@ -577,6 +695,7 @@ describe('ChatMessage', () => {
       );
 
       expect(screen.getByTestId('ext-app-host').textContent).toContain('Connect Linear:inv-123');
+      expect(screen.queryByTitle('Interactive widget')).toBeNull();
       expect(screen.queryByText('Result')).toBeNull();
     });
 

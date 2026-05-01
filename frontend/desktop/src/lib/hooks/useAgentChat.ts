@@ -672,6 +672,14 @@ function isGrowthWorkerCard(card: RuntimeExtAppCard): boolean {
   );
 }
 
+function isInvocationStatusPollableCard(card: RuntimeExtAppCard): boolean {
+  const invocationId = String(card.invocationId || '').trim();
+  if (!invocationId || isTerminalCardStatus(card.status) || isGrowthWorkerCard(card)) return false;
+  if (card.type === 'pending_confirmation' || card.type === 'integration_connect') return false;
+  if (card.type === 'worker_dispatch_progress') return true;
+  return card.type === 'sync_status' && Boolean(String(card.payload?.capability || '').trim());
+}
+
 function mergeGrowthWorkerCardUpdates(
   current: RuntimeExtAppCard[],
   updates: RuntimeExtAppCard[],
@@ -3262,7 +3270,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               );
               const hasAssistantContent = Boolean(String(finalRenderedContent || '').trim());
               if (!hasAssistantContent && !awaitingAgentInput && !nonTextOutputSeen) {
-                const noContentMsg = 'Assistant turn ended without response content.';
+                const noContentMsg = latestStreamErrorMessage || 'Assistant turn ended without response content.';
                 setError(noContentMsg);
                 onError?.(noContentMsg);
                 setMessages(prev => prev.map(msg =>
@@ -4457,6 +4465,60 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
         if (!cancelled && updates.length > 0) {
           setExtAppCards((prev) => mergeGrowthWorkerCardUpdates(prev, updates));
+        }
+      } catch {
+        // Best-effort polling only.
+      } finally {
+        if (!cancelled) {
+          timerId = window.setTimeout(poll, 4000);
+        }
+      }
+    };
+
+    void poll();
+
+    return () => {
+      cancelled = true;
+      if (timerId != null) window.clearTimeout(timerId);
+    };
+  }, [session?.id, extAppCards, setExtAppCards]);
+
+  useEffect(() => {
+    if (!session?.id || extAppCards.length === 0) return;
+
+    const pollableCards = extAppCards.filter(isInvocationStatusPollableCard);
+    if (pollableCards.length === 0) return;
+
+    const cardsByInvocation = new Map<string, RuntimeExtAppCard>();
+    for (const card of pollableCards) {
+      if (!cardsByInvocation.has(card.invocationId)) {
+        cardsByInvocation.set(card.invocationId, card);
+      }
+    }
+    const invocationIds = Array.from(cardsByInvocation.keys());
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const poll = async () => {
+      try {
+        const response = await capabilitiesApi.batchInvocationStatus(invocationIds);
+        const updates: RuntimeExtAppCard[] = [];
+        for (const item of response.invocations || []) {
+          const invocationId = String(item.invocationId || '').trim();
+          const sourceCard = cardsByInvocation.get(invocationId);
+          if (!sourceCard || !Array.isArray(item.cards)) continue;
+          for (const card of item.cards) {
+            updates.push({
+              ...card,
+              invocationId,
+              scope: sourceCard.scope,
+              chainId: sourceCard.chainId ?? null,
+            });
+          }
+        }
+
+        if (!cancelled && updates.length > 0) {
+          setExtAppCards((prev) => mergeRuntimeExtAppCards(prev, updates));
         }
       } catch {
         // Best-effort polling only.

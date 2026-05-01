@@ -35,7 +35,14 @@
     "PROOF",
     "GOV.UK One Login"
   ],
-  "output_format": "prose",
+  "output_format": "tool_intents",
+  "render_contract": {
+    "primary_surface": "ext_app_worker_card",
+    "artifact_type": "text/markdown",
+    "raw_html": false
+  },
+  "primary_capability": "generate_companies_house_filing_packet",
+  "capabilities": ["generate_companies_house_filing_packet"],
   "requires_data": ["business_profile"],
   "context_vars": {},
   "inline": false,

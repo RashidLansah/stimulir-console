@@ -6,6 +6,8 @@
  * Used by ext-app cards, mini-components, pinned context, and govern views.
  */
 
+import { PROVIDER_ICONS, normalizeIntegrationProviderKey } from '@/lib/types/integration';
+
 export type ProviderCategory = 'accounting' | 'banking' | 'revenue' | 'crm' | 'mail' | 'internal';
 
 export interface ProviderMeta {
@@ -34,7 +36,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'Xero',
     shortName: 'Xero',
     category: 'accounting',
-    logo: '/assets/integrations/xero.svg',
+    logo: PROVIDER_ICONS.xero,
     brandBg: 'bg-[#13B5EA]',
     brandText: 'text-[#13B5EA]',
     brandBgSoft: 'bg-[#13B5EA]/10',
@@ -47,7 +49,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'QuickBooks',
     shortName: 'QB',
     category: 'accounting',
-    logo: '/assets/integrations/quickbooks.svg',
+    logo: PROVIDER_ICONS.quickbooks,
     brandBg: 'bg-[#2CA01C]',
     brandText: 'text-[#2CA01C]',
     brandBgSoft: 'bg-[#2CA01C]/10',
@@ -60,7 +62,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'FreeAgent',
     shortName: 'FA',
     category: 'accounting',
-    logo: '/assets/integrations/free-agent.svg',
+    logo: PROVIDER_ICONS.free_agent,
     brandBg: 'bg-[#049C9A]',
     brandText: 'text-[#049C9A]',
     brandBgSoft: 'bg-[#049C9A]/10',
@@ -73,7 +75,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'TrueLayer',
     shortName: 'TL',
     category: 'banking',
-    logo: '/assets/integrations/truelayer.png',
+    logo: PROVIDER_ICONS.truelayer,
     brandBg: 'bg-[#232946]',
     brandText: 'text-[#232946]',
     brandBgSoft: 'bg-[#232946]/10',
@@ -86,7 +88,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'Plaid',
     shortName: 'Plaid',
     category: 'banking',
-    logo: '/assets/integrations/plaid.svg',
+    logo: PROVIDER_ICONS.plaid,
     brandBg: 'bg-[#0A85EA]',
     brandText: 'text-[#0A85EA]',
     brandBgSoft: 'bg-[#0A85EA]/10',
@@ -99,7 +101,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'Stripe',
     shortName: 'Stripe',
     category: 'revenue',
-    logo: '/assets/integrations/stripe.svg',
+    logo: PROVIDER_ICONS.stripe,
     brandBg: 'bg-[#635BFF]',
     brandText: 'text-[#635BFF]',
     brandBgSoft: 'bg-[#635BFF]/10',
@@ -112,7 +114,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'Attio',
     shortName: 'Attio',
     category: 'crm',
-    logo: '/assets/integrations/attio.svg',
+    logo: PROVIDER_ICONS.attio,
     brandBg: 'bg-[#5046E5]',
     brandText: 'text-[#5046E5]',
     brandBgSoft: 'bg-[#5046E5]/10',
@@ -125,7 +127,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'Gmail',
     shortName: 'Gmail',
     category: 'mail',
-    logo: '/assets/integrations/gmail.svg',
+    logo: PROVIDER_ICONS.gmail,
     brandBg: 'bg-[#EA4335]',
     brandText: 'text-[#EA4335]',
     brandBgSoft: 'bg-[#EA4335]/10',
@@ -138,7 +140,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'Outlook',
     shortName: 'Outlook',
     category: 'mail',
-    logo: '/assets/integrations/outlook.svg',
+    logo: PROVIDER_ICONS.outlook,
     brandBg: 'bg-[#0078D4]',
     brandText: 'text-[#0078D4]',
     brandBgSoft: 'bg-[#0078D4]/10',
@@ -151,7 +153,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'Google Workspace',
     shortName: 'Google',
     category: 'mail',
-    logo: '/assets/integrations/google.svg',
+    logo: PROVIDER_ICONS.google_workspace,
     brandBg: 'bg-[#4285F4]',
     brandText: 'text-[#4285F4]',
     brandBgSoft: 'bg-[#4285F4]/10',
@@ -164,7 +166,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'GitHub',
     shortName: 'GitHub',
     category: 'internal',
-    logo: '/assets/integrations/github.svg',
+    logo: PROVIDER_ICONS.github_mcp,
     brandBg: 'bg-[#181717]',
     brandText: 'text-[#181717]',
     brandBgSoft: 'bg-[#181717]/10',
@@ -177,7 +179,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'Linear',
     shortName: 'Linear',
     category: 'internal',
-    logo: '/assets/integrations/linear.svg',
+    logo: PROVIDER_ICONS.linear_mcp,
     brandBg: 'bg-[#5E6AD2]',
     brandText: 'text-[#5E6AD2]',
     brandBgSoft: 'bg-[#5E6AD2]/10',
@@ -190,7 +192,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'Notion',
     shortName: 'Notion',
     category: 'internal',
-    logo: '/assets/integrations/notion.svg',
+    logo: PROVIDER_ICONS.notion_mcp,
     brandBg: 'bg-[#111111]',
     brandText: 'text-[#111111]',
     brandBgSoft: 'bg-[#111111]/10',
@@ -203,7 +205,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
     name: 'Stimulir Ledger',
     shortName: 'Ledger',
     category: 'internal',
-    logo: '/icon-48.png',
+    logo: PROVIDER_ICONS.stimulir_ledger,
     brandBg: 'bg-primary',
     brandText: 'text-primary',
     brandBgSoft: 'bg-primary/10',
@@ -215,13 +217,13 @@ export const PROVIDER_REGISTRY: Record<string, ProviderMeta> = {
 
 /** Look up a provider, returning a fallback for unknown providers. */
 export function getProvider(providerId: string): ProviderMeta {
-  const normalized = providerId.toLowerCase().replace(/[-\s]/g, '_');
+  const normalized = normalizeIntegrationProviderKey(providerId);
   return PROVIDER_REGISTRY[normalized] ?? {
     id: normalized,
     name: providerId,
     shortName: providerId.slice(0, 4),
     category: 'internal' as ProviderCategory,
-    logo: '/icon-48.png',
+    logo: PROVIDER_ICONS.stimulir_ledger,
     brandBg: 'bg-secondary',
     brandText: 'text-foreground',
     brandBgSoft: 'bg-secondary/50',

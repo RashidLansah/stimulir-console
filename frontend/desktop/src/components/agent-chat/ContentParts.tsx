@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { normalizeMarkdownForDisplay, parseInlineContentBlocks, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
+import { normalizeMarkdownForDisplay, parseInlineContentBlocks, stripArtifactMarkupFromText, stripControlMarkupFromText } from '@/lib/artifacts/parser';
 import { buildWidgetSrcDoc } from './InlineArtifactWidget';
 import { ExtAppCardHost } from './ExtAppCardHost';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
@@ -75,18 +75,22 @@ function ThoughtBlock({
 function ToolCallBlock({
   part,
   inlineCards,
+  activeSkillName,
   onSendPrompt,
   onExtAppCardsChange,
   onOpenArtifact,
 }: {
   part: ToolCallPart;
   inlineCards?: RuntimeExtAppCard[];
+  activeSkillName?: string;
   onSendPrompt?: (prompt: string) => void;
   onExtAppCardsChange?: (cards: RuntimeExtAppCard[]) => void;
   onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
 }) {
   const hasInlineCards = Array.isArray(inlineCards) && inlineCards.length > 0;
   const [expanded, setExpanded] = React.useState(hasInlineCards);
+  const runningLabel = String(activeSkillName || part.name || 'Using tool').trim();
+  const displayLabel = part.status === 'running' ? `${runningLabel}...` : part.name;
 
   React.useEffect(() => {
     if (hasInlineCards) {
@@ -105,6 +109,17 @@ function ToolCallBlock({
       <Wrench className="h-3.5 w-3.5 text-muted-foreground" />
     );
 
+  if (part.status === 'running' && !hasInlineCards) {
+    return (
+      <div className="my-3 rounded-2xl border border-dashed border-border bg-secondary/20 px-4 py-3 text-sm text-muted-foreground">
+        <span className="inline-flex items-center gap-2">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-primary/60" />
+          {displayLabel}
+        </span>
+      </div>
+    );
+  }
+
   return (
     <div
       className={cn(
@@ -118,7 +133,11 @@ function ToolCallBlock({
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs hover:bg-secondary/30 transition-colors"
       >
         {statusIcon}
-        <code className="font-mono font-medium text-foreground">{part.name}</code>
+        {part.status === 'running' ? (
+          <span className="font-medium text-foreground">{displayLabel}</span>
+        ) : (
+          <code className="font-mono font-medium text-foreground">{displayLabel}</code>
+        )}
         {part.durationMs != null && (
           <span className="text-muted-foreground">({Math.round(part.durationMs)}ms)</span>
         )}
@@ -289,15 +308,20 @@ function InlineHtmlWidgetFrame({
 function TextBlock({
   part,
   partIndex,
+  widgetLoadingLabel,
   onSendPrompt,
   preserveTextFormatting,
 }: {
   part: TextPart;
   partIndex: number;
+  widgetLoadingLabel: string;
   onSendPrompt?: (prompt: string) => void;
   preserveTextFormatting?: boolean;
 }) {
-  const sanitizedText = React.useMemo(() => stripArtifactMarkupFromText(part.text), [part.text]);
+  const sanitizedText = React.useMemo(
+    () => stripControlMarkupFromText(stripArtifactMarkupFromText(part.text)),
+    [part.text],
+  );
   const blocks = React.useMemo(
     () => parseInlineContentBlocks(sanitizedText, Boolean(part.streaming)),
     [part.streaming, sanitizedText]
@@ -327,18 +351,14 @@ function TextBlock({
               key={key}
               className="my-3 rounded-2xl border border-dashed border-border bg-secondary/20 px-4 py-3 text-sm text-muted-foreground"
             >
-              Rendering interactive widget...
+              {widgetLoadingLabel}
             </div>
           );
         }
-        const showCursor = Boolean(part.streaming && blockIndex === blocks.length - 1);
         if (preserveTextFormatting) {
           return (
             <div key={key} className="min-w-0 whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
               {block.content}
-              {showCursor && (
-                <span className="ml-0.5 inline-block h-3 w-1 animate-pulse bg-foreground/60" />
-              )}
             </div>
           );
         }
@@ -347,9 +367,6 @@ function TextBlock({
             <ReactMarkdown remarkPlugins={[remarkGfm]}>
               {normalizeMarkdownForDisplay(block.content)}
             </ReactMarkdown>
-            {showCursor && (
-              <span className="ml-0.5 inline-block h-3 w-1 animate-pulse bg-foreground/60" />
-            )}
           </div>
         );
       })}
@@ -360,17 +377,19 @@ function TextBlock({
 function WidgetBlock({
   part,
   partIndex,
+  widgetLoadingLabel,
   onSendPrompt,
 }: {
   part: WidgetPart;
   partIndex: number;
+  widgetLoadingLabel: string;
   onSendPrompt?: (prompt: string) => void;
 }) {
   if (!part.html.trim()) {
     if (!part.streaming) return null;
     return (
       <div className="my-3 rounded-2xl border border-dashed border-border bg-secondary/20 px-4 py-3 text-sm text-muted-foreground">
-        Rendering interactive widget...
+        {widgetLoadingLabel}
       </div>
     );
   }
@@ -389,6 +408,7 @@ function WidgetBlock({
 interface ContentPartsProps {
   parts: ContentPart[];
   className?: string;
+  activeSkillName?: string;
   onSendPrompt?: (prompt: string) => void;
   extAppCards?: RuntimeExtAppCard[];
   onExtAppCardsChange?: (cards: RuntimeExtAppCard[]) => void;
@@ -432,6 +452,7 @@ function inlineCardsFromToolResult(result: unknown, invocationId: string): Runti
 export function ContentParts({
   parts,
   className,
+  activeSkillName,
   onSendPrompt,
   extAppCards = [],
   onExtAppCardsChange,
@@ -440,6 +461,8 @@ export function ContentParts({
   preserveTextFormatting,
 }: ContentPartsProps) {
   if (!parts || parts.length === 0) return null;
+  const skillName = String(activeSkillName || '').trim();
+  const widgetLoadingLabel = skillName ? `Preparing ${skillName} widget...` : 'Preparing widget...';
 
   return (
     <div className={cn('space-y-0', className)}>
@@ -452,12 +475,21 @@ export function ContentParts({
                 key={key}
                 part={part}
                 partIndex={index}
+                widgetLoadingLabel={widgetLoadingLabel}
                 onSendPrompt={onSendPrompt}
                 preserveTextFormatting={preserveTextFormatting}
               />
             );
           case 'widget':
-            return <WidgetBlock key={key} part={part} partIndex={index} onSendPrompt={onSendPrompt} />;
+            return (
+              <WidgetBlock
+                key={key}
+                part={part}
+                partIndex={index}
+                widgetLoadingLabel={widgetLoadingLabel}
+                onSendPrompt={onSendPrompt}
+              />
+            );
           case 'reasoning':
             return (
               <ThoughtBlock
@@ -493,6 +525,7 @@ export function ContentParts({
                 key={key}
                 part={part}
                 inlineCards={inlineCards.length > 0 ? inlineCards : undefined}
+                activeSkillName={skillName}
                 onSendPrompt={onSendPrompt}
                 onExtAppCardsChange={onExtAppCardsChange}
                 onOpenArtifact={onOpenArtifact}

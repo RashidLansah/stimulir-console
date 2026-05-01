@@ -8,6 +8,8 @@ let streamEvents: Array<Record<string, any>> = [];
 let persistedSessionResponse: any = null;
 let createdChatStreams: any[] = [];
 let streamConnectCount = 0;
+let batchInvocationStatusRequests: string[][] = [];
+let batchInvocationStatusResponse: any = { invocations: [] };
 
 vi.mock('../api/agent-chat', async () => {
   const actual = await vi.importActual<any>('../api/agent-chat');
@@ -83,6 +85,10 @@ vi.mock('../api/capabilities', async () => {
     capabilitiesApi: {
       ...actual.capabilitiesApi,
       getSessionCards: vi.fn(async () => ({ records: [] })),
+      batchInvocationStatus: vi.fn(async (invocationIds: string[]) => {
+        batchInvocationStatusRequests.push(invocationIds);
+        return batchInvocationStatusResponse;
+      }),
     },
   };
 });
@@ -104,6 +110,8 @@ describe('useAgentChat pinned attachments', () => {
     persistedSessionResponse = null;
     createdChatStreams = [];
     streamConnectCount = 0;
+    batchInvocationStatusRequests = [];
+    batchInvocationStatusResponse = { invocations: [] };
     localStorage.clear();
   });
 
@@ -850,6 +858,90 @@ describe('useAgentChat pinned attachments', () => {
     expect(restored[0].status).toBe('complete');
     expect(restored[0].payload.connectionId).toBe('conn-123');
     expect(restored[0].scope?.opsDomain).toBe('engineering_ops');
+  });
+
+  it('polls queued non-growth ext-app invocation cards and merges completion updates', async () => {
+    batchInvocationStatusResponse = {
+      invocations: [
+        {
+          invocationId: 'inv-finance-model-1',
+          status: 'completed',
+          capabilityKey: 'generate_financial_model_workbook',
+          updatedAt: '2026-05-01T09:00:00.000Z',
+          cards: [
+            {
+              cardId: 'financial-model-workbook:inv-finance-model-1',
+              type: 'worker_dispatch_progress',
+              status: 'complete',
+              title: 'Financial model workbook ready',
+              payload: {
+                capability: 'generate_financial_model_workbook',
+                workerType: 'Financial Model Workbook',
+                taskId: 'inv-finance-model-1',
+                phase: 'completed',
+                statusText: 'Complete',
+                artifactPayload: {
+                  identifier: 'financial-model-inv-finance-model-1',
+                  title: 'Financial model workbook',
+                  type: 'application/vnd.stimulir.workbook+json',
+                  content: '{"model":{"sheets":[]}}',
+                },
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'finance',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.createSession('chat', {
+        metadata: {
+          domain: 'finance_ops',
+          businessProfileId: 'bp-finance',
+        },
+      } as any);
+    });
+
+    await act(async () => {
+      result.current.setExtAppCards([
+        {
+          invocationId: 'inv-finance-model-1',
+          scope: {
+            businessProfileId: 'bp-finance',
+            opsDomain: 'finance_ops',
+            mode: 'chat',
+          },
+          cardId: 'financial-model-workbook:inv-finance-model-1',
+          type: 'worker_dispatch_progress',
+          status: 'in_progress',
+          title: 'Financial model workbook queued',
+          payload: {
+            capability: 'generate_financial_model_workbook',
+            workerType: 'Financial Model Workbook',
+            taskId: 'inv-finance-model-1',
+            phase: 'queued',
+          },
+        },
+      ] as any);
+    });
+
+    await waitFor(() => {
+      expect(batchInvocationStatusRequests).toContainEqual(['inv-finance-model-1']);
+    });
+    await waitFor(() => {
+      expect(result.current.extAppCards[0].status).toBe('complete');
+      expect(result.current.extAppCards[0].payload.artifactPayload).toEqual(
+        expect.objectContaining({ type: 'application/vnd.stimulir.workbook+json' })
+      );
+    });
   });
 
   it('rehydrates a local simple-mode session from backend traces when available', async () => {

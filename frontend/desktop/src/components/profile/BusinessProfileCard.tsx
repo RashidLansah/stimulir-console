@@ -14,7 +14,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import { motion } from 'framer-motion';
-import { PROVIDER_ICONS } from '@/lib/types/integration';
+import { getProviderIcon, normalizeIntegrationProviderKey } from '@/lib/types/integration';
 import { normalizeBusinessProfileIndustry } from './business-profile-industry';
 
 // Integration status for business profiles
@@ -87,7 +87,8 @@ export function getActiveProfileIntegrations(profile: BusinessProfile): ProfileI
 }
 
 export function getProfileIntegrationLabel(provider: string): string {
-  return PROFILE_PROVIDER_LABELS[provider] || provider.replace(/_/g, ' ').replace(/\bmcp\b/gi, '').trim();
+  const providerKey = normalizeIntegrationProviderKey(provider);
+  return PROFILE_PROVIDER_LABELS[providerKey] || provider.replace(/[_-]/g, ' ').replace(/\bmcp\b/gi, '').trim();
 }
 
 export function getProfileIntegrationDisplayName(integration: ProfileIntegration): string {
@@ -103,8 +104,13 @@ function IntegrationStackLogo({
   className?: string;
   style?: React.CSSProperties;
 }) {
-  const iconSrc = PROVIDER_ICONS[integration.provider];
+  const iconSrc = getProviderIcon(integration.provider);
+  const [imageFailed, setImageFailed] = React.useState(false);
   const fallback = getProfileIntegrationLabel(integration.provider).charAt(0).toUpperCase() || '?';
+
+  React.useEffect(() => {
+    setImageFailed(false);
+  }, [iconSrc]);
 
   return (
     <div
@@ -115,8 +121,13 @@ function IntegrationStackLogo({
       style={style}
       title={getProfileIntegrationDisplayName(integration)}
     >
-      {iconSrc ? (
-        <img src={iconSrc} alt={integration.provider} className="h-full w-full object-contain bg-card p-1.5" />
+      {iconSrc && !imageFailed ? (
+        <img
+          src={iconSrc}
+          alt={integration.provider}
+          className="h-full w-full object-contain bg-card p-1.5"
+          onError={() => setImageFailed(true)}
+        />
       ) : (
         <span className="text-xs font-semibold text-foreground">{fallback}</span>
       )}
@@ -170,6 +181,7 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
   const activeIntegrations = getActiveProfileIntegrations(profile);
   const connectedSummary = activeIntegrations.map(getProfileIntegrationDisplayName).join(' · ');
   const industryLabel = normalizeBusinessProfileIndustry(profile.industry);
+  const legacyIntegrationIcon = getProviderIcon(profile.integration?.provider);
 
   return (
     <motion.div
@@ -231,9 +243,9 @@ export function BusinessProfileCard({ profile, isSelected, onClick, onSettings }
                 ? "bg-red-50 border-red-200 dark:bg-red-900/20 dark:border-red-800"
                 : "bg-slate-50 border-slate-200 dark:bg-slate-800 dark:border-slate-700"
         )}>
-          {PROVIDER_ICONS[profile.integration.provider] ? (
+          {legacyIntegrationIcon ? (
             <img
-              src={PROVIDER_ICONS[profile.integration.provider]}
+              src={legacyIntegrationIcon}
               alt={profile.integration.provider}
               className="w-5 h-5"
             />

@@ -26,7 +26,6 @@ from app.services.context_studio_artifacts import (
     truncate_visible_at_first_angle_bracket,
 )
 
-
 def test_parse_artifacts_from_text_extracts_artifact_payload():
     content = (
         'Intro text\n'
@@ -102,7 +101,7 @@ def test_financial_model_followup_assumptions_require_workbook_after_start_fresh
         "Revenue grows 8% per month from GBP 50k MRR, gross margin is 72%, "
         "headcount grows from 5 to 10, average salary is GBP 80k, marketing is "
         "10% of revenue, fixed costs are GBP 8k, starting cash is GBP 150k, "
-        "and include base, bull, and bear scenarios."
+        "with bull 12% upside and bear 10% downside scenarios."
     )
 
     assert _artifact_required({}, assumptions, policy_context) is True
@@ -110,7 +109,41 @@ def test_financial_model_followup_assumptions_require_workbook_after_start_fresh
 
     contract = _financial_modeling_setup_contract(assumptions, policy_context)
     assert "do not generate a workbook artifact in this turn" not in contract
-    assert "generate the workbook now" in contract
+    assert "generate_financial_model_workbook" in contract
+
+
+def test_financial_model_start_fresh_selection_alone_does_not_require_workbook():
+    policy_context = _build_user_prompt_context_from_messages(
+        [
+            ChatMessage(role="user", content="can we work on financial model for Stimulir"),
+            ChatMessage(role="assistant", content="Use existing baseline or Start fresh"),
+        ]
+    )
+    prompt = "Start fresh - build without using connected finance data"
+
+    assert _artifact_required({}, prompt, policy_context) is False
+    assert _preferred_artifact_type({}, prompt, policy_context) == "text/markdown"
+    contract = _financial_modeling_setup_contract(prompt, policy_context)
+    assert "Baseline selection alone is not enough" in contract
+    assert "If any material assumption is missing" in contract
+
+
+def test_financial_model_bull_bear_names_without_values_do_not_require_workbook():
+    policy_context = _build_user_prompt_context_from_messages(
+        [
+            ChatMessage(role="user", content="can we work on financial model for Stimulir"),
+            ChatMessage(role="assistant", content="Use existing baseline or Start fresh"),
+            ChatMessage(role="user", content="Start fresh financial model."),
+        ]
+    )
+    prompt = (
+        "Build a 24-month GBP workbook. M12 revenue target £31k, M18 £47k, M24 £63k, "
+        "cash £36k, gross margin 75%, raise £3.5m in month 6, OpEx £6.6k, "
+        "and include Base, Bull, Bear scenarios."
+    )
+
+    assert _artifact_required({}, prompt, policy_context) is False
+    assert _preferred_artifact_type({}, prompt, policy_context) == "text/markdown"
 
 
 def test_financial_model_policy_context_ignores_assistant_widget_options():
@@ -303,6 +336,8 @@ def test_grid_retry_helpers_target_truncation_and_schema_failures():
     assert _should_retry_grid_artifact_generation("invalid_json", csa.GRID_ARTIFACT_TYPE) is True
     assert _should_retry_grid_artifact_generation("placeholder_rows", csa.GRID_ARTIFACT_TYPE) is True
     assert _should_retry_grid_artifact_generation("missing_fields:workbook_id", csa.WORKBOOK_ARTIFACT_TYPE) is True
+    assert _should_retry_grid_artifact_generation("missing_fields:capabilities", csa.WORKBOOK_ARTIFACT_TYPE) is True
+    assert _should_retry_grid_artifact_generation("invalid_sheets_shape", csa.WORKBOOK_ARTIFACT_TYPE) is True
     assert _should_retry_grid_artifact_generation("invalid_json", "text/markdown") is False
 
     suffix = _build_grid_artifact_retry_suffix("invalid_json")
@@ -334,6 +369,28 @@ def test_artifact_generation_validity_requires_financial_model_workbook_sheets()
 
     assert ok is False
     assert reason == "invalid_kind:workbook"
+
+
+def test_artifact_generation_validity_requires_workbook_capabilities_and_sheet_rows():
+    ok, reason = _artifact_generation_validity(
+        csa.WORKBOOK_ARTIFACT_TYPE,
+        '{"type":"application/vnd.stimulir.workbook+json","schema_version":"1.0","workbook_id":"financial-model","model":{"kind":"sheet","sheets":[{"id":"assumptions","name":"Assumptions","columns":[{"key":"A","header":"Driver"}]}]}}',
+        preferred_artifact_type=csa.WORKBOOK_ARTIFACT_TYPE,
+        require_financial_workbook=True,
+    )
+
+    assert ok is False
+    assert reason == "missing_fields:capabilities"
+
+    ok, reason = _artifact_generation_validity(
+        csa.WORKBOOK_ARTIFACT_TYPE,
+        '{"type":"application/vnd.stimulir.workbook+json","schema_version":"1.0","workbook_id":"financial-model","model":{"kind":"sheet","sheets":[{"id":"assumptions","name":"Assumptions","columns":[{"key":"A","header":"Driver"}]}]},"capabilities":{"editable":true,"formulas":true}}',
+        preferred_artifact_type=csa.WORKBOOK_ARTIFACT_TYPE,
+        require_financial_workbook=True,
+    )
+
+    assert ok is False
+    assert reason == "missing_fields:rows"
 
 
 def test_artifact_generation_validity_requires_financial_model_cross_sheet_formulas():

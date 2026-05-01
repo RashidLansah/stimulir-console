@@ -1,0 +1,33 @@
+{
+  "id": "delete_task_record",
+  "name": "Delete Task Record",
+  "domain": "",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "delete task",
+    "remove task",
+    "delete record",
+    "remove record",
+    "delete this task",
+    "remove this task",
+    "delete task record",
+    "clear task",
+    "delete from tasks",
+    "remove from tasks",
+    "delete a task",
+    "remove a task",
+    "task deletion",
+    "delete pending task",
+    "remove completed task",
+    "delete my task",
+    "drop task",
+    "erase task"
+  ],
+  "output_format": "tool_intent",
+  "requires_data": [
+    "workspace_tasks",
+    "task_id"
+  ],
+  "intent_type": "action",
+  "confirmation_required": true
+}

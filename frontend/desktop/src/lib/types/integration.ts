@@ -1,5 +1,7 @@
 // Integration Types
 
+import { publicAssetPath } from '@/lib/public-assets';
+
 export interface Provider {
   key: string;
   display_name: string;
@@ -251,23 +253,61 @@ export interface ConnectResponse {
   connection_id: string;
 }
 
+function integrationAssetPath(filename: string): string {
+  return publicAssetPath(`assets/integrations/${filename}`);
+}
+
 // Provider icon mapping (using local SVG files)
 export const PROVIDER_ICONS: Record<string, string> = {
-  stimulir_ledger: '/icon-48.png',
-  xero: '/assets/integrations/xero.svg',
-  quickbooks: '/assets/integrations/quickbooks.svg',
-  free_agent: '/assets/integrations/free-agent.svg',
-  truelayer: '/assets/integrations/truelayer.png',
-  plaid: '/assets/integrations/plaid.svg',
-  attio: '/assets/integrations/attio.svg',
-  stripe: '/assets/integrations/stripe.svg',
-  gmail: '/assets/integrations/gmail.svg',
-  outlook: '/assets/integrations/outlook.svg',
-  google_workspace: '/assets/integrations/google.svg',
-  github_mcp: '/assets/integrations/github.svg',
-  linear_mcp: '/assets/integrations/linear.svg',
-  notion_mcp: '/assets/integrations/notion.svg',
+  stimulir_ledger: publicAssetPath('icon-48.png'),
+  xero: integrationAssetPath('xero.svg'),
+  quickbooks: integrationAssetPath('quickbooks.svg'),
+  free_agent: integrationAssetPath('free-agent.svg'),
+  truelayer: integrationAssetPath('truelayer.png'),
+  plaid: integrationAssetPath('plaid.svg'),
+  attio: integrationAssetPath('attio.svg'),
+  stripe: integrationAssetPath('stripe.svg'),
+  gmail: integrationAssetPath('gmail.svg'),
+  outlook: integrationAssetPath('outlook.svg'),
+  google_workspace: integrationAssetPath('google.svg'),
+  github_mcp: integrationAssetPath('github.svg'),
+  linear_mcp: integrationAssetPath('linear.svg'),
+  notion_mcp: integrationAssetPath('notion.svg'),
 };
+
+const PROVIDER_ICON_ALIASES: Record<string, string> = {
+  freeagent: 'free_agent',
+  free_agent: 'free_agent',
+  google: 'google_workspace',
+  google_workspace: 'google_workspace',
+  google_workspaces: 'google_workspace',
+  googleworkspace: 'google_workspace',
+  github: 'github_mcp',
+  github_mcp: 'github_mcp',
+  linear: 'linear_mcp',
+  linear_mcp: 'linear_mcp',
+  notion: 'notion_mcp',
+  notion_mcp: 'notion_mcp',
+  quick_books: 'quickbooks',
+  quickbooks: 'quickbooks',
+  stimulir: 'stimulir_ledger',
+  stimulir_ledger: 'stimulir_ledger',
+  stimulirledger: 'stimulir_ledger',
+};
+
+export function normalizeIntegrationProviderKey(provider: string | null | undefined): string {
+  const normalized = String(provider || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_')
+    .replace(/_+/g, '_');
+  return PROVIDER_ICON_ALIASES[normalized] || normalized;
+}
+
+export function getProviderIcon(provider: string | null | undefined): string | undefined {
+  const providerKey = normalizeIntegrationProviderKey(provider);
+  return providerKey ? PROVIDER_ICONS[providerKey] : undefined;
+}
 
 // Status display helpers
 export const STATUS_COLORS: Record<string, string> = {

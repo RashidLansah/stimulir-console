@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import re
 import secrets
@@ -1552,6 +1553,79 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ),
         output_schema=_object_schema({"signal": {"type": "object"}}),
     ),
+    "generate_financial_model_workbook": CapabilityDefinition(
+        key="generate_financial_model_workbook",
+        kind="action",
+        title="Generate financial model workbook",
+        description=(
+            "Compile an editable finance workbook artifact from structured financial modelling assumptions. "
+            "Use this after the Financial Modeling skill has collected a baseline choice and enough assumptions."
+        ),
+        domains=("finance_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "title": {"type": "string"},
+                "currency": {"type": "string"},
+                "timelineMonths": {"type": "integer", "minimum": 1, "maximum": 60},
+                "sourcePrompt": {"type": "string", "description": "The user's modelling assumptions and reconciliation instructions."},
+                "sourcePromptRef": {
+                    "type": "string",
+                    "description": "Set to latest_user_message to resolve sourcePrompt from chat scope without copying a long prompt.",
+                },
+                "assumptions": {"type": "object", "description": "Structured financial assumptions extracted by the skill."},
+            }
+        ),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "artifactPayload": {"type": "object"},
+                "summary": {"type": "object"},
+            },
+            required=("success", "artifactPayload"),
+        ),
+    ),
+    "generate_companies_house_filing_packet": CapabilityDefinition(
+        key="generate_companies_house_filing_packet",
+        kind="action",
+        title="Generate Companies House filing packet",
+        description=(
+            "Prepare a reviewable Companies House filing packet from structured legal-ops inputs. "
+            "This does not submit the filing; browser submission remains gated by explicit user confirmation."
+        ),
+        domains=("legal_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "companyName": {"type": "string"},
+                "companyNumber": {"type": "string"},
+                "filingIntent": {"type": "string", "description": "Plain-English filing goal, e.g. change registered office"},
+                "formCode": {"type": "string", "description": "Companies House form code if known, e.g. AD01, CS01, AP01"},
+                "currentValues": {"type": "object", "description": "Current register values relevant to the filing"},
+                "proposedValues": {"type": "object", "description": "Proposed values to file"},
+                "effectiveDate": {"type": "string"},
+                "sourcePrompt": {"type": "string", "description": "The user's legal filing instructions and context."},
+                "sourcePromptRef": {
+                    "type": "string",
+                    "description": "Set to latest_user_message to resolve sourcePrompt from chat scope without copying a long prompt.",
+                },
+            }
+        ),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "artifactPayload": {"type": "object"},
+                "summary": {"type": "object"},
+            },
+            required=("success", "artifactPayload"),
+        ),
+    ),
     # -- Provider data query capabilities (Stripe, Xero, etc.) -------------------
     "query_stripe_invoices": CapabilityDefinition(
         key="query_stripe_invoices",
@@ -1620,8 +1694,7 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
                 "monthKey": {"type": "string", "description": "Month to associate with the statement ingestion (YYYY-MM)"},
                 "currency": {"type": "string", "description": "Expected statement currency (optional)"},
                 "inputDocumentId": {"type": "string", "description": "Optional upstream document identifier if already available"},
-            },
-            required=("fileUrl",),
+            }
         ),
         output_schema=_object_schema(
             {
@@ -1901,6 +1974,11 @@ CAPABILITY_KEY_ALIASES: dict[str, str] = {
     "simulate_content_chain": "generate_growth_content_chain",
     "substack_content_chain": "generate_growth_content_chain",
     "adaptive_intelligence_content_chain": "generate_growth_content_chain",
+    "financial_model": "generate_financial_model_workbook",
+    "financial_model_workbook": "generate_financial_model_workbook",
+    "generate_financial_model": "generate_financial_model_workbook",
+    "build_financial_model": "generate_financial_model_workbook",
+    "create_financial_model_workbook": "generate_financial_model_workbook",
 }
 
 
@@ -2009,6 +2087,33 @@ def _normalize_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
     else:
         normalized["filters"] = {}
     return normalized
+
+
+def _scope_with_transient_execution_context(
+    normalized_scope: dict[str, Any],
+    raw_scope: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Preserve handler-only context that should not be duplicated in audit scope."""
+    execution_scope = dict(normalized_scope)
+    raw = dict(raw_scope or {})
+    latest_user_message = ""
+    for key in (
+        "latestUserMessage",
+        "latest_user_message",
+        "lastUserMessage",
+        "last_user_message",
+        "userPrompt",
+        "user_prompt",
+    ):
+        value = raw.get(key)
+        text = str(value).strip() if value is not None else ""
+        if text:
+            latest_user_message = text
+            break
+    if latest_user_message:
+        execution_scope["latestUserMessage"] = latest_user_message
+        execution_scope["latest_user_message"] = latest_user_message
+    return execution_scope
 
 
 async def _create_invocation(
@@ -7793,127 +7898,29 @@ async def _handle_ingest_bank_statement(
 ) -> dict[str, Any]:
     """Extract a pinned bank statement and create bank transaction review tasks."""
     tenant_scope = _require_authorized_scope(authorized_scope, "ingest_bank_statement")
+    resolved_args = dict(args or {})
+    normalized_inputs = _bank_statement_ingest_inputs(args=resolved_args, scope=scope or {})
+    run_sync = bool(resolved_args.pop("_sync", False) or resolved_args.pop("sync", False))
+    if isinstance(invocation, CapabilityInvocation) and not run_sync:
+        inv_id = str(invocation.id)
+        if _schedule_bank_statement_ingestion(
+            invocation=invocation,
+            scope=scope or {},
+            args=resolved_args,
+            current_user=current_user or {},
+            business_profile_id=tenant_scope.business_profile_id,
+        ):
+            return _bank_statement_ingest_queued_result(inv_id, normalized_inputs.get("fileName"))
 
-    input_document_id = str(args.get("inputDocumentId") or args.get("input_document_id") or "").strip() or None
-    file_url = str(args.get("fileUrl") or args.get("file_url") or "").strip()
-    if not file_url:
-        attachment = args.get("attachment")
-        if isinstance(attachment, dict):
-            file_url = str(
-                attachment.get("fileUrl")
-                or attachment.get("file_url")
-                or attachment.get("url")
-                or ""
-            ).strip()
-            if not input_document_id:
-                input_document_id = str(
-                    attachment.get("inputDocumentId")
-                    or attachment.get("input_document_id")
-                    or attachment.get("document_id")
-                    or ""
-                ).strip() or None
-    if not file_url and not input_document_id:
-        raise CapabilityExecutionError(
-            "fileUrl or inputDocumentId is required. Use the pinned bank statement attachment data.",
-            status_code=422,
-        )
-
-    file_name = str(args.get("fileName") or args.get("file_name") or "").strip()
-    month_key = str(
-        args.get("monthKey")
-        or args.get("month_key")
-        or scope.get("monthKey")
-        or ""
-    ).strip() or None
-    currency = str(args.get("currency") or "").strip() or None
-    job = await bank_statements_api.create_job(
-        payload={
-            "business_profile_id": str(tenant_scope.business_profile_id),
-            "input_file_url": file_url,
-            "input_document_id": input_document_id,
-            "month_key": month_key,
-            "currency": currency,
-        },
-        current_user=current_user,
+    data = await _run_bank_statement_ingest_flow(
         db=db,
+        scope=scope or {},
+        args=resolved_args,
+        current_user=current_user or {},
+        business_profile_id=tenant_scope.business_profile_id,
     )
-    job_id = str(job.get("job_id") or "").strip()
-    if not job_id:
-        raise CapabilityExecutionError("Bank statement job did not return a job_id.", status_code=502)
-
-    timeout_seconds = 300
-    poll_interval_seconds = 2
-    started_at = datetime.utcnow()
-    status_payload: dict[str, Any] | None = None
-    while True:
-        status_payload = await bank_statements_api.get_job(job_id=job_id, current_user=current_user)
-        status = str((status_payload or {}).get("status") or "").strip().lower()
-        if status in {"completed", "failed"}:
-            break
-        elapsed = (datetime.utcnow() - started_at).total_seconds()
-        if elapsed >= timeout_seconds:
-            raise CapabilityExecutionError(
-                f"Bank statement extraction timed out after {timeout_seconds} seconds.",
-                status_code=504,
-            )
-        await asyncio.sleep(poll_interval_seconds)
-
-    if not status_payload or str(status_payload.get("status") or "").strip().lower() != "completed":
-        error_text = str((status_payload or {}).get("error") or "").strip() or "Bank statement extraction failed."
-        raise CapabilityExecutionError(error_text, status_code=502)
-
-    ingest_result = await bank_statements_api.ingest_job(
-        job_id=job_id,
-        payload={"business_profile_id": str(tenant_scope.business_profile_id)},
-        db=db,
-        current_user=current_user,
-    )
-
-    tasks_created = int(ingest_result.get("tasks_created") or 0)
-    tasks_deduped = int(ingest_result.get("tasks_deduped") or 0)
-    task_ids = list(ingest_result.get("task_ids") or [])
-    title = "Bank statement ingested"
-    subtitle = (
-        f"Created {tasks_created} bank transaction task{'s' if tasks_created != 1 else ''}"
-        if tasks_created > 0
-        else f"No new bank transaction tasks created ({tasks_deduped} duplicates skipped)"
-    )
-    if file_name:
-        subtitle = f"{subtitle} from {file_name}"
-
     inv_id = str(invocation.id) if invocation else ""
-    return {
-        "success": True,
-        "data": {
-            "jobId": job_id,
-            "tasksCreated": tasks_created,
-            "tasksDeduped": tasks_deduped,
-            "taskIds": task_ids,
-            "fileName": file_name or None,
-            "monthKey": month_key,
-        },
-        "cards": [
-            {
-                "invocationId": inv_id,
-                "cardId": f"bank-statement-ingest:{inv_id or job_id}",
-                "type": "sync_status",
-                "status": "complete",
-                "title": title,
-                "subtitle": subtitle,
-                "payload": {
-                    "jobId": job_id,
-                    "tasksCreated": tasks_created,
-                    "tasksDeduped": tasks_deduped,
-                    "taskIds": task_ids,
-                    "fileName": file_name or None,
-                },
-            }
-        ],
-        "uiActions": [
-            _refresh("tasks"),
-            _toast("success", subtitle),
-        ],
-    }
+    return _bank_statement_ingest_complete_result(inv_id, data)
 
 
 async def _handle_list_pending_chases(
@@ -8302,11 +8309,39 @@ async def _handle_check_chase_status(
 
 
 async def _handle_scan_inbox_for_invoices(
-    *, db: AsyncSession, args: dict[str, Any], authorized_scope: BusinessScope | None, **_: Any,
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
 ) -> dict[str, Any]:
-    """Scan inbox for matching invoices — stub."""
-    _require_authorized_scope(authorized_scope, "scan_inbox_for_invoices")
-    return {"success": True, "data": {"matches": [], "count": 0}}
+    """Scan connected email for invoice candidates."""
+    tenant_scope = _require_authorized_scope(authorized_scope, "scan_inbox_for_invoices")
+    resolved_args = dict(args or {})
+    run_sync = bool(resolved_args.pop("_sync", False) or resolved_args.pop("sync", False))
+    if isinstance(invocation, CapabilityInvocation) and not run_sync:
+        inv_id = str(invocation.id)
+        if _schedule_scan_inbox_for_invoices(
+            invocation=invocation,
+            scope=scope or {},
+            args=resolved_args,
+            current_user=current_user or {},
+            business_profile_id=tenant_scope.business_profile_id,
+        ):
+            return _scan_inbox_for_invoices_queued_result(inv_id)
+
+    data = await _run_scan_inbox_for_invoices_flow(
+        db=db,
+        scope=scope or {},
+        args=resolved_args,
+        current_user=current_user or {},
+        business_profile_id=tenant_scope.business_profile_id,
+    )
+    inv_id = str(invocation.id) if invocation else ""
+    return _scan_inbox_for_invoices_complete_result(inv_id, data)
 
 
 async def _handle_list_business_profiles(
@@ -8394,6 +8429,1077 @@ async def _handle_get_dashboard_summary(
         "success": True,
         "data": {"summary": {"taskCounts": counts, "totalTasks": total}},
     }
+
+
+def _worker_progress_card(
+    *,
+    invocation_id: str,
+    capability: str,
+    worker_type: str,
+    platform: str,
+    status: str,
+    phase: str,
+    title: str,
+    status_text: str,
+    progress: int,
+    subtitle: str | None = None,
+    payload: dict[str, Any] | None = None,
+    artifact: dict[str, Any] | None = None,
+    artifact_title: str | None = None,
+    artifact_type: str | None = None,
+    error: str | None = None,
+) -> dict[str, Any]:
+    normalized_payload: dict[str, Any] = {
+        "capability": capability,
+        "workerType": worker_type,
+        "taskId": invocation_id,
+        "phase": phase,
+        "platform": platform,
+        "progress": max(0, min(100, int(progress))),
+        "statusText": status_text,
+    }
+    if payload:
+        normalized_payload.update(payload)
+    if artifact:
+        normalized_payload["artifactPayload"] = artifact
+    if artifact_title:
+        normalized_payload["artifactTitle"] = artifact_title
+    if artifact_type:
+        normalized_payload["artifactType"] = artifact_type
+    if error:
+        normalized_payload["error"] = error
+        normalized_payload["output"] = error
+    return {
+        "invocationId": invocation_id,
+        "cardId": f"{capability}:{invocation_id or 'runtime'}",
+        "type": "worker_dispatch_progress",
+        "status": status,
+        "title": title,
+        "subtitle": subtitle or worker_type,
+        "payload": normalized_payload,
+    }
+
+
+async def _persist_background_invocation_result(
+    *,
+    invocation_id: UUID,
+    result: dict[str, Any],
+    status: str,
+    error: str | None = None,
+) -> None:
+    from app.core.database import get_async_session
+
+    try:
+        async with get_async_session() as background_db:
+            row = await background_db.execute(
+                select(CapabilityInvocation).where(CapabilityInvocation.id == invocation_id)
+            )
+            invocation = row.scalar_one_or_none()
+            if invocation is None:
+                return
+            enriched = _enrich_result_cards(result, invocation=invocation, ui_state=dict(invocation.ui_state or {}))
+            invocation.result = _json_safe(enriched)
+            invocation.status = status
+            invocation.error = error
+            invocation.completed_at = datetime.utcnow() if status in {"completed", "failed"} else None
+            await background_db.commit()
+    except Exception:
+        logger.exception("Failed to persist background capability result for %s", invocation_id)
+
+
+BANK_STATEMENT_INGEST_CAPABILITY = "ingest_bank_statement"
+BANK_STATEMENT_INGEST_WORKER_TYPE = "Bank Statement Intake"
+
+
+def _bank_statement_ingest_queued_result(invocation_id: str, file_name: str | None = None) -> dict[str, Any]:
+    return {
+        "success": True,
+        "message": "Bank statement ingestion queued.",
+        "cards": [
+            _worker_progress_card(
+                invocation_id=invocation_id,
+                capability=BANK_STATEMENT_INGEST_CAPABILITY,
+                worker_type=BANK_STATEMENT_INGEST_WORKER_TYPE,
+                platform="finance",
+                status="in_progress",
+                phase="queued",
+                title="Bank statement ingestion queued",
+                status_text="Queued for statement extraction",
+                progress=10,
+                payload={"fileName": file_name} if file_name else None,
+            )
+        ],
+    }
+
+
+def _bank_statement_ingest_complete_result(invocation_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    tasks_created = int(data.get("tasksCreated") or 0)
+    tasks_deduped = int(data.get("tasksDeduped") or 0)
+    file_name = str(data.get("fileName") or "").strip()
+    subtitle = (
+        f"Created {tasks_created} bank transaction task{'s' if tasks_created != 1 else ''}"
+        if tasks_created > 0
+        else f"No new bank transaction tasks created ({tasks_deduped} duplicates skipped)"
+    )
+    if file_name:
+        subtitle = f"{subtitle} from {file_name}"
+    return {
+        "success": True,
+        "message": subtitle,
+        "data": data,
+        "cards": [
+            _worker_progress_card(
+                invocation_id=invocation_id,
+                capability=BANK_STATEMENT_INGEST_CAPABILITY,
+                worker_type=BANK_STATEMENT_INGEST_WORKER_TYPE,
+                platform="finance",
+                status="complete",
+                phase="completed",
+                title="Bank statement ingested",
+                status_text="Complete",
+                progress=100,
+                payload=data,
+            )
+        ],
+        "uiActions": [
+            _refresh("tasks"),
+            _toast("success", subtitle),
+        ],
+    }
+
+
+def _bank_statement_ingest_failed_result(invocation_id: str, error: str) -> dict[str, Any]:
+    return {
+        "success": False,
+        "error": error,
+        "cards": [
+            _worker_progress_card(
+                invocation_id=invocation_id,
+                capability=BANK_STATEMENT_INGEST_CAPABILITY,
+                worker_type=BANK_STATEMENT_INGEST_WORKER_TYPE,
+                platform="finance",
+                status="failed",
+                phase="failed",
+                title="Bank statement ingestion failed",
+                status_text="Failed",
+                progress=100,
+                error=error,
+            )
+        ],
+        "uiActions": [_toast("error", error)],
+    }
+
+
+def _bank_statement_ingest_inputs(
+    *,
+    args: dict[str, Any],
+    scope: dict[str, Any],
+) -> dict[str, Any]:
+    input_document_id = str(args.get("inputDocumentId") or args.get("input_document_id") or "").strip() or None
+    file_url = str(args.get("fileUrl") or args.get("file_url") or "").strip()
+    if not file_url:
+        attachment = args.get("attachment")
+        if isinstance(attachment, dict):
+            file_url = str(
+                attachment.get("fileUrl")
+                or attachment.get("file_url")
+                or attachment.get("url")
+                or ""
+            ).strip()
+            if not input_document_id:
+                input_document_id = str(
+                    attachment.get("inputDocumentId")
+                    or attachment.get("input_document_id")
+                    or attachment.get("document_id")
+                    or ""
+                ).strip() or None
+    if not file_url and not input_document_id:
+        raise CapabilityExecutionError(
+            "fileUrl or inputDocumentId is required. Use the pinned bank statement attachment data.",
+            status_code=422,
+        )
+    return {
+        "inputDocumentId": input_document_id,
+        "fileUrl": file_url,
+        "fileName": str(args.get("fileName") or args.get("file_name") or "").strip(),
+        "monthKey": str(args.get("monthKey") or args.get("month_key") or scope.get("monthKey") or "").strip() or None,
+        "currency": str(args.get("currency") or "").strip() or None,
+    }
+
+
+async def _run_bank_statement_ingest_flow(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    business_profile_id: UUID,
+) -> dict[str, Any]:
+    normalized = _bank_statement_ingest_inputs(args=args, scope=scope)
+    job = await bank_statements_api.create_job(
+        payload={
+            "business_profile_id": str(business_profile_id),
+            "input_file_url": normalized["fileUrl"],
+            "input_document_id": normalized["inputDocumentId"],
+            "month_key": normalized["monthKey"],
+            "currency": normalized["currency"],
+        },
+        current_user=current_user,
+        db=db,
+    )
+    job_id = str(job.get("job_id") or "").strip()
+    if not job_id:
+        raise CapabilityExecutionError("Bank statement job did not return a job_id.", status_code=502)
+    # Job extraction can take tens of seconds. Do not hold the backend DB
+    # transaction open while polling DocCLI; Supabase can close idle
+    # transactions before we return to create the reconciliation tasks.
+    await db.rollback()
+
+    timeout_seconds = 300
+    poll_interval_seconds = 2
+    started_at = datetime.utcnow()
+    status_payload: dict[str, Any] | None = None
+    while True:
+        status_payload = await bank_statements_api.get_job(job_id=job_id, current_user=current_user)
+        status = str((status_payload or {}).get("status") or "").strip().lower()
+        if status in {"completed", "failed"}:
+            break
+        elapsed = (datetime.utcnow() - started_at).total_seconds()
+        if elapsed >= timeout_seconds:
+            raise CapabilityExecutionError(
+                f"Bank statement extraction timed out after {timeout_seconds} seconds.",
+                status_code=504,
+            )
+        await asyncio.sleep(poll_interval_seconds)
+
+    if not status_payload or str(status_payload.get("status") or "").strip().lower() != "completed":
+        error_text = str((status_payload or {}).get("error") or "").strip() or "Bank statement extraction failed."
+        raise CapabilityExecutionError(error_text, status_code=502)
+
+    ingest_result = await bank_statements_api.ingest_job(
+        job_id=job_id,
+        payload={"business_profile_id": str(business_profile_id)},
+        db=db,
+        current_user=current_user,
+    )
+    return {
+        "jobId": job_id,
+        "tasksCreated": int(ingest_result.get("tasks_created") or 0),
+        "tasksDeduped": int(ingest_result.get("tasks_deduped") or 0),
+        "taskIds": list(ingest_result.get("task_ids") or []),
+        "fileName": normalized["fileName"] or None,
+        "monthKey": normalized["monthKey"],
+    }
+
+
+async def _run_bank_statement_ingestion_background(
+    *,
+    invocation_id: UUID,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    business_profile_id: UUID,
+) -> None:
+    await asyncio.sleep(0.25)
+    from app.core.database import get_async_session
+
+    inv_id = str(invocation_id)
+    try:
+        async with get_async_session() as background_db:
+            try:
+                data = await _run_bank_statement_ingest_flow(
+                    db=background_db,
+                    scope=scope,
+                    args=args,
+                    current_user=current_user,
+                    business_profile_id=business_profile_id,
+                )
+                result = _bank_statement_ingest_complete_result(inv_id, data)
+                status = "completed"
+                error = None
+            except CapabilityExecutionError as exc:
+                await background_db.rollback()
+                error = exc.message
+                result = _bank_statement_ingest_failed_result(inv_id, error)
+                status = "failed"
+            except Exception as exc:
+                await background_db.rollback()
+                logger.exception("Bank statement ingestion background worker failed")
+                error = str(exc) or "Bank statement ingestion failed."
+                result = _bank_statement_ingest_failed_result(inv_id, error)
+                status = "failed"
+
+            row = await background_db.execute(
+                select(CapabilityInvocation).where(CapabilityInvocation.id == invocation_id)
+            )
+            invocation = row.scalar_one_or_none()
+            if invocation is None:
+                return
+            enriched = _enrich_result_cards(result, invocation=invocation, ui_state=dict(invocation.ui_state or {}))
+            invocation.result = _json_safe(enriched)
+            invocation.status = status
+            invocation.error = error
+            invocation.completed_at = datetime.utcnow()
+            await background_db.commit()
+    except Exception:
+        logger.exception("Failed to persist bank statement ingestion background result")
+
+
+def _schedule_bank_statement_ingestion(
+    *,
+    invocation: CapabilityInvocation,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    business_profile_id: UUID,
+) -> bool:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    loop.create_task(
+        _run_bank_statement_ingestion_background(
+            invocation_id=invocation.id,
+            scope=dict(scope or {}),
+            args=dict(args or {}),
+            current_user=dict(current_user or {}),
+            business_profile_id=business_profile_id,
+        ),
+        name=f"bank-statement-ingest:{invocation.id}",
+    )
+    return True
+
+
+SCAN_INBOX_INVOICES_CAPABILITY = "scan_inbox_for_invoices"
+SCAN_INBOX_INVOICES_WORKER_TYPE = "Invoice Inbox Scan"
+
+
+def _scan_inbox_for_invoices_queued_result(invocation_id: str) -> dict[str, Any]:
+    return {
+        "success": True,
+        "message": "Invoice inbox scan queued.",
+        "cards": [
+            _worker_progress_card(
+                invocation_id=invocation_id,
+                capability=SCAN_INBOX_INVOICES_CAPABILITY,
+                worker_type=SCAN_INBOX_INVOICES_WORKER_TYPE,
+                platform="finance",
+                status="in_progress",
+                phase="queued",
+                title="Invoice inbox scan queued",
+                status_text="Queued for Gmail invoice search",
+                progress=10,
+            )
+        ],
+    }
+
+
+def _scan_inbox_for_invoices_complete_result(invocation_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    count = int(data.get("count") or 0)
+    return {
+        "success": True,
+        "data": data,
+        "cards": [
+            _worker_progress_card(
+                invocation_id=invocation_id,
+                capability=SCAN_INBOX_INVOICES_CAPABILITY,
+                worker_type=SCAN_INBOX_INVOICES_WORKER_TYPE,
+                platform="finance",
+                status="complete",
+                phase="completed",
+                title="Invoice inbox scan complete",
+                status_text=f"Found {count} candidate invoice email{'s' if count != 1 else ''}",
+                progress=100,
+                payload={**data, "resultCount": count},
+            )
+        ],
+    }
+
+
+def _scan_inbox_for_invoices_failed_result(invocation_id: str, error: str) -> dict[str, Any]:
+    return {
+        "success": False,
+        "error": error,
+        "cards": [
+            _worker_progress_card(
+                invocation_id=invocation_id,
+                capability=SCAN_INBOX_INVOICES_CAPABILITY,
+                worker_type=SCAN_INBOX_INVOICES_WORKER_TYPE,
+                platform="finance",
+                status="failed",
+                phase="failed",
+                title="Invoice inbox scan failed",
+                status_text="Failed",
+                progress=100,
+                error=error,
+            )
+        ],
+    }
+
+
+def _gmail_invoice_query(args: dict[str, Any], scope: dict[str, Any]) -> str:
+    query_parts = ["(invoice OR receipt)", "has:attachment"]
+    sender = str(args.get("sender_filter") or args.get("senderFilter") or "").strip()
+    if sender:
+        query_parts.append(f"from:{sender}")
+    month_key = str(args.get("month_key") or args.get("monthKey") or scope.get("monthKey") or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}", month_key):
+        year = int(month_key[:4])
+        month = int(month_key[5:7])
+        start = datetime(year, month, 1)
+        if month == 12:
+            end = datetime(year + 1, 1, 1)
+        else:
+            end = datetime(year, month + 1, 1)
+        query_parts.append(f"after:{start.strftime('%Y/%m/%d')}")
+        query_parts.append(f"before:{end.strftime('%Y/%m/%d')}")
+    return " ".join(query_parts)
+
+
+async def _run_scan_inbox_for_invoices_flow(
+    *,
+    db: AsyncSession,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    business_profile_id: UUID,
+) -> dict[str, Any]:
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        owner_user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise CapabilityExecutionError("Invalid authenticated user id", status_code=401) from exc
+    query = _gmail_invoice_query(args, scope)
+    limit = int(args.get("limit") or 10)
+    try:
+        emails = await search_google_emails(
+            db,
+            business_profile_id=business_profile_id,
+            owner_user_id=owner_user_id,
+            query=query,
+            limit=limit,
+        )
+    except GoogleWorkspaceError as exc:
+        raise CapabilityExecutionError(exc.message, status_code=exc.status_code) from exc
+    matches = [
+        {
+            "id": str(item.get("id") or ""),
+            "subject": str(item.get("subject") or ""),
+            "from": str(item.get("from") or ""),
+            "date": str(item.get("date") or ""),
+            "snippet": str(item.get("snippet") or ""),
+        }
+        for item in emails
+        if isinstance(item, dict)
+    ]
+    return {"matches": matches, "count": len(matches), "query": query}
+
+
+async def _run_scan_inbox_for_invoices_background(
+    *,
+    invocation_id: UUID,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    business_profile_id: UUID,
+) -> None:
+    await asyncio.sleep(0.25)
+    from app.core.database import get_async_session
+
+    inv_id = str(invocation_id)
+    try:
+        async with get_async_session() as background_db:
+            try:
+                data = await _run_scan_inbox_for_invoices_flow(
+                    db=background_db,
+                    scope=scope,
+                    args=args,
+                    current_user=current_user,
+                    business_profile_id=business_profile_id,
+                )
+                result = _scan_inbox_for_invoices_complete_result(inv_id, data)
+                status = "completed"
+                error = None
+            except CapabilityExecutionError as exc:
+                await background_db.rollback()
+                error = exc.message
+                result = _scan_inbox_for_invoices_failed_result(inv_id, error)
+                status = "failed"
+            except Exception as exc:
+                await background_db.rollback()
+                logger.exception("Invoice inbox scan background worker failed")
+                error = str(exc) or "Invoice inbox scan failed."
+                result = _scan_inbox_for_invoices_failed_result(inv_id, error)
+                status = "failed"
+            row = await background_db.execute(
+                select(CapabilityInvocation).where(CapabilityInvocation.id == invocation_id)
+            )
+            invocation = row.scalar_one_or_none()
+            if invocation is None:
+                return
+            enriched = _enrich_result_cards(result, invocation=invocation, ui_state=dict(invocation.ui_state or {}))
+            invocation.result = _json_safe(enriched)
+            invocation.status = status
+            invocation.error = error
+            invocation.completed_at = datetime.utcnow()
+            await background_db.commit()
+    except Exception:
+        logger.exception("Failed to persist invoice inbox scan background result")
+
+
+def _schedule_scan_inbox_for_invoices(
+    *,
+    invocation: CapabilityInvocation,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    business_profile_id: UUID,
+) -> bool:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    loop.create_task(
+        _run_scan_inbox_for_invoices_background(
+            invocation_id=invocation.id,
+            scope=dict(scope or {}),
+            args=dict(args or {}),
+            current_user=dict(current_user or {}),
+            business_profile_id=business_profile_id,
+        ),
+        name=f"invoice-inbox-scan:{invocation.id}",
+    )
+    return True
+
+
+COMPANIES_HOUSE_PACKET_CAPABILITY = "generate_companies_house_filing_packet"
+COMPANIES_HOUSE_PACKET_WORKER_TYPE = "Companies House Filing Packet"
+
+
+def _resolve_source_prompt(args: dict[str, Any], scope: dict[str, Any]) -> str:
+    source_prompt = str(args.get("sourcePrompt") or args.get("source_prompt") or "").strip()
+    source_ref = str(args.get("sourcePromptRef") or args.get("source_prompt_ref") or "").strip().lower()
+    if source_prompt.lower() in {"latest_user_message", "$latest_user_message", "<latest_user_message>"}:
+        source_ref = "latest_user_message"
+        source_prompt = ""
+    if not source_prompt and source_ref in {"", "latest_user_message", "latestusermessage", "last_user_message"}:
+        source_prompt = str(scope.get("latestUserMessage") or scope.get("latest_user_message") or "").strip()
+    return source_prompt
+
+
+def _profile_business_name(authorized_scope: BusinessScope | None, fallback: str = "Company") -> str:
+    profile = getattr(authorized_scope, "profile", None) if authorized_scope else None
+    return (
+        str(getattr(profile, "business_name", "") or "").strip()
+        or str(getattr(profile, "company_name", "") or "").strip()
+        or str(getattr(profile, "name", "") or "").strip()
+        or fallback
+    )
+
+
+def _format_packet_values(values: Any) -> str:
+    if isinstance(values, dict) and values:
+        lines = []
+        for key, value in values.items():
+            label = str(key).replace("_", " ").strip().title() or "Value"
+            if isinstance(value, (dict, list)):
+                rendered = json.dumps(value, ensure_ascii=False, indent=2)
+            else:
+                rendered = str(value)
+            lines.append(f"- {label}: {rendered}")
+        return "\n".join(lines)
+    if isinstance(values, list) and values:
+        return "\n".join(f"- {item}" for item in values)
+    rendered = str(values or "").strip()
+    return f"- {rendered}" if rendered else "- Not provided"
+
+
+def _build_companies_house_filing_packet_artifact(
+    *,
+    args: dict[str, Any],
+    scope: dict[str, Any],
+    business_name: str,
+) -> dict[str, Any]:
+    source_prompt = _resolve_source_prompt(args, scope)
+    filing_intent = str(args.get("filingIntent") or args.get("filing_intent") or "").strip()
+    if not filing_intent and source_prompt:
+        filing_intent = source_prompt[:180].strip()
+    if not filing_intent:
+        raise CapabilityExecutionError(
+            "Companies House filing packet generation requires filingIntent or sourcePromptRef=latest_user_message.",
+            status_code=422,
+        )
+    company_name = str(args.get("companyName") or args.get("company_name") or "").strip() or business_name
+    company_number = str(args.get("companyNumber") or args.get("company_number") or "").strip() or "Not provided"
+    form_code = str(args.get("formCode") or args.get("form_code") or "").strip().upper() or "To confirm"
+    effective_date = str(args.get("effectiveDate") or args.get("effective_date") or "").strip() or "Not provided"
+    current_values = args.get("currentValues") if "currentValues" in args else args.get("current_values")
+    proposed_values = args.get("proposedValues") if "proposedValues" in args else args.get("proposed_values")
+    title = f"{company_name} - Companies House Filing Packet"
+    identifier_seed = re.sub(r"[^a-z0-9]+", "-", f"{company_number}-{form_code}".lower()).strip("-") or "companies-house-filing"
+    content = "\n\n".join(
+        [
+            f"# {title}",
+            "## Filing Summary\n"
+            f"- Intent: {filing_intent}\n"
+            f"- Form: {form_code}\n"
+            f"- Company: {company_name}\n"
+            f"- Company number: {company_number}\n"
+            f"- Effective date: {effective_date}",
+            "## Current Register Values\n" + _format_packet_values(current_values),
+            "## Proposed Filing Values\n" + _format_packet_values(proposed_values),
+            "## Confirmation Gate\n"
+            "- Confirm the company selected in WebFiling before entering values.\n"
+            "- The user must enter passwords, 2FA codes, and the company authentication code themselves.\n"
+            "- Ask for explicit confirmation on the Check your answers screen before submitting.",
+            "## Verification Plan\n"
+            "- Capture the filing reference after submission.\n"
+            "- Verify the change on the public Companies House register in a separate tab.\n"
+            "- Report accepted, pending, or rejected status back to the user.",
+            "## Source Instructions\n" + (source_prompt or "Not provided"),
+        ]
+    )
+    return {
+        "identifier": f"companies-house-filing-{identifier_seed}",
+        "title": title,
+        "type": "text/markdown",
+        "content": content,
+    }
+
+
+def _companies_house_packet_summary(artifact: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "title": str(artifact.get("title") or "Companies House filing packet").strip(),
+        "type": str(artifact.get("type") or "text/markdown").strip(),
+        "formCode": str(args.get("formCode") or args.get("form_code") or "").strip().upper() or "To confirm",
+        "companyNumber": str(args.get("companyNumber") or args.get("company_number") or "").strip() or None,
+        "source": "companies_house_filing_skill",
+    }
+
+
+def _companies_house_packet_queued_result(invocation_id: str) -> dict[str, Any]:
+    return {
+        "success": True,
+        "message": "Companies House filing packet queued.",
+        "cards": [
+            _worker_progress_card(
+                invocation_id=invocation_id,
+                capability=COMPANIES_HOUSE_PACKET_CAPABILITY,
+                worker_type=COMPANIES_HOUSE_PACKET_WORKER_TYPE,
+                platform="legal",
+                status="in_progress",
+                phase="queued",
+                title="Companies House filing packet queued",
+                status_text="Queued for filing packet preparation",
+                progress=10,
+                artifact_title="Companies House filing packet",
+                artifact_type="text/markdown",
+            )
+        ],
+    }
+
+
+def _companies_house_packet_complete_result(invocation_id: str, artifact: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    summary = _companies_house_packet_summary(artifact, args)
+    return {
+        "success": True,
+        "message": "Companies House filing packet generated.",
+        "summary": summary,
+        "artifactPayload": artifact,
+        "cards": [
+            _worker_progress_card(
+                invocation_id=invocation_id,
+                capability=COMPANIES_HOUSE_PACKET_CAPABILITY,
+                worker_type=COMPANIES_HOUSE_PACKET_WORKER_TYPE,
+                platform="legal",
+                status="complete",
+                phase="completed",
+                title="Companies House filing packet ready",
+                status_text="Complete",
+                progress=100,
+                payload={"summary": summary},
+                artifact=artifact,
+            )
+        ],
+    }
+
+
+def _companies_house_packet_failed_result(invocation_id: str, error: str) -> dict[str, Any]:
+    return {
+        "success": False,
+        "error": error,
+        "cards": [
+            _worker_progress_card(
+                invocation_id=invocation_id,
+                capability=COMPANIES_HOUSE_PACKET_CAPABILITY,
+                worker_type=COMPANIES_HOUSE_PACKET_WORKER_TYPE,
+                platform="legal",
+                status="failed",
+                phase="failed",
+                title="Companies House filing packet failed",
+                status_text="Failed",
+                progress=100,
+                error=error,
+            )
+        ],
+    }
+
+
+async def _run_companies_house_packet_background(
+    *,
+    invocation_id: UUID,
+    args: dict[str, Any],
+    scope: dict[str, Any],
+    business_name: str,
+) -> None:
+    await asyncio.sleep(0.25)
+    inv_id = str(invocation_id)
+    try:
+        artifact = _build_companies_house_filing_packet_artifact(
+            args=args,
+            scope=scope,
+            business_name=business_name,
+        )
+        result = _companies_house_packet_complete_result(inv_id, artifact, args)
+        await _persist_background_invocation_result(invocation_id=invocation_id, result=result, status="completed")
+    except CapabilityExecutionError as exc:
+        result = _companies_house_packet_failed_result(inv_id, exc.message)
+        await _persist_background_invocation_result(
+            invocation_id=invocation_id,
+            result=result,
+            status="failed",
+            error=exc.message,
+        )
+    except Exception as exc:
+        logger.exception("Companies House filing packet background generation failed")
+        error = str(exc) or "Companies House filing packet generation failed."
+        result = _companies_house_packet_failed_result(inv_id, error)
+        await _persist_background_invocation_result(
+            invocation_id=invocation_id,
+            result=result,
+            status="failed",
+            error=error,
+        )
+
+
+def _schedule_companies_house_packet_generation(
+    *,
+    invocation: CapabilityInvocation,
+    args: dict[str, Any],
+    scope: dict[str, Any],
+    business_name: str,
+) -> bool:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    loop.create_task(
+        _run_companies_house_packet_background(
+            invocation_id=invocation.id,
+            args=dict(args or {}),
+            scope=dict(scope or {}),
+            business_name=business_name,
+        ),
+        name=f"companies-house-packet:{invocation.id}",
+    )
+    return True
+
+
+FINANCIAL_MODEL_WORKBOOK_CAPABILITY = "generate_financial_model_workbook"
+FINANCIAL_MODEL_WORKBOOK_WORKER_TYPE = "Financial Model Workbook"
+
+
+def _financial_model_workbook_card_id(invocation_id: str) -> str:
+    return f"financial-model-workbook:{invocation_id or 'runtime'}"
+
+
+def _financial_model_workbook_summary(artifact: dict[str, Any]) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "title": str(artifact.get("title") or "Financial model workbook").strip(),
+        "type": str(artifact.get("type") or "").strip(),
+        "source": "financial_modeling_skill",
+    }
+    try:
+        parsed = json.loads(str(artifact.get("content") or "{}"))
+        sheets = ((parsed.get("model") or {}).get("sheets") or []) if isinstance(parsed, dict) else []
+        if isinstance(sheets, list):
+            summary["sheets"] = len(sheets)
+    except Exception:
+        pass
+    return summary
+
+
+def _financial_model_workbook_worker_card(
+    *,
+    invocation_id: str,
+    status: str,
+    phase: str,
+    title: str,
+    status_text: str,
+    progress: int,
+    summary: dict[str, Any] | None = None,
+    artifact: dict[str, Any] | None = None,
+    error: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "capability": FINANCIAL_MODEL_WORKBOOK_CAPABILITY,
+        "workerType": FINANCIAL_MODEL_WORKBOOK_WORKER_TYPE,
+        "taskId": invocation_id,
+        "phase": phase,
+        "platform": "finance",
+        "progress": progress,
+        "statusText": status_text,
+    }
+    if summary:
+        payload["summary"] = summary
+    if artifact:
+        payload["artifactPayload"] = artifact
+    if error:
+        payload["error"] = error
+        payload["output"] = error
+    return {
+        "invocationId": invocation_id,
+        "cardId": _financial_model_workbook_card_id(invocation_id),
+        "type": "worker_dispatch_progress",
+        "status": status,
+        "title": title,
+        "subtitle": "Financial Modeling skill",
+        "payload": payload,
+    }
+
+
+def _financial_model_workbook_queued_result(invocation_id: str) -> dict[str, Any]:
+    return {
+        "success": True,
+        "message": "Financial model workbook generation queued.",
+        "cards": [
+            _financial_model_workbook_worker_card(
+                invocation_id=invocation_id,
+                status="in_progress",
+                phase="queued",
+                title="Financial model workbook queued",
+                status_text="Queued for workbook generation",
+                progress=10,
+            )
+        ],
+    }
+
+
+def _financial_model_workbook_complete_result(invocation_id: str, artifact: dict[str, Any]) -> dict[str, Any]:
+    summary = _financial_model_workbook_summary(artifact)
+    return {
+        "success": True,
+        "message": "Financial model workbook artifact generated.",
+        "summary": summary,
+        "artifactPayload": artifact,
+        "cards": [
+            _financial_model_workbook_worker_card(
+                invocation_id=invocation_id,
+                status="complete",
+                phase="completed",
+                title="Financial model workbook ready",
+                status_text="Complete",
+                progress=100,
+                summary=summary,
+                artifact=artifact,
+            )
+        ],
+    }
+
+
+def _financial_model_workbook_failed_result(invocation_id: str, error: str) -> dict[str, Any]:
+    return {
+        "success": False,
+        "error": error,
+        "cards": [
+            _financial_model_workbook_worker_card(
+                invocation_id=invocation_id,
+                status="failed",
+                phase="failed",
+                title="Financial model workbook failed",
+                status_text="Failed",
+                progress=100,
+                error=error,
+            )
+        ],
+    }
+
+
+async def _run_financial_model_workbook_generation_background(
+    *,
+    invocation_id: UUID,
+    resolved_args: dict[str, Any],
+    scope: dict[str, Any],
+    business_name: str,
+) -> None:
+    # Let the request transaction commit the queued invocation before this task
+    # re-opens it in its own database session.
+    await asyncio.sleep(0.25)
+    from app.core.database import get_async_session
+    from app.services.financial_model_workbook import FinancialModelInputError, build_financial_model_workbook_artifact
+
+    inv_id = str(invocation_id)
+    try:
+        artifact = build_financial_model_workbook_artifact(
+            resolved_args,
+            business_name=business_name,
+            month_key=str((scope or {}).get("monthKey") or ""),
+        )
+        result = _financial_model_workbook_complete_result(inv_id, artifact)
+        status = "completed"
+        error = None
+    except FinancialModelInputError as exc:
+        error = str(exc)
+        result = _financial_model_workbook_failed_result(inv_id, error)
+        status = "failed"
+    except Exception as exc:
+        logger.exception("Financial model workbook background generation failed")
+        error = str(exc) or "Financial model workbook generation failed."
+        result = _financial_model_workbook_failed_result(inv_id, error)
+        status = "failed"
+
+    try:
+        async with get_async_session() as background_db:
+            row = await background_db.execute(
+                select(CapabilityInvocation).where(CapabilityInvocation.id == invocation_id)
+            )
+            invocation = row.scalar_one_or_none()
+            if invocation is None:
+                return
+            enriched = _enrich_result_cards(result, invocation=invocation, ui_state=dict(invocation.ui_state or {}))
+            invocation.result = _json_safe(enriched)
+            invocation.status = status
+            invocation.error = error
+            invocation.completed_at = datetime.utcnow()
+            await background_db.commit()
+    except Exception:
+        logger.exception("Failed to persist financial model workbook background result")
+
+
+def _schedule_financial_model_workbook_generation(
+    *,
+    invocation: CapabilityInvocation,
+    resolved_args: dict[str, Any],
+    scope: dict[str, Any],
+    business_name: str,
+) -> bool:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    loop.create_task(
+        _run_financial_model_workbook_generation_background(
+            invocation_id=invocation.id,
+            resolved_args=dict(resolved_args),
+            scope=dict(scope or {}),
+            business_name=business_name,
+        ),
+        name=f"financial-model-workbook:{invocation.id}",
+    )
+    return True
+
+
+async def _handle_generate_financial_model_workbook(
+    *,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: CapabilityInvocation | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Compile a workbook artifact from Financial Modeling skill arguments."""
+    from app.services.financial_model_workbook import FinancialModelInputError, build_financial_model_workbook_artifact
+
+    resolved_args = dict(args or {})
+    source_prompt = str(
+        resolved_args.get("sourcePrompt")
+        or resolved_args.get("source_prompt")
+        or ""
+    ).strip()
+    source_ref = str(
+        resolved_args.get("sourcePromptRef")
+        or resolved_args.get("source_prompt_ref")
+        or ""
+    ).strip().lower()
+    if source_prompt.lower() in {"latest_user_message", "$latest_user_message", "<latest_user_message>"}:
+        source_ref = "latest_user_message"
+        source_prompt = ""
+    if not source_prompt and source_ref in {"", "latest_user_message", "latestusermessage", "last_user_message"}:
+        source_prompt = str(
+            (scope or {}).get("latestUserMessage")
+            or (scope or {}).get("latest_user_message")
+            or ""
+        ).strip()
+    if not source_prompt:
+        raise CapabilityExecutionError(
+            "Financial model workbook generation requires sourcePrompt or sourcePromptRef=latest_user_message.",
+            status_code=422,
+        )
+    resolved_args["sourcePrompt"] = source_prompt
+
+    profile = getattr(authorized_scope, "profile", None) if authorized_scope else None
+    business_name = (
+        str(getattr(profile, "business_name", "") or "").strip()
+        or str(getattr(profile, "company_name", "") or "").strip()
+        or str(getattr(profile, "name", "") or "").strip()
+        or "Stimulir"
+    )
+    run_sync = bool(resolved_args.pop("_sync", False) or resolved_args.pop("sync", False))
+    if isinstance(invocation, CapabilityInvocation) and not run_sync:
+        inv_id = str(invocation.id)
+        if _schedule_financial_model_workbook_generation(
+            invocation=invocation,
+            resolved_args=resolved_args,
+            scope=scope or {},
+            business_name=business_name,
+        ):
+            return _financial_model_workbook_queued_result(inv_id)
+
+    try:
+        artifact = build_financial_model_workbook_artifact(
+            resolved_args,
+            business_name=business_name,
+            month_key=str((scope or {}).get("monthKey") or ""),
+        )
+    except FinancialModelInputError as exc:
+        raise CapabilityExecutionError(str(exc), status_code=422) from exc
+    inv_id = str(invocation.id) if invocation else ""
+    return _financial_model_workbook_complete_result(inv_id, artifact)
+
+
+async def _handle_generate_companies_house_filing_packet(
+    *,
+    scope: dict[str, Any],
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: CapabilityInvocation | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Prepare a reviewable Companies House filing packet artifact."""
+    _require_authorized_scope(authorized_scope, "generate_companies_house_filing_packet")
+    resolved_args = dict(args or {})
+    source_prompt = _resolve_source_prompt(resolved_args, scope or {})
+    if source_prompt:
+        resolved_args["sourcePrompt"] = source_prompt
+    business_name = _profile_business_name(authorized_scope, fallback="Company")
+    run_sync = bool(resolved_args.pop("_sync", False) or resolved_args.pop("sync", False))
+    if isinstance(invocation, CapabilityInvocation) and not run_sync:
+        inv_id = str(invocation.id)
+        if _schedule_companies_house_packet_generation(
+            invocation=invocation,
+            args=resolved_args,
+            scope=scope or {},
+            business_name=business_name,
+        ):
+            return _companies_house_packet_queued_result(inv_id)
+
+    artifact = _build_companies_house_filing_packet_artifact(
+        args=resolved_args,
+        scope=scope or {},
+        business_name=business_name,
+    )
+    inv_id = str(invocation.id) if invocation else ""
+    return _companies_house_packet_complete_result(inv_id, artifact, resolved_args)
 
 
 # ── Schedule capability handlers ────────────────────────────────────────────
@@ -9119,6 +10225,8 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "search_growth_signals": _handle_search_growth_signals,
     "qualify_growth_signal": _handle_qualify_growth_signal,
     "dismiss_growth_signal": _handle_dismiss_growth_signal,
+    "generate_financial_model_workbook": _handle_generate_financial_model_workbook,
+    "generate_companies_house_filing_packet": _handle_generate_companies_house_filing_packet,
     "query_stripe_invoices": _handle_query_stripe_invoices,
     "query_stripe_charges": _handle_query_stripe_charges,
     "query_stripe_balance": _handle_query_stripe_balance,
@@ -9153,6 +10261,7 @@ async def execute_capability(
 ) -> tuple[CapabilityInvocation, dict[str, Any]]:
     definition = get_capability_definition(key)
     normalized_scope = _normalize_scope(scope)
+    execution_scope = _scope_with_transient_execution_context(normalized_scope, scope)
     normalized_args = dict(args or {})
     if definition.key == "create_google_calendar_event":
         normalized_args = normalize_google_calendar_event_args(normalized_args)
@@ -9276,7 +10385,7 @@ async def execute_capability(
             db=db,
             request=request,
             current_user=current_user,
-            scope=normalized_scope,
+            scope=execution_scope,
             args=normalized_args,
             authorized_scope=authorized_scope,
             invocation=invocation,

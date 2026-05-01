@@ -90,6 +90,81 @@ function extractBalancedJsonObject(raw: string): string | null {
   return null;
 }
 
+function extractBalancedValueForKey(raw: string, key: string): string | null {
+  const keyPattern = new RegExp(`"${key}"\\s*:`, 'i');
+  const match = keyPattern.exec(raw);
+  if (!match) return null;
+
+  let index = match.index + match[0].length;
+  while (index < raw.length && /\s/.test(raw[index])) index += 1;
+  if (index >= raw.length) return null;
+
+  const opener = raw[index];
+  const closer = opener === '{' ? '}' : opener === '[' ? ']' : null;
+  if (!closer) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let cursor = index; cursor < raw.length; cursor += 1) {
+    const char = raw[cursor];
+
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (char === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char === opener) {
+      depth += 1;
+      continue;
+    }
+    if (char === closer) {
+      depth -= 1;
+      if (depth === 0) {
+        return raw.slice(index, cursor + 1);
+      }
+    }
+  }
+
+  return null;
+}
+
+function extractStringValue(raw: string, key: string): string | undefined {
+  const pattern = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`, 'i');
+  const match = pattern.exec(raw);
+  if (!match) return undefined;
+  try {
+    return JSON.parse(`"${match[1]}"`);
+  } catch {
+    return match[1];
+  }
+}
+
+function parseJsonArray(raw: string | null): unknown[] | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(sanitizeJsonLike(raw));
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseJsonObject(raw: string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(raw);
@@ -110,6 +185,60 @@ function extractJsonCandidate(raw: string): string | null {
   const withoutFences = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
   const withoutArtifactTags = withoutFences.replace(/<\/?antArtifact\b[^>]*>/gi, '').trim();
   return extractBalancedJsonObject(withoutArtifactTags);
+}
+
+function parseLooseWorkbookEnvelope(raw: string): Record<string, unknown> | null {
+  const normalized = sanitizeJsonLike(raw);
+  if (!/"type"\s*:\s*"application\/vnd\.stimulir\.workbook\+json"/i.test(normalized)) {
+    return null;
+  }
+
+  const modelRaw = extractBalancedValueForKey(normalized, 'model');
+  const modelSource = modelRaw || normalized;
+  const kind = extractStringValue(modelSource, 'kind');
+  if (kind !== 'sheet' && kind !== 'workbook') return null;
+
+  const sheets = parseJsonArray(extractBalancedValueForKey(modelSource, 'sheets'));
+  if (!sheets) return null;
+
+  let capabilities: Record<string, unknown> | undefined;
+  const capabilitiesRaw = extractBalancedValueForKey(normalized, 'capabilities');
+  if (capabilitiesRaw) {
+    try {
+      capabilities = JSON.parse(sanitizeJsonLike(capabilitiesRaw));
+    } catch {
+      // Ignore malformed optional metadata; the sheet model is the recoverable part.
+    }
+  }
+
+  let state: Record<string, unknown> | undefined;
+  const stateRaw = extractBalancedValueForKey(normalized, 'state');
+  if (stateRaw) {
+    try {
+      state = JSON.parse(sanitizeJsonLike(stateRaw));
+    } catch {
+      // Ignore malformed optional metadata.
+    }
+  }
+
+  return {
+    type: WORKBOOK_ARTIFACT_MIME,
+    schema_version: extractStringValue(normalized, 'schema_version') || '1.0.0',
+    workbook_id:
+      extractStringValue(normalized, 'workbook_id') ||
+      extractStringValue(normalized, 'grid_id') ||
+      extractStringValue(normalized, 'id') ||
+      'workbook-artifact',
+    title: extractStringValue(normalized, 'title') || extractStringValue(normalized, 'name'),
+    capabilities: capabilities || { editable: true, formulas: true },
+    state,
+    model: {
+      kind,
+      title: extractStringValue(modelSource, 'title'),
+      name: extractStringValue(modelSource, 'name'),
+      sheets,
+    },
+  };
 }
 
 function normalizeWorkbookPayload(raw: Record<string, unknown>): NormalizedGridArtifactEnvelope | null {
@@ -162,7 +291,8 @@ export function parseWorkbookArtifactContent(content: string): NormalizedGridArt
     (() => {
       const candidate = extractJsonCandidate(source);
       return candidate ? parseJsonObject(sanitizeJsonLike(candidate)) : null;
-    })();
+    })() ||
+    parseLooseWorkbookEnvelope(source);
   if (direct) {
     const normalized = normalizeWorkbookPayload(direct);
     if (normalized) return normalized;

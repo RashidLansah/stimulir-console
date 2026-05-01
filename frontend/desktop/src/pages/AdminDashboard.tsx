@@ -54,7 +54,7 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'reac
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { PreviewIndicator } from '@/components/ui/preview-indicator';
-import { PROVIDER_ICONS } from '@/lib/types/integration';
+import { getProviderIcon } from '@/lib/types/integration';
 import {
   COMMUNICATION_PROVIDER_ORDER,
   CommunicationProviderLogo,
@@ -441,8 +441,9 @@ function ProviderLogo({ provider, className = 'h-5 w-5 object-contain' }: { prov
   if (isCommunicationProvider(provider)) {
     return <CommunicationProviderLogo provider={provider} className={className.replace('object-contain', '').trim() || 'h-5 w-5'} />;
   }
-  if (PROVIDER_ICONS[provider]) {
-    return <img src={PROVIDER_ICONS[provider]} alt={provider} className={className} />;
+  const providerIcon = getProviderIcon(provider);
+  if (providerIcon) {
+    return <img src={providerIcon} alt={provider} className={className} />;
   }
   return <Link2 className="h-4 w-4 text-muted-foreground" />;
 }

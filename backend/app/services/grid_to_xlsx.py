@@ -218,11 +218,30 @@ def _parse_loose_workbook_artifact_payload(raw: str) -> dict[str, Any] | None:
         return None
 
     model_raw = _extract_balanced_value_for_key(normalized, "model")
-    if not model_raw:
-        return None
-    model = _parse_json_object(re.sub(r",\s*([}\]])", r"\1", _sanitize_json_like(model_raw)))
+    model_source = model_raw or normalized
+    model = (
+        _parse_json_object(re.sub(r",\s*([}\]])", r"\1", _sanitize_json_like(model_raw)))
+        if model_raw
+        else None
+    )
     if not isinstance(model, dict):
-        return None
+        # Common model failure: the root/model object is truncated, but the
+        # workbook sheets array is complete. Recover that emitted model
+        # structure instead of substituting an app-authored workbook.
+        kind = (_extract_string_value(model_source, "kind") or "sheet").strip().lower()
+        if kind == "workbook":
+            kind = "sheet"
+        if kind != "sheet":
+            return None
+        model = {"kind": kind}
+        found_any = False
+        for key in ("sheets", "tabs", "columns", "rows", "values"):
+            parsed = _parse_json_array(_extract_balanced_value_for_key(model_source, key))
+            if parsed is not None:
+                model[key] = parsed
+                found_any = True
+        if not found_any:
+            return None
 
     kind = str(model.get("kind") or "").strip().lower()
     if kind == "workbook":

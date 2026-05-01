@@ -35,6 +35,7 @@ import {
   parseArtifactsFromText,
   parseInlineContentBlocks,
   stripArtifactMarkupFromText,
+  stripControlMarkupFromText,
 } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
@@ -142,6 +143,11 @@ function loadSyntaxHighlighterModule(): Promise<SyntaxHighlighterModule> {
   return syntaxHighlighterModulePromise;
 }
 
+function formatSkillPreparationLabel(skillName: string): string {
+  const label = String(skillName || '').trim();
+  return label ? `Preparing ${label} widget...` : 'Preparing widget...';
+}
+
 async function writeTextToClipboard(text: string): Promise<void> {
   if (typeof window !== 'undefined' && window.electron?.writeClipboardText) {
     await window.electron.writeClipboardText(text);
@@ -246,6 +252,8 @@ export function ChatMessage({
   const isError = message.status === 'error';
   const userAvatarText = (userInitials || 'U').trim().slice(0, 2).toUpperCase() || 'U';
   const activityLabel = String(message.activity || '').trim();
+  const skillLabel = String(message.skillName || '').trim();
+  const widgetLoadingLabel = formatSkillPreparationLabel(skillLabel);
   const runtimeLabel = String(message.runtimeLabel || '').trim();
   const runtimeBadgeClassName = (() => {
     const lane = String(message.runtimeLane || '').trim().toLowerCase();
@@ -284,7 +292,7 @@ export function ChatMessage({
     return type;
   };
   const rawContent = message.content === 'undefined' || message.content === 'null' ? '' : (message.content || '');
-  const visibleContent = isAssistant ? stripArtifactMarkupFromText(rawContent) : rawContent;
+  const visibleContent = isAssistant ? stripControlMarkupFromText(stripArtifactMarkupFromText(rawContent)) : rawContent;
   const userContentLineCount = useMemo(() => String(rawContent || '').split(/\r\n|\r|\n/).length, [rawContent]);
   const shouldCollapseUserContent =
     isUser &&
@@ -520,6 +528,7 @@ export function ChatMessage({
             /* ── Interleaved content parts (DenchClaw-quality rendering) ─── */
             <ContentParts
               parts={normalizedContentParts}
+              activeSkillName={skillLabel}
               onSendPrompt={onSendPrompt}
               extAppCards={extAppCards}
               onExtAppCardsChange={onExtAppCardsChange}
@@ -540,7 +549,7 @@ export function ChatMessage({
                 chunk.streaming ? (
                   <div key={chunk.id} className="my-3 flex items-center gap-2.5 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3.5 shadow-[var(--chat-shadow-sm)]">
                     <div className="h-4 w-4 animate-spin rounded-full border-2 border-[hsl(var(--chat-accent,27_55%_63%))] border-t-transparent" />
-                    <span className="text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]">Rendering component...</span>
+                    <span className="text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]">{widgetLoadingLabel}</span>
                   </div>
                 ) : chunk.content.trim() ? (
                   <InlineHtmlWidget key={chunk.id} html={chunk.content} widgetIndex={idx} onSendPrompt={onSendPrompt} />
@@ -559,7 +568,7 @@ export function ChatMessage({
               ) : (
                 <div key={`ib-loading-${idx}`} className="my-3 flex items-center gap-2.5 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3.5 shadow-[var(--chat-shadow-sm)]">
                   <div className="h-4 w-4 animate-spin rounded-full border-2 border-[hsl(var(--chat-accent,27_55%_63%))] border-t-transparent" />
-                  <span className="text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]">Rendering component...</span>
+                  <span className="text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]">{widgetLoadingLabel}</span>
                 </div>
               )
             )
@@ -646,6 +655,7 @@ export function ChatMessage({
                     expanded={expandedTools.has(tool.id) || toolHasCards(tool) || cards.length > 0}
                     onToggle={() => toggleToolExpanded(tool.id)}
                     inlineCards={cards.length > 0 ? cards : undefined}
+                    activeSkillName={skillLabel}
                     onExtAppCardsChange={onExtAppCardsChange}
                     onOpenArtifact={onOpenArtifact}
                   />
@@ -1032,6 +1042,7 @@ function ToolCallDisplay({
   expanded,
   onToggle,
   inlineCards,
+  activeSkillName,
   onExtAppCardsChange,
   onOpenArtifact,
 }: {
@@ -1039,6 +1050,7 @@ function ToolCallDisplay({
   expanded: boolean;
   onToggle: () => void;
   inlineCards?: RuntimeExtAppCard[];
+  activeSkillName?: string;
   onExtAppCardsChange?: (cards: RuntimeExtAppCard[]) => void;
   onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
 }) {
@@ -1046,6 +1058,19 @@ function ToolCallDisplay({
   const isRunning = tool.status === 'running';
   const isError = tool.status === 'error';
   const isComplete = tool.status === 'completed';
+  const runningLabel = String(activeSkillName || tool.name || 'Using tool').trim();
+  const displayLabel = isRunning ? `${runningLabel}...` : tool.name;
+
+  if (isRunning && !hasInlineCards) {
+    return (
+      <div className="my-3 rounded-2xl border border-dashed border-border bg-secondary/20 px-4 py-3 text-sm text-muted-foreground">
+        <span className="inline-flex items-center gap-2">
+          <Wrench className="h-3.5 w-3.5 animate-spin text-primary/60" />
+          {displayLabel}
+        </span>
+      </div>
+    );
+  }
 
   return (
     <div className={cn(
@@ -1066,7 +1091,7 @@ function ToolCallDisplay({
           isRunning && "animate-spin",
           isError ? "text-red-500" : isComplete ? "text-green-600" : "text-[hsl(var(--chat-muted,30_10%_55%))]"
         )} />
-        <span className="font-mono text-sm flex-1">{tool.name}</span>
+        <span className={cn(isRunning ? 'font-medium' : 'font-mono', 'text-sm flex-1')}>{displayLabel}</span>
         {isRunning && (
           <span className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">Running...</span>
         )}

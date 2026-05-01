@@ -917,6 +917,107 @@ def test_finance_chat_stream_routes_financial_model_setup_through_skill(finance_
     assert "Emit that choice as a compact inline HTML choice widget" in stream_kwargs["system_prompt"]
 
 
+def test_finance_chat_stream_uses_tool_intent_contract_for_financial_model_generation(finance_action_client):
+    client, _fake_db = finance_action_client
+    business_profile_id = uuid4()
+    assemble_prompt_mock = AsyncMock(return_value="BASE PROMPT")
+
+    async def _dummy_stream(**_kwargs):
+        yield 'data: {"type":"done"}\n\n'
+
+    with (
+        patch.object(
+            finance_chat,
+            "resolve_authorized_business_scope",
+            new=AsyncMock(
+                return_value=BusinessScope(
+                    business_profile_id=business_profile_id,
+                    profile=BusinessProfile(id=business_profile_id, name="Acme Corporation"),
+                )
+            ),
+        ),
+        patch.object(
+            finance_chat,
+            "_augment_finance_prompt_context",
+            new=AsyncMock(
+                return_value={
+                    "business_profile_id": str(business_profile_id),
+                    "month_key": "2026-04",
+                }
+            ),
+        ),
+        patch.object(finance_chat, "_build_finance_assembled_prompt", new=assemble_prompt_mock),
+        patch("app.services.chat_capability_manifest.render_slack_team_members_context", new=AsyncMock(return_value=None)),
+        patch(
+            "app.services.skill_loader.match_and_format_skill",
+            new=AsyncMock(
+                return_value=(
+                    '<active_skill id="financial_modeling" name="Financial Modeling" format="tool_intents">skill</active_skill>',
+                    {
+                        "skill_id": "financial_modeling",
+                        "skill_name": "Financial Modeling",
+                        "skill_version": "1.0.0",
+                        "output_format": "tool_intents",
+                        "inline": False,
+                        "widget_type": None,
+                    },
+                )
+            ),
+        ),
+        patch("app.services.skill_loader.restore_skill_from_context", return_value=(None, None)),
+        patch.object(finance_chat, "_is_llm_ready", return_value=True),
+        patch.object(
+            finance_chat.workspace_tool_runtime_orchestrator,
+            "resolve_lane",
+            return_value=SimpleNamespace(use_sandbox=True, mode="force", sandbox_enabled=True),
+        ),
+        patch.object(
+            finance_chat.workspace_tool_runtime_orchestrator,
+            "stream_chat_turn",
+            side_effect=lambda **kwargs: _dummy_stream(**kwargs),
+        ) as stream_turn_mock,
+    ):
+        response = client.post(
+            "/api/v1/finance-chat/chat/stream",
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Start fresh. Do not use Stripe, bank, or connected accounting data. "
+                            "Build an editable Stimulir financial model workbook artifact for a 24-month projection in GBP. "
+                            "M12 revenue target £31,000/month, M18 revenue target £47,000/month, "
+                            "M24 revenue target £63,000/month. Recommended raise £3.5M. "
+                            "Starting consulting revenue £14,400/month and SaaS revenue £0. Current cash £36,000. "
+                            "Fundraise month 6. Gross margin 75%. Pre-raise OpEx £6,600/month "
+                            "with founder 1 £3,000, founder 2 £0, Ghana FTE £1,600, and other OpEx £2,000. "
+                            "Post-raise payroll: founder 1 £3,000, founder 2 £1,500, Ghana FTE £2,500, "
+                            "additional hires M7-M12 £5,000, M13-M18 £8,000, M19-M24 £12,000. "
+                            "Post-raise non-payroll OpEx: marketing £1,000, software £500, legal £500, office £500. "
+                            "No CAPEX planned. Use bull 10% upside and bear 10% downside scenarios."
+                        ),
+                    }
+                ],
+                "mode": "chat",
+                "context": {
+                    "business_profile_id": str(business_profile_id),
+                    "month_key": "2026-04",
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    stream_turn_mock.assert_called_once()
+    system_prompt = stream_turn_mock.call_args.kwargs["system_prompt"]
+    assert "generate_financial_model_workbook" in system_prompt
+    assert 'sourcePromptRef: "latest_user_message"' in system_prompt
+    assert "<stream_delivery_contract>" not in system_prompt
+    assert "emit a valid JSON tool_intents block" in system_prompt
+    assert "<financial_modeling_strict_tool_contract>" not in system_prompt
+    assert "Your entire assistant response for this turn MUST be exactly one fenced JSON block" not in system_prompt
+    assert "baseline-only args are invalid" in system_prompt
+
+
 def test_financial_model_baseline_choice_does_not_repeat_after_selection():
     assert finance_chat._should_offer_financial_model_baseline_choice(
         "Build a financial model for the next 12 months"
@@ -932,7 +1033,7 @@ def test_financial_model_baseline_choice_does_not_repeat_after_selection():
         {},
         "Use existing baseline for the financial model. Retrieve available Stripe revenue first using tool_intents and ask me for missing assumptions before generating.",
     )
-    assert finance_chat._artifact_required(
+    assert not finance_chat._artifact_required(
         {},
         "Generate the financial model now using the existing baseline",
     )
@@ -941,7 +1042,7 @@ def test_financial_model_baseline_choice_does_not_repeat_after_selection():
             {},
             "Generate the financial model now using the existing baseline",
         )
-        == finance_chat.WORKBOOK_ARTIFACT_TYPE
+        == "text/markdown"
     )
 
 

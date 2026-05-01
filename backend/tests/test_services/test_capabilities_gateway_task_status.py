@@ -412,6 +412,90 @@ async def test_handle_sync_linear_issues_returns_sync_card(monkeypatch):
     sync_mock.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_handle_generate_financial_model_workbook_sets_complete_worker_progress(monkeypatch):
+    business_profile_id = uuid4()
+    invocation = SimpleNamespace(id=uuid4())
+    artifact = {
+        "identifier": "finance-model-1",
+        "title": "Stimulir Financial Model - 24-Month Projection (GBP)",
+        "type": "application/vnd.stimulir.workbook+json",
+        "content": '{"title":"Financial Model"}',
+    }
+
+    workbook_module = importlib.import_module("app.services.financial_model_workbook")
+    monkeypatch.setattr(
+        workbook_module,
+        "build_financial_model_workbook_artifact",
+        lambda args, business_name, month_key: artifact,
+    )
+
+    result = await cg._handle_generate_financial_model_workbook(
+        scope={"monthKey": "2026-04"},
+        args={
+            "title": artifact["title"],
+            "currency": "GBP",
+            "sourcePrompt": "User supplied complete financial model assumptions.",
+            "assumptions": {"baseline": "start_fresh", "revenueTargets": {"m12": 1}, "startingCash": 1, "grossMargin": 1},
+        },
+        authorized_scope=SimpleNamespace(
+            business_profile_id=business_profile_id,
+            profile=SimpleNamespace(business_name="Acme Corporation"),
+        ),
+        invocation=invocation,
+    )
+
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "worker_dispatch_progress"
+    assert result["cards"][0]["status"] == "complete"
+    assert result["cards"][0]["payload"]["progress"] == 100
+    assert result["cards"][0]["payload"]["statusText"] == "Complete"
+    assert result["cards"][0]["payload"]["workerType"] == "Financial Model Workbook"
+
+
+@pytest.mark.asyncio
+async def test_handle_generate_financial_model_workbook_queues_real_invocation(monkeypatch):
+    business_profile_id = uuid4()
+    invocation = cg.CapabilityInvocation(
+        id=uuid4(),
+        capability_key="generate_financial_model_workbook",
+        scope={},
+        args={},
+        status="running",
+        result={},
+        ui_state={},
+    )
+    scheduled: dict[str, object] = {}
+
+    def fake_schedule(**kwargs):
+        scheduled.update(kwargs)
+        return True
+
+    monkeypatch.setattr(cg, "_schedule_financial_model_workbook_generation", fake_schedule)
+
+    result = await cg._handle_generate_financial_model_workbook(
+        scope={"monthKey": "2026-04"},
+        args={
+            "title": "Queued model",
+            "currency": "GBP",
+            "sourcePrompt": "User supplied complete financial model assumptions.",
+            "assumptions": {"baseline": "start_fresh", "revenueTargets": {"m12": 1}, "startingCash": 1, "grossMargin": 1},
+        },
+        authorized_scope=SimpleNamespace(
+            business_profile_id=business_profile_id,
+            profile=SimpleNamespace(business_name="Acme Corporation"),
+        ),
+        invocation=invocation,
+    )
+
+    assert scheduled["invocation"] is invocation
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "worker_dispatch_progress"
+    assert result["cards"][0]["status"] == "in_progress"
+    assert result["cards"][0]["payload"]["phase"] == "queued"
+    assert result["cards"][0]["payload"]["taskId"] == str(invocation.id)
+
+
 def test_enrich_result_cards_adds_embedded_runtime_metadata():
     invocation_id = uuid4()
     invocation = SimpleNamespace(id=invocation_id, ui_state={})
@@ -1933,25 +2017,38 @@ async def test_handle_ingest_bank_statement_reuses_existing_statement_ingest_flo
     invocation = SimpleNamespace(id=uuid4())
     business_profile_id = uuid4()
     user_id = uuid4()
+    events: list[str] = []
+    db = AsyncMock()
+    db.rollback = AsyncMock(side_effect=lambda: events.append("rollback"))
 
-    create_job = AsyncMock(return_value={"job_id": "job-1"})
-    get_job = AsyncMock(return_value={"job_id": "job-1", "status": "completed"})
-    ingest_job = AsyncMock(
-        return_value={
+    async def create_job(**kwargs):
+        events.append("create")
+        return {"job_id": "job-1"}
+
+    async def get_job(**kwargs):
+        events.append("get")
+        return {"job_id": "job-1", "status": "completed"}
+
+    async def ingest_job(**kwargs):
+        events.append("ingest")
+        return {
             "job_id": "job-1",
             "business_profile_id": str(business_profile_id),
             "tasks_created": 2,
             "tasks_deduped": 1,
             "task_ids": ["task-1", "task-2"],
         }
-    )
 
-    monkeypatch.setattr(cg.bank_statements_api, "create_job", create_job)
-    monkeypatch.setattr(cg.bank_statements_api, "get_job", get_job)
-    monkeypatch.setattr(cg.bank_statements_api, "ingest_job", ingest_job)
+    create_job_mock = AsyncMock(side_effect=create_job)
+    get_job_mock = AsyncMock(side_effect=get_job)
+    ingest_job_mock = AsyncMock(side_effect=ingest_job)
+
+    monkeypatch.setattr(cg.bank_statements_api, "create_job", create_job_mock)
+    monkeypatch.setattr(cg.bank_statements_api, "get_job", get_job_mock)
+    monkeypatch.setattr(cg.bank_statements_api, "ingest_job", ingest_job_mock)
 
     result = await cg._handle_ingest_bank_statement(
-        db=AsyncMock(),
+        db=db,
         scope={"monthKey": "2026-02"},
         args={
             "fileUrl": "https://example.com/account-statement.pdf",
@@ -1966,11 +2063,130 @@ async def test_handle_ingest_bank_statement_reuses_existing_statement_ingest_flo
     assert result["data"]["jobId"] == "job-1"
     assert result["data"]["tasksCreated"] == 2
     assert result["data"]["tasksDeduped"] == 1
-    assert result["cards"][0]["type"] == "sync_status"
+    assert result["cards"][0]["type"] == "worker_dispatch_progress"
+    assert result["cards"][0]["status"] == "complete"
     assert result["cards"][0]["title"] == "Bank statement ingested"
-    create_job.assert_awaited_once()
-    assert create_job.await_args.kwargs["payload"]["business_profile_id"] == str(business_profile_id)
-    assert create_job.await_args.kwargs["payload"]["input_file_url"] == "https://example.com/account-statement.pdf"
-    assert create_job.await_args.kwargs["payload"]["month_key"] == "2026-02"
-    get_job.assert_awaited_once()
-    ingest_job.assert_awaited_once()
+    assert result["cards"][0]["payload"]["workerType"] == "Bank Statement Intake"
+    assert result["cards"][0]["payload"]["progress"] == 100
+    create_job_mock.assert_awaited_once()
+    assert create_job_mock.await_args.kwargs["payload"]["business_profile_id"] == str(business_profile_id)
+    assert create_job_mock.await_args.kwargs["payload"]["input_file_url"] == "https://example.com/account-statement.pdf"
+    assert create_job_mock.await_args.kwargs["payload"]["month_key"] == "2026-02"
+    get_job_mock.assert_awaited_once()
+    ingest_job_mock.assert_awaited_once()
+    db.rollback.assert_awaited_once()
+    assert events == ["create", "rollback", "get", "ingest"]
+
+
+@pytest.mark.asyncio
+async def test_handle_ingest_bank_statement_queues_real_invocation(monkeypatch):
+    business_profile_id = uuid4()
+    invocation = cg.CapabilityInvocation(
+        id=uuid4(),
+        capability_key="ingest_bank_statement",
+        scope={},
+        args={},
+        status="running",
+        result={},
+        ui_state={},
+    )
+    scheduled: dict[str, object] = {}
+
+    def fake_schedule(**kwargs):
+        scheduled.update(kwargs)
+        return True
+
+    monkeypatch.setattr(cg, "_schedule_bank_statement_ingestion", fake_schedule)
+
+    result = await cg._handle_ingest_bank_statement(
+        db=AsyncMock(),
+        scope={"monthKey": "2026-02"},
+        args={
+            "fileUrl": "https://example.com/account-statement.pdf",
+            "fileName": "account-statement.pdf",
+        },
+        current_user={"id": str(uuid4())},
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=invocation,
+    )
+
+    assert scheduled["invocation"] is invocation
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "worker_dispatch_progress"
+    assert result["cards"][0]["status"] == "in_progress"
+    assert result["cards"][0]["payload"]["capability"] == "ingest_bank_statement"
+    assert result["cards"][0]["payload"]["taskId"] == str(invocation.id)
+
+
+@pytest.mark.asyncio
+async def test_handle_scan_inbox_for_invoices_queues_real_invocation(monkeypatch):
+    business_profile_id = uuid4()
+    invocation = cg.CapabilityInvocation(
+        id=uuid4(),
+        capability_key="scan_inbox_for_invoices",
+        scope={},
+        args={},
+        status="running",
+        result={},
+        ui_state={},
+    )
+    scheduled: dict[str, object] = {}
+
+    def fake_schedule(**kwargs):
+        scheduled.update(kwargs)
+        return True
+
+    monkeypatch.setattr(cg, "_schedule_scan_inbox_for_invoices", fake_schedule)
+
+    result = await cg._handle_scan_inbox_for_invoices(
+        db=AsyncMock(),
+        scope={"monthKey": "2026-02"},
+        args={},
+        current_user={"id": str(uuid4())},
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        invocation=invocation,
+    )
+
+    assert scheduled["invocation"] is invocation
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "worker_dispatch_progress"
+    assert result["cards"][0]["status"] == "in_progress"
+    assert result["cards"][0]["payload"]["capability"] == "scan_inbox_for_invoices"
+
+
+@pytest.mark.asyncio
+async def test_handle_generate_companies_house_filing_packet_queues_real_invocation(monkeypatch):
+    business_profile_id = uuid4()
+    invocation = cg.CapabilityInvocation(
+        id=uuid4(),
+        capability_key="generate_companies_house_filing_packet",
+        scope={},
+        args={},
+        status="running",
+        result={},
+        ui_state={},
+    )
+    scheduled: dict[str, object] = {}
+
+    def fake_schedule(**kwargs):
+        scheduled.update(kwargs)
+        return True
+
+    monkeypatch.setattr(cg, "_schedule_companies_house_packet_generation", fake_schedule)
+
+    result = await cg._handle_generate_companies_house_filing_packet(
+        scope={"latestUserMessage": "Change the registered office for Example Ltd to 66 Paul Street."},
+        args={"filingIntent": "change registered office address", "formCode": "AD01", "sourcePromptRef": "latest_user_message"},
+        authorized_scope=SimpleNamespace(
+            business_profile_id=business_profile_id,
+            profile=SimpleNamespace(business_name="Example Ltd"),
+        ),
+        invocation=invocation,
+    )
+
+    assert scheduled["invocation"] is invocation
+    assert result["success"] is True
+    assert result["cards"][0]["type"] == "worker_dispatch_progress"
+    assert result["cards"][0]["status"] == "in_progress"
+    assert result["cards"][0]["payload"]["capability"] == "generate_companies_house_filing_packet"
+    assert result["cards"][0]["payload"]["artifactType"] == "text/markdown"

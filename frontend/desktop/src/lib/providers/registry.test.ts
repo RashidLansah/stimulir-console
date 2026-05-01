@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { getProvider } from './registry';
-import { PROVIDER_ICONS } from '@/lib/types/integration';
+import { PROVIDER_ICONS, getProviderIcon } from '@/lib/types/integration';
 
 describe('provider registry MCP logos', () => {
   it('exposes static assets for MCP providers used in profile snippets', () => {
@@ -15,5 +15,14 @@ describe('provider registry MCP logos', () => {
     expect(getProvider('github_mcp').logo).toBe('/assets/integrations/github.svg');
     expect(getProvider('linear_mcp').logo).toBe('/assets/integrations/linear.svg');
     expect(getProvider('notion_mcp').logo).toBe('/assets/integrations/notion.svg');
+  });
+
+  it('normalizes provider ids before resolving icon assets', () => {
+    expect(getProviderIcon('google-workspace')).toBe(PROVIDER_ICONS.google_workspace);
+    expect(getProviderIcon('Google Workspace')).toBe(PROVIDER_ICONS.google_workspace);
+    expect(getProviderIcon('quick-books')).toBe(PROVIDER_ICONS.quickbooks);
+    expect(getProviderIcon('freeagent')).toBe(PROVIDER_ICONS.free_agent);
+    expect(getProviderIcon('stimulir-ledger')).toBe(PROVIDER_ICONS.stimulir_ledger);
+    expect(getProvider('google-workspace').logo).toBe(PROVIDER_ICONS.google_workspace);
   });
 });

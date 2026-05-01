@@ -36,6 +36,7 @@ import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { storeReturnTo } from '@/lib/navigation/continuity';
 import { useToast } from '@/components/ui/toaster';
 import { cn } from '@/lib/utils';
+import { getProviderIcon } from '@/lib/types/integration';
 import {
   OAUTH_EVENT_KEY,
   isFreshOAuthEvent,
@@ -110,6 +111,17 @@ function cardDescription(card: RuntimeExtAppCard): string {
   return String(card.description || card.subtitle || card.payload?.message || '').trim();
 }
 
+function resolvedSyncProgress(card: RuntimeExtAppCard): number {
+  const rawProgress = card.payload?.progress;
+  if (typeof rawProgress === 'number' && Number.isFinite(rawProgress)) {
+    return Math.min(100, Math.max(0, rawProgress));
+  }
+  if (card.status === 'complete') {
+    return 100;
+  }
+  return 0;
+}
+
 function artifactPayloadFromRecord(raw: unknown): ParsedArtifactPayload | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
@@ -144,7 +156,26 @@ function artifactPayloadsFromCard(card: RuntimeExtAppCard): ParsedArtifactPayloa
 
 function queuedArtifactPayloadFromCard(card: RuntimeExtAppCard): ParsedArtifactPayload | null {
   const workerType = String(card.payload?.workerType || '').trim().toLowerCase();
-  if (card.type !== 'worker_dispatch_progress' || workerType !== 'content skill graph') return null;
+  if (card.type === 'worker_dispatch_progress' && workerType === 'financial model workbook') {
+    return {
+      identifier: String(card.payload?.taskId || card.cardId || 'financial-model-workbook-pending').trim(),
+      title: 'Financial model workbook',
+      type: 'application/vnd.stimulir.workbook+json',
+      content: '',
+    };
+  }
+  if (card.type !== 'worker_dispatch_progress') return null;
+  const artifactTitle = String(card.payload?.artifactTitle || '').trim();
+  const artifactType = String(card.payload?.artifactType || '').trim();
+  if (artifactTitle || artifactType) {
+    return {
+      identifier: String(card.payload?.taskId || card.cardId || 'queued-artifact').trim(),
+      title: artifactTitle || 'Generated artifact',
+      type: artifactType || 'text/markdown',
+      content: '',
+    };
+  }
+  if (workerType !== 'content skill graph') return null;
   const topic = Array.isArray(card.payload?.keywords)
     ? String((card.payload.keywords as unknown[])[0] || '').trim()
     : '';
@@ -500,7 +531,7 @@ function BatchApprovalSummaryBody({ card }: { card: RuntimeExtAppCard }) {
 function SyncStatusBody({ card }: { card: RuntimeExtAppCard }) {
   const provider = String(card.payload?.provider || '').trim();
   const syncType = String(card.payload?.syncType || '').trim();
-  const progress = typeof card.payload?.progress === 'number' ? Math.min(100, Math.max(0, card.payload.progress as number)) : 0;
+  const progress = resolvedSyncProgress(card);
   const statusText = String(card.payload?.statusText || '').trim();
   return (
     <div className="space-y-2">
@@ -1030,28 +1061,32 @@ function SingleCard({ card, busy, suppressActions = false, onDismiss, onDraftCha
   const canDismiss = !suppressActions;
   const showActions = !suppressActions && !isTerminalStatus(card.status) && actions.length > 0;
   const provider = String(card.payload?.provider || '').trim();
-  const providerLabel = provider ? provider.replace(/_/g, ' ').replace(/\w/g, (m) => m.toUpperCase()) : '';
+  const providerLabel = provider ? provider.replace(/[_-]/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase()) : '';
+  const providerIcon = getProviderIcon(provider);
+  const [providerIconFailed, setProviderIconFailed] = useState(false);
   const operation = String(card.payload?.operation || '').trim();
   const toneClass = card.type === 'integration_disconnect'
     ? 'bg-[hsl(var(--chat-warn-soft,30_70%_95%))] border-[hsl(var(--chat-warn,28_70%_55%))]/25'
     : 'bg-[hsl(var(--chat-bg,30_25%_98%))]';
+
+  useEffect(() => {
+    setProviderIconFailed(false);
+  }, [providerIcon]);
+
   return (
     <div className={cn('rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] p-4 shadow-[var(--chat-shadow-sm)]', toneClass)}>
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-start gap-3">
           <div className="mt-0.5 flex h-10 w-10 items-center justify-center overflow-hidden rounded-xl bg-primary/10 text-primary">
-            {card.type === 'integration_connect' && provider ? (
+            {card.type === 'integration_connect' && providerIcon && !providerIconFailed ? (
               <img
-                src={`/assets/integrations/${provider.replace('_', '-')}.svg`}
+                src={providerIcon}
                 alt={provider}
                 className="h-6 w-6 object-contain"
-                onError={(event) => {
-                  const target = event.target as HTMLImageElement;
-                  target.style.display = 'none';
-                }}
+                onError={() => setProviderIconFailed(true)}
               />
             ) : null}
-            {!(card.type === 'integration_connect' && provider) ? <Icon className="h-5 w-5" /> : null}
+            {!(card.type === 'integration_connect' && providerIcon && !providerIconFailed) ? <Icon className="h-5 w-5" /> : null}
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">

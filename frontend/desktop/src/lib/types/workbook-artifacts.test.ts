@@ -118,4 +118,25 @@ describe('workbook artifacts', () => {
     if (parsed?.model.kind !== 'sheet') throw new Error('expected sheet workbook');
     expect(parsed.model.sheets).toHaveLength(3);
   });
+
+  it('recovers a workbook MIME payload when sheets are complete but trailing user text malforms the root', () => {
+    const malformed = `{
+      "type":"application/vnd.stimulir.workbook+json",
+      "schema_version":"1.0.0",
+      "workbook_id":"trailing-question-workbook",
+      "title":"Trailing Question Workbook",
+      "capabilities":{"editable":true,"formulas":true},
+      "state":{"active_sheet":"summary"},
+      "model":{"kind":"workbook","sheets":${JSON.stringify(workbookPayload.model.sheets)}
+
+User Question: What changed in the workbook?`;
+
+    const parsed = parseWorkbookArtifactContent(malformed);
+    const display = parsed ? buildWorkbookDisplayModel(parsed) : null;
+
+    expect(parsed).not.toBeNull();
+    expect(parsed?.grid_id).toBe('trailing-question-workbook');
+    expect(display?.activeSheetName).toBe('Summary');
+    expect(display?.rows[0]?.cells[1]?.value).toBe(250);
+  });
 });

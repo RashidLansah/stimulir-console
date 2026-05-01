@@ -1,4 +1,4 @@
-import { stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
+import { stripArtifactMarkupFromText, stripControlMarkupFromText } from '@/lib/artifacts/parser';
 import type {
   ChatMessage,
   ContentPart,
@@ -27,11 +27,11 @@ function stripProviderToolCallMarkup(value: string): string {
 }
 
 function sanitizeContentText(value: string | undefined): string {
-  return stripProviderToolCallMarkup(stripArtifactMarkupFromText(String(value || '')));
+  return stripControlMarkupFromText(stripProviderToolCallMarkup(stripArtifactMarkupFromText(String(value || ''))));
 }
 
 function sanitizePlanningText(value: string | undefined): string {
-  return stripProviderToolCallMarkup(String(value || ''));
+  return stripControlMarkupFromText(stripProviderToolCallMarkup(String(value || '')));
 }
 
 function escapeArtifactAttribute(value: string): string {

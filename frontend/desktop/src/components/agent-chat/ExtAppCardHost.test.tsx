@@ -280,6 +280,141 @@ describe('ExtAppCardHost capability-backed submit actions', () => {
   });
 });
 
+describe('ExtAppCardHost sync status cards', () => {
+  it('shows 100% for completed sync cards when progress is omitted', () => {
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-sync-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'finance_ops',
+          mode: 'chat',
+        },
+        cardId: 'financial-model-workbook:artifact-1',
+        type: 'sync_status',
+        status: 'complete',
+        title: 'Financial model workbook ready',
+        subtitle: 'Editable workbook artifact generated from the Financial Modeling skill.',
+        payload: {
+          capability: 'generate_financial_model_workbook',
+          statusText: 'Complete',
+        },
+        actions: [],
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('Financial model workbook ready')).toBeTruthy();
+    expect(screen.getByText('100%')).toBeTruthy();
+  });
+});
+
+describe('ExtAppCardHost financial model worker card', () => {
+  it('renders queued workbook generation as an artifact placeholder', () => {
+    const onOpenArtifact = vi.fn();
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-finance-model-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'finance_ops',
+          mode: 'chat',
+        },
+        cardId: 'financial-model-workbook:inv-finance-model-1',
+        type: 'worker_dispatch_progress',
+        status: 'in_progress',
+        title: 'Financial model workbook queued',
+        payload: {
+          capability: 'generate_financial_model_workbook',
+          workerType: 'Financial Model Workbook',
+          taskId: 'inv-finance-model-1',
+          phase: 'queued',
+          statusText: 'Queued for workbook generation',
+        },
+        actions: [],
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} onOpenArtifact={onOpenArtifact} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('Financial model workbook queued')).toBeTruthy();
+    expect(screen.getByText('Financial model workbook')).toBeTruthy();
+    expect(screen.getByText('Artifact queued')).toBeTruthy();
+    expect(screen.queryByText('application/vnd.stimulir.workbook+json')).toBeNull();
+    fireEvent.click(screen.getByText('Artifact queued'));
+    expect(onOpenArtifact).toHaveBeenCalledWith(
+      expect.objectContaining({
+        identifier: 'inv-finance-model-1',
+        type: 'application/vnd.stimulir.workbook+json',
+        content: '',
+      })
+    );
+  });
+
+  it('renders generic queued worker artifacts from explicit payload metadata', () => {
+    const onOpenArtifact = vi.fn();
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-legal-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'legal_ops',
+          mode: 'chat',
+        },
+        cardId: 'generate_companies_house_filing_packet:inv-legal-1',
+        type: 'worker_dispatch_progress',
+        status: 'in_progress',
+        title: 'Companies House filing packet queued',
+        payload: {
+          capability: 'generate_companies_house_filing_packet',
+          workerType: 'Companies House Filing Packet',
+          taskId: 'inv-legal-1',
+          phase: 'queued',
+          statusText: 'Queued for filing packet preparation',
+          artifactTitle: 'Companies House filing packet',
+          artifactType: 'text/markdown',
+        },
+        actions: [],
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} onOpenArtifact={onOpenArtifact} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('Companies House filing packet queued')).toBeTruthy();
+    expect(screen.getByText('Companies House filing packet')).toBeTruthy();
+    expect(screen.getByText('Artifact queued')).toBeTruthy();
+    expect(screen.queryByText('text/markdown')).toBeNull();
+    fireEvent.click(screen.getByText('Artifact queued'));
+    expect(onOpenArtifact).toHaveBeenCalledWith(
+      expect.objectContaining({
+        identifier: 'inv-legal-1',
+        title: 'Companies House filing packet',
+        type: 'text/markdown',
+        content: '',
+      })
+    );
+  });
+});
+
 describe('ExtAppCardHost growth content chain card', () => {
   it('renders completed Content Skill Graph artifacts', () => {
     const onOpenArtifact = vi.fn();
