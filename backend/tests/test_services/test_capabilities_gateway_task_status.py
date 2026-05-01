@@ -474,11 +474,11 @@ async def test_handle_generate_financial_model_workbook_queues_real_invocation(m
     monkeypatch.setattr(cg, "_schedule_financial_model_workbook_generation", fake_schedule)
 
     result = await cg._handle_generate_financial_model_workbook(
-        scope={"monthKey": "2026-04"},
+        scope={"monthKey": "2026-04", "latestUserMessage": "User supplied complete financial model assumptions."},
         args={
             "title": "Queued model",
             "currency": "GBP",
-            "sourcePrompt": "User supplied complete financial model assumptions.",
+            "sourcePromptRef": "latest_user_message",
             "assumptions": {"baseline": "start_fresh", "revenueTargets": {"m12": 1}, "startingCash": 1, "grossMargin": 1},
         },
         authorized_scope=SimpleNamespace(
@@ -489,6 +489,7 @@ async def test_handle_generate_financial_model_workbook_queues_real_invocation(m
     )
 
     assert scheduled["invocation"] is invocation
+    assert scheduled["resolved_args"]["sourcePrompt"] == "User supplied complete financial model assumptions."
     assert result["success"] is True
     assert result["cards"][0]["type"] == "worker_dispatch_progress"
     assert result["cards"][0]["status"] == "in_progress"

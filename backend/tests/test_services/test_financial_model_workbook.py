@@ -206,8 +206,70 @@ def test_build_financial_model_prefers_user_prompt_over_bad_compact_extraction_f
     assert setting_value("Gross margin") == 0.75
 
 
+def test_build_financial_model_accepts_prod_top_level_tool_args_with_prompt_source():
+    prod_like_args = {
+        "title": "Stimulir 24-Month Financial Model",
+        "currency": "GBP",
+        "timelineMonths": 24,
+        "sourcePrompt": MIX_ONLY_SCENARIO_PROMPT,
+        "sourcePromptRef": "latest_user_message",
+        "assumptions": {"baseline": "start_fresh"},
+        "cash": {"starting": 360},
+        "revenue": {
+            "starting": {"consulting": 14_400, "sas": 0},
+            "targets": {"m12": 310, "m18": 470, "m24": 630},
+        },
+        "fundraising": {"amount": 3_500, "timing": "month_6"},
+        "costs": {"gross_margin": 0.75, "sas_infrastructure_cogs": 0.25},
+        "payroll": {
+            "pre_raise": {"founder1": 300, "founder2": 0, "fte_ghana": 160},
+            "post_raise": {
+                "founder1": 300,
+                "founder2": 150,
+                "fte_ghana": 250,
+                "additional_m7_m12": 500,
+                "additional_m13_m18": 800,
+                "additional_m19_m24": 120,
+            },
+        },
+        "opex": {
+            "pre_raise_total": 660,
+            "target_m12": 200,
+            "target_m24": 300,
+            "post_raise_non_payroll": {
+                "marketing": 100,
+                "software_tools": 500,
+                "legal_compliance": 500,
+                "office_admin": 500,
+            },
+        },
+        "capex": {"month1_equipment": 500, "month6_office": 100, "quarterly_marketing": 250},
+        "scenarios": ["base", "bull", "bear"],
+    }
+
+    artifact = build_financial_model_workbook_artifact(
+        prod_like_args,
+        business_name="Stimulir",
+        month_key="2026-04",
+    )
+
+    payload = json.loads(artifact["content"])
+    settings = next(sheet for sheet in payload["model"]["sheets"] if sheet["id"] == "settings")
+    dashboard = next(sheet for sheet in payload["model"]["sheets"] if sheet["id"] == "dashboard")
+
+    def setting_value(label: str):
+        row = next(row for row in settings["rows"] if row["setting"] == label)
+        value = row["value"]
+        return value["value"] if isinstance(value, dict) else value
+
+    assert setting_value("Starting cash") == 36_000
+    assert setting_value("Recommended raise") == 3_500_000
+    assert dashboard["rows"][0]["m12"] == 31_000
+    assert dashboard["rows"][0]["m24"] == 63_000
+
+
 def test_build_financial_model_workbook_rejects_baseline_only_prompt():
-    with pytest.raises(ValueError, match="structured assumptions"):
+    with pytest.raises(ValueError, match="material user-provided assumptions"):
         build_financial_model_workbook_artifact(
             {
                 "currency": "GBP",
@@ -250,7 +312,7 @@ async def test_generate_financial_model_workbook_resolves_latest_user_message_re
 
 @pytest.mark.asyncio
 async def test_generate_financial_model_workbook_rejects_latest_user_message_without_assumptions():
-    with pytest.raises(CapabilityExecutionError, match="structured assumptions"):
+    with pytest.raises(CapabilityExecutionError, match="material user-provided assumptions"):
         await _handle_generate_financial_model_workbook(
             scope={
                 "monthKey": "2026-04",
@@ -267,16 +329,23 @@ async def test_generate_financial_model_workbook_rejects_latest_user_message_wit
 
 
 @pytest.mark.asyncio
-async def test_generate_financial_model_workbook_rejects_source_prompt_ref_without_structured_assumptions():
-    with pytest.raises(CapabilityExecutionError, match="structured assumptions"):
-        await _handle_generate_financial_model_workbook(
-            scope={
-                "monthKey": "2026-04",
-                "latestUserMessage": FULL_ASSUMPTION_PROMPT,
-            },
-            args={"sourcePromptRef": "latest_user_message"},
-            authorized_scope=SimpleNamespace(profile=SimpleNamespace(name="Stimulir")),
-        )
+async def test_generate_financial_model_workbook_accepts_rich_latest_user_message_ref():
+    result = await _handle_generate_financial_model_workbook(
+        scope={
+            "monthKey": "2026-04",
+            "latestUserMessage": MIX_ONLY_SCENARIO_PROMPT,
+        },
+        args={"sourcePromptRef": "latest_user_message", "currency": "GBP", "timelineMonths": 24},
+        authorized_scope=SimpleNamespace(profile=SimpleNamespace(name="Stimulir")),
+    )
+
+    artifact = result["artifactPayload"]
+    ok, reason = artifact_is_valid(WORKBOOK_ARTIFACT_TYPE, artifact["content"])
+    assert ok is True, reason
+    payload = json.loads(artifact["content"])
+    dashboard = next(sheet for sheet in payload["model"]["sheets"] if sheet["id"] == "dashboard")
+    assert dashboard["rows"][0]["m12"] == 31_000
+    assert dashboard["rows"][0]["m24"] == 63_000
 
 
 @pytest.mark.asyncio

@@ -293,6 +293,21 @@ def has_structured_financial_model_assumptions(args: dict[str, Any] | None = Non
     return len(groups) >= 3 and _structured_value_count(assumptions) >= 4
 
 
+def has_financial_model_generation_inputs(args: dict[str, Any] | None = None, source_prompt: str = "") -> bool:
+    """Return true when the capability has real model inputs, wherever they landed.
+
+    LLM tool calls are not perfectly stable about whether compact values are nested
+    under ``assumptions`` or emitted as adjacent top-level fields such as
+    ``revenue``, ``cash``, or ``payroll``. The compiler supports both shapes, but
+    baseline-only calls must still be rejected.
+    """
+
+    params = dict(args or {})
+    if has_structured_financial_model_assumptions(params):
+        return True
+    return has_material_financial_model_assumptions(params, source_prompt)
+
+
 def _interpolate(start: float, anchors: dict[int, float]) -> list[float]:
     values: list[float] = []
     points = [(1, start), *sorted(anchors.items())]
@@ -552,10 +567,10 @@ def build_financial_model_workbook_artifact(
 
     params = dict(args or {})
     source_prompt = str(params.get("sourcePrompt") or params.get("source_prompt") or params.get("prompt") or "")
-    if not has_structured_financial_model_assumptions(params):
+    if not has_financial_model_generation_inputs(params, source_prompt):
         raise FinancialModelInputError(
-            "Financial model workbook generation requires LLM-provided structured assumptions first. "
-            "Baseline-only or sourcePromptRef-only calls are not enough."
+            "Financial model workbook generation requires material user-provided assumptions first. "
+            "Baseline-only requests are not enough."
         )
     assumptions = _assumptions(params)
     baseline = str(assumptions.get("baseline") or params.get("baseline") or "").strip()
