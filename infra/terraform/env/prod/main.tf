@@ -357,6 +357,7 @@ locals {
               AGENT_PING_BACKEND_WEBHOOK_URL         = "${local.api_internal_url}/api/v1/agent-ping/inbound"
               AGENT_PING_BACKEND_MEDIA_UPLOAD_URL    = "${local.api_internal_url}/api/v1/agent-ping/media/upload"
               AGENT_PING_BACKEND_TOKEN               = var.agent_ping_token
+              HYBRIE_API_URL                         = local.hybrie_internal_url
               AGENT_MODEL_BASE_URL                   = "${local.hybrie_internal_url}/v1"
               EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS = var.execution_engine_enable_tool_sidecars ? "true" : "false"
               EXECUTION_ENGINE_ENABLE_MAILCLI        = var.execution_engine_enable_tool_sidecars ? "true" : "false"

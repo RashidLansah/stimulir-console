@@ -335,6 +335,9 @@ if [ "${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}" = "true" ]; then
     export MAILCLI_DATABASE_URL="${MAILCLI_DATABASE_URL:-${TOOL_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/mailcli.db}}"
     export ACCOUNTINGCLI_DATABASE_URL="${ACCOUNTINGCLI_DATABASE_URL:-${TOOL_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/accountingcli.db}}"
     export DOCCLI_DATABASE_URL="${DOCCLI_DATABASE_URL:-${TOOL_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/doccli.db}}"
+    if [ -z "${HYBRIE_API_URL:-}" ] && [ -n "${AGENT_MODEL_BASE_URL:-}" ]; then
+        export HYBRIE_API_URL="${AGENT_MODEL_BASE_URL%/v1}"
+    fi
 
     if [ "${EXECUTION_ENGINE_ENABLE_MAILCLI:-true}" = "true" ]; then
         start_embedded_tool "mailcli" "/tmp/mailcli.log" "MAILCLI_PID" \

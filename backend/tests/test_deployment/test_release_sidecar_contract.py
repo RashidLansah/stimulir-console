@@ -44,4 +44,12 @@ def test_prod_execution_engine_exposes_doccli_health_when_tool_sidecars_enabled(
     assert "EXECUTION_ENGINE_ENABLE_DOCCLI" in terraform
     assert "DOCCLI_PROCESS_INLINE" in terraform
     assert "DOCCLI_DATABASE_URL" in terraform
+    assert "HYBRIE_API_URL" in terraform
     assert "curl -fsS http://localhost:8003/health" in terraform
+
+
+def test_execution_engine_entrypoint_backfills_doccli_hybrie_url_from_agent_model_base() -> None:
+    entrypoint = _read("docker/browser-service/docker-entrypoint.sh")
+
+    assert 'if [ -z "${HYBRIE_API_URL:-}" ] && [ -n "${AGENT_MODEL_BASE_URL:-}" ]; then' in entrypoint
+    assert 'export HYBRIE_API_URL="${AGENT_MODEL_BASE_URL%/v1}"' in entrypoint
