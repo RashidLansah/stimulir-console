@@ -65,6 +65,10 @@ const ContextStudioPage = lazy(async () => {
   const module = await import('./pages/ContextStudio');
   return { default: module.ContextStudio };
 });
+const ChoreoPlanProgressPage = lazy(async () => {
+  const module = await import('./pages/ChoreoPlanProgress');
+  return { default: module.ChoreoPlanProgress };
+});
 const LoginPage = lazy(async () => {
   const module = await import('./pages/Login');
   return { default: module.Login };
@@ -412,6 +416,10 @@ const routes = [
       {
         path: "context/:taskId",
         element: <LegacyContextRedirect />,
+      },
+      {
+        path: "choreo-orchestrate/plans/:planId",
+        element: withSuspense(<RequireAuth><ChoreoPlanProgressPage /></RequireAuth>),
       },
       {
         // Redirect old /integrations route to /profiles (integrations are now in profile editor)

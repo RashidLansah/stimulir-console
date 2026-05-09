@@ -9636,18 +9636,34 @@ async def _emit_choreo_orchestrate_event(plan_id: str) -> None:
 
 
 def _legal_review_card(*, invocation_id: str, plan_id: str, summary: str) -> dict[str, Any]:
-    """Card the user sees in chat while the choreo plan runs."""
+    """Card the user sees in chat while the choreo plan runs.
+
+    Uses the generic ext-app card shape with a single 'View progress'
+    action so the existing ExtAppCardHost renders a button that opens
+    /choreo-orchestrate/plans/{plan_id} (handled by the frontend
+    react-router page).
+    """
     return {
-        "cardId": f"legal-review:{plan_id}",
-        "type": "ext-app",
-        "status": "running",
-        "title": summary[:120] or "Legal review queued",
-        "subtitle": "choreo_orchestrate plan running",
+        "cardId": f"choreo-plan:{plan_id}",
+        "type": "choreo_orchestrate_plan",
+        "status": "in_progress",
+        "title": summary[:120] or "Choreo plan queued",
+        "subtitle": "Live handoff stream",
         "payload": {
             "invocationId": invocation_id,
             "planId": plan_id,
             "appId": "choreo-orchestrate-plan",
+            "viewPath": f"/choreo-orchestrate/plans/{plan_id}",
         },
+        "actions": [
+            {
+                "id": "view-progress",
+                "label": "View progress",
+                "kind": "external",
+                "eventType": "resume",
+                "externalUrl": f"/choreo-orchestrate/plans/{plan_id}",
+            }
+        ],
     }
 
 

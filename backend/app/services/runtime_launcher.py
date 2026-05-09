@@ -161,6 +161,9 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
                 # under worker-research role.
                 from app.services import accounting_publish_worker  # noqa: F401
                 from app.services import bookkeeper_worker  # noqa: F401
+            # Register choreo_orchestrate's durable run_plan handler on
+            # the shared Choreo loop. Module-level side-effect on import.
+            from app.services import choreo_orchestrate_worker  # noqa: F401
             from app.services.bookkeeper_worker import start_bookkeeper_lease_watchdog
             from app.services.choreo_worker import start_choreo_worker, start_lease_cleanup_worker
 

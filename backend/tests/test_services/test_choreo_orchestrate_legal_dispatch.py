@@ -247,7 +247,12 @@ async def test_handle_run_legal_contract_review_publishes_plan_and_emits_event()
     assert result["success"] is True
     assert result["planId"] == str(expected_plan_id)
     assert result["rootSlug"] == "legal-review-acme-msa"
-    assert any(c.get("type") == "ext-app" for c in result["cards"])
+    assert any(c.get("type") == "choreo_orchestrate_plan" for c in result["cards"])
+    # The card includes a click-through action so the chat UI can open
+    # the live progress page.
+    review_card = next(c for c in result["cards"] if c.get("type") == "choreo_orchestrate_plan")
+    assert any(a.get("id") == "view-progress" for a in (review_card.get("actions") or []))
+    assert review_card["payload"]["viewPath"].startswith("/choreo-orchestrate/plans/")
     fake_dispatch.assert_awaited_once()
     # Event emission fired with the published plan id
     assert captured_event["name"] == "choreo_orchestrate.plan_published"
