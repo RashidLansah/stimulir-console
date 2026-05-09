@@ -35,6 +35,10 @@ from app.services.choreo_orchestrate.durable import (
     publish_plan,
     register_orchestrate_function,
 )
+from app.services.choreo_orchestrate.capabilities_spawner import (
+    CapabilitiesGatewaySpawner,
+    CapabilityDispatcher,
+)
 from app.services.choreo_orchestrate.llm_spawner import (
     LLMSpawner,
     parse_handoff_text,
@@ -56,6 +60,8 @@ from app.services.choreo_orchestrate.spawner import (
 )
 
 __all__ = [
+    "CapabilitiesGatewaySpawner",
+    "CapabilityDispatcher",
     "DEFAULT_FUNCTION_ID",
     "DEFAULT_TRIGGER_EVENT",
     "FailureClassification",
