@@ -1626,6 +1626,74 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
             required=("success", "artifactPayload"),
         ),
     ),
+    # -- Legal-ops choreo_orchestrate capabilities -------------------
+    "run_legal_contract_review": CapabilityDefinition(
+        key="run_legal_contract_review",
+        kind="action",
+        title="Run legal contract review",
+        description=(
+            "Queue a contract_review + verify_contract_review choreo plan. "
+            "The worker produces a structured Markdown review with cited "
+            "clauses, risks, and an `acceptance:` block; the verifier emits "
+            "a verdict against the worker's evidence. Returns plan_id for "
+            "polling or SSE."
+        ),
+        domains=("legal_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "documentTitle": {"type": "string"},
+                "documentRef": {"type": "string", "description": "Artifact id or URL of the contract."},
+                "documentText": {"type": "string", "description": "Inline contract text for short documents."},
+                "checklist": {"type": "array", "items": {"type": "string"}, "description": "Optional focus list (e.g. termination, liability, ip)."},
+            },
+        ),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "planId": {"type": "string"},
+                "rootSlug": {"type": "string"},
+            },
+            required=("success", "planId"),
+        ),
+    ),
+    "run_legal_compliance_check": CapabilityDefinition(
+        key="run_legal_compliance_check",
+        kind="action",
+        title="Run legal compliance check",
+        description=(
+            "Queue a compliance_check choreo plan. The worker emits a "
+            "requirement matrix with cited article/section numbers per "
+            "regulation requirement, plus an `acceptance:` block summarising "
+            "coverage."
+        ),
+        domains=("legal_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "regulation": {"type": "string", "description": "Regulation key (e.g. GDPR, SOC2, ISO27001, EU_AI_ACT)."},
+                "documentTitle": {"type": "string"},
+                "documentRef": {"type": "string"},
+                "documentText": {"type": "string"},
+                "jurisdiction": {"type": "string"},
+            },
+            required=("regulation",),
+        ),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "planId": {"type": "string"},
+                "rootSlug": {"type": "string"},
+            },
+            required=("success", "planId"),
+        ),
+    ),
     # -- Provider data query capabilities (Stripe, Xero, etc.) -------------------
     "query_stripe_invoices": CapabilityDefinition(
         key="query_stripe_invoices",
@@ -9506,6 +9574,138 @@ async def _handle_generate_companies_house_filing_packet(
     return _companies_house_packet_complete_result(inv_id, artifact, resolved_args)
 
 
+# ── Legal-ops choreo_orchestrate handlers ──────────────────────────────────
+
+
+async def _emit_choreo_orchestrate_event(plan_id: str) -> None:
+    """Best-effort: emit choreo_orchestrate.plan_published. Logged-and-
+    swallowed so a Choreo outage doesn't block the gateway response."""
+    try:
+        from app.services.choreo_orchestrate import DEFAULT_TRIGGER_EVENT
+        from app.services.choreo_runtime import choreo
+
+        await choreo.send_event(
+            DEFAULT_TRIGGER_EVENT,
+            {"plan_id": plan_id},
+            idempotency_key=f"choreo_orchestrate:{plan_id}",
+        )
+    except Exception as exc:
+        logger.warning(
+            "capabilities_gateway: failed to emit plan_published event "
+            "for plan_id=%s: %s",
+            plan_id,
+            exc,
+        )
+
+
+def _legal_review_card(*, invocation_id: str, plan_id: str, summary: str) -> dict[str, Any]:
+    """Card the user sees in chat while the choreo plan runs."""
+    return {
+        "cardId": f"legal-review:{plan_id}",
+        "type": "ext-app",
+        "status": "running",
+        "title": summary[:120] or "Legal review queued",
+        "subtitle": "choreo_orchestrate plan running",
+        "payload": {
+            "invocationId": invocation_id,
+            "planId": plan_id,
+            "appId": "choreo-orchestrate-plan",
+        },
+    }
+
+
+async def _handle_run_legal_contract_review(
+    *,
+    args: dict[str, Any],
+    scope: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Publish a contract review choreo plan. Scoped to the caller's
+    business profile via _require_authorized_scope."""
+    from app.services.choreo_orchestrate import dispatch_contract_review
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "run_legal_contract_review")
+    invocation_id = str(invocation.id) if invocation else ""
+    session_id = (
+        str((scope or {}).get("chatSessionId") or "").strip()
+        or f"legal:{invocation_id or 'standalone'}"
+    )
+
+    result = await dispatch_contract_review(
+        business_profile_id=tenant_scope.business_profile_id,
+        session_id=session_id,
+        args=args or {},
+    )
+    plan_id = result["plan_id"]
+    await _emit_choreo_orchestrate_event(plan_id)
+
+    return {
+        "success": True,
+        "planId": plan_id,
+        "rootSlug": result.get("root_slug"),
+        "cards": [
+            _legal_review_card(
+                invocation_id=invocation_id,
+                plan_id=plan_id,
+                summary=result.get("summary") or "Contract review queued",
+            ),
+        ],
+        "uiActions": [
+            _toast("success", "Contract review queued — handoffs will stream in."),
+        ],
+    }
+
+
+async def _handle_run_legal_compliance_check(
+    *,
+    args: dict[str, Any],
+    scope: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    from app.services.choreo_orchestrate import dispatch_compliance_check
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "run_legal_compliance_check")
+    invocation_id = str(invocation.id) if invocation else ""
+    session_id = (
+        str((scope or {}).get("chatSessionId") or "").strip()
+        or f"legal:{invocation_id or 'standalone'}"
+    )
+
+    if not str((args or {}).get("regulation") or "").strip():
+        raise CapabilityExecutionError(
+            "regulation is required (e.g. GDPR, SOC2, ISO27001)",
+            status_code=422,
+        )
+
+    result = await dispatch_compliance_check(
+        business_profile_id=tenant_scope.business_profile_id,
+        session_id=session_id,
+        args=args or {},
+    )
+    plan_id = result["plan_id"]
+    await _emit_choreo_orchestrate_event(plan_id)
+
+    return {
+        "success": True,
+        "planId": plan_id,
+        "rootSlug": result.get("root_slug"),
+        "cards": [
+            _legal_review_card(
+                invocation_id=invocation_id,
+                plan_id=plan_id,
+                summary=result.get("summary") or "Compliance check queued",
+            ),
+        ],
+        "uiActions": [
+            _toast("success", "Compliance check queued — handoffs will stream in."),
+        ],
+    }
+
+
 # ── Schedule capability handlers ────────────────────────────────────────────
 
 
@@ -10231,6 +10431,8 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "dismiss_growth_signal": _handle_dismiss_growth_signal,
     "generate_financial_model_workbook": _handle_generate_financial_model_workbook,
     "generate_companies_house_filing_packet": _handle_generate_companies_house_filing_packet,
+    "run_legal_contract_review": _handle_run_legal_contract_review,
+    "run_legal_compliance_check": _handle_run_legal_compliance_check,
     "query_stripe_invoices": _handle_query_stripe_invoices,
     "query_stripe_charges": _handle_query_stripe_charges,
     "query_stripe_balance": _handle_query_stripe_balance,

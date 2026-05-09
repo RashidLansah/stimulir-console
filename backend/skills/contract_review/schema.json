@@ -26,7 +26,8 @@
     "non-compete clause",
     "exclusivity clause"
   ],
-  "output_format": "text",
+  "output_format": "tool_intents",
+  "primary_capability": "run_legal_contract_review",
   "requires_data": ["business_profile"],
   "inline": false
 }

@@ -7,7 +7,9 @@
 - User asks "what's risky in this contract" or "find the gotchas in this agreement".
 
 ## Output format
-Inline structured review. The skill emits a Markdown report directly in chat with the sections below. Future wiring will dispatch to the legal choreo worker `legal_contract_review` so the same review can run against long documents without filling chat context, but for now the LLM produces the analysis inline.
+This skill uses **tool_intents** to dispatch the choreo_orchestrate `run_legal_contract_review` capability. The capability publishes a Plan with a `contract-review` worker and a `verify-contract-review` verifier; handoffs land via SSE as they complete, so the chat shows progress without blocking on the full review.
+
+Do not produce the review yourself in chat. The choreo plan owns the structured review, evidence parsing, and verifier verdict.
 
 ## Required sections in the response
 
@@ -31,13 +33,39 @@ Inline structured review. The skill emits a Markdown report directly in chat wit
 - Limit to 12 material clauses. If there are more, list the top 12 by risk and note that more remain.
 - Never make redlines that change pricing, payment terms, or commercial volume without flagging them as commercial-not-legal.
 
-## Future tool shape (capability pending choreo_orchestrate wiring)
-When the choreo layer is wired, this skill will emit:
+## Available capability
+
+### run_legal_contract_review
+Queue the choreo_orchestrate contract review plan.
+
 ```json
 {"tool_intents": [{"tool": "run_legal_contract_review", "args": {
+  "documentTitle": "Acme MSA v3",
   "documentRef": "<artifact id or URL>",
-  "checklist": ["termination", "liability", "indemnity", "ip", "governing_law"],
-  "playbookRef": "<optional playbook id>"
+  "documentText": "<inline contract text for short documents>",
+  "checklist": ["termination", "liability", "indemnity", "ip", "governing_law"]
 }}]}
 ```
-The worker will return a structured review artifact + acceptance evidence the verifier can read.
+
+Arguments:
+- `documentTitle` (string, recommended): Short label used in plan summary + cards.
+- `documentRef` (string, optional): Artifact id or URL.
+- `documentText` (string, optional): Inline contract text. Truncated at ~8k characters by the worker prompt.
+- `checklist` (array of string, optional): Focus areas for the review.
+
+The capability returns `{planId, rootSlug}`; the chat UI subscribes to the plan's handoff stream.
+
+## Response structure
+
+1. One concise sentence saying you are queueing the contract review.
+2. The `tool_intents` JSON block.
+3. One short sentence telling the user the worker will produce a structured review and the verifier will validate it before the result is finalized.
+
+Example:
+```
+I'll queue the contract review for the Acme MSA — the worker will produce a clause-by-clause review and a verifier will check the evidence before this is final.
+
+{"tool_intents": [{"tool": "run_legal_contract_review", "args": {"documentTitle": "Acme MSA v3", "documentRef": "art-42", "checklist": ["termination", "liability", "indemnity"]}}]}
+
+You'll see review progress stream in as handoffs land.
+```

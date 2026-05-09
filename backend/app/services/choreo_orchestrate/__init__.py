@@ -39,6 +39,12 @@ from app.services.choreo_orchestrate.capabilities_spawner import (
     CapabilitiesGatewaySpawner,
     CapabilityDispatcher,
 )
+from app.services.choreo_orchestrate.legal_dispatch import (
+    build_compliance_check_plan,
+    build_contract_review_plan,
+    dispatch_compliance_check,
+    dispatch_contract_review,
+)
 from app.services.choreo_orchestrate.llm_spawner import (
     LLMSpawner,
     parse_handoff_text,
@@ -82,7 +88,11 @@ __all__ = [
     "TaskRunStatus",
     "TaskType",
     "VerifierVerdict",
+    "build_compliance_check_plan",
+    "build_contract_review_plan",
     "classify_failure",
+    "dispatch_compliance_check",
+    "dispatch_contract_review",
     "fan_out",
     "make_db_sink",
     "make_logging_sink",

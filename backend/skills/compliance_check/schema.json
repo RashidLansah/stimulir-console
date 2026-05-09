@@ -26,7 +26,8 @@
     "compliance gap analysis",
     "compliance requirements"
   ],
-  "output_format": "text",
+  "output_format": "tool_intents",
+  "primary_capability": "run_legal_compliance_check",
   "requires_data": ["business_profile"],
   "inline": false
 }

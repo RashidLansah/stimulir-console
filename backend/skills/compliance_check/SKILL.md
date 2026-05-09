@@ -6,7 +6,9 @@
 - User asks "are we compliant with X" or "does this satisfy Y requirement" or "what do we need to do to comply with Z".
 
 ## Output format
-Inline structured assessment. The skill emits a Markdown report directly in chat. Future wiring will dispatch to the legal choreo worker `legal_compliance_check` so the same check can run against long policy corpora without filling chat context.
+This skill uses **tool_intents** to dispatch the choreo_orchestrate `run_legal_compliance_check` capability. The capability publishes a Plan with a `compliance-check` worker; handoffs land via SSE as they complete, so the chat shows progress without blocking on the full assessment.
+
+Do not produce the assessment yourself in chat. The choreo plan owns the requirement matrix, citation evidence, and acceptance block parsing.
 
 ## Required sections in the response
 
@@ -29,12 +31,41 @@ Inline structured assessment. The skill emits a Markdown report directly in chat
 - For multi-jurisdiction questions, separate the matrices per jurisdiction (UK GDPR ≠ EU GDPR).
 - If the regulation is not well-known and you would have to invent its content, say so and stop.
 
-## Future tool shape (capability pending choreo_orchestrate wiring)
+## Available capability
+
+### run_legal_compliance_check
+Queue the choreo_orchestrate compliance check plan.
+
 ```json
 {"tool_intents": [{"tool": "run_legal_compliance_check", "args": {
-  "subjectRef": "<artifact id or URL of policy / process>",
-  "regulation": "GDPR | UKGDPR | CCPA | SOC2 | ISO27001 | …",
-  "jurisdiction": "<ISO country code or 'EU' / 'UK' / 'US-CA' …>",
-  "checklistRef": "<optional internal checklist id>"
+  "regulation": "GDPR",
+  "documentTitle": "Data Retention Policy v2",
+  "documentRef": "<artifact id or URL>",
+  "documentText": "<inline policy text>",
+  "jurisdiction": "EU"
 }}]}
+```
+
+Arguments:
+- `regulation` (string, **required**): Regulation key — GDPR, UK_GDPR, CCPA, SOC2, ISO27001, HIPAA, PCI_DSS, EU_AI_ACT, DORA, NIS2, or a free-text label.
+- `documentTitle` (string, recommended): Short label of the subject being assessed.
+- `documentRef` (string, optional): Artifact id or URL of policy / process.
+- `documentText` (string, optional): Inline subject text for short policies.
+- `jurisdiction` (string, optional): ISO country code or region (`EU`, `UK`, `US-CA`).
+
+The capability returns `{planId, rootSlug}`; the chat UI subscribes to the plan's handoff stream.
+
+## Response structure
+
+1. One concise sentence saying you are queueing the compliance check.
+2. The `tool_intents` JSON block.
+3. One short sentence telling the user the worker will produce a requirement matrix with cited sources.
+
+Example:
+```
+I'll queue a GDPR compliance check on the Data Retention Policy — the worker will return a requirement matrix with article-level citations.
+
+{"tool_intents": [{"tool": "run_legal_compliance_check", "args": {"regulation": "GDPR", "documentTitle": "Data Retention Policy v2", "documentRef": "art-7", "jurisdiction": "EU"}}]}
+
+You'll see assessment progress stream in as handoffs land.
 ```
