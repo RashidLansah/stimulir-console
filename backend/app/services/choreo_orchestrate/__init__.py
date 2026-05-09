@@ -28,6 +28,13 @@ from app.services.choreo_orchestrate.plan import (
     TaskRunStatus,
     TaskType,
 )
+from app.services.choreo_orchestrate.durable import (
+    DEFAULT_FUNCTION_ID,
+    DEFAULT_TRIGGER_EVENT,
+    make_orchestrate_handler,
+    publish_plan,
+    register_orchestrate_function,
+)
 from app.services.choreo_orchestrate.runner import (
     HandoffSink,
     PlanResult,
@@ -45,6 +52,8 @@ from app.services.choreo_orchestrate.spawner import (
 )
 
 __all__ = [
+    "DEFAULT_FUNCTION_ID",
+    "DEFAULT_TRIGGER_EVENT",
     "FailureClassification",
     "FailureMode",
     "FailureSignal",
@@ -66,5 +75,8 @@ __all__ = [
     "fan_out",
     "make_db_sink",
     "make_logging_sink",
+    "make_orchestrate_handler",
+    "publish_plan",
+    "register_orchestrate_function",
     "run_plan",
 ]
