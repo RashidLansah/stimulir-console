@@ -39,6 +39,10 @@ from app.services.choreo_orchestrate.capabilities_spawner import (
     CapabilitiesGatewaySpawner,
     CapabilityDispatcher,
 )
+from app.services.choreo_orchestrate.finance_dispatch import (
+    build_financial_modeling_plan,
+    dispatch_financial_modeling,
+)
 from app.services.choreo_orchestrate.legal_dispatch import (
     build_compliance_check_plan,
     build_contract_review_plan,
@@ -90,9 +94,11 @@ __all__ = [
     "VerifierVerdict",
     "build_compliance_check_plan",
     "build_contract_review_plan",
+    "build_financial_modeling_plan",
     "classify_failure",
     "dispatch_compliance_check",
     "dispatch_contract_review",
+    "dispatch_financial_modeling",
     "fan_out",
     "make_db_sink",
     "make_logging_sink",

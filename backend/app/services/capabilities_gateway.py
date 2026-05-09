@@ -1553,6 +1553,43 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ),
         output_schema=_object_schema({"signal": {"type": "object"}}),
     ),
+    "run_choreo_financial_model_workbook": CapabilityDefinition(
+        key="run_choreo_financial_model_workbook",
+        kind="action",
+        title="Run financial model workbook (choreo)",
+        description=(
+            "Queue a build-workbook + verify-workbook choreo plan. "
+            "Identical input to generate_financial_model_workbook, but routes "
+            "the run through choreo_orchestrate so handoffs stream into the "
+            "chat UI as the workbook compiles and a verifier validates the "
+            "artifact before the chat marks it final. Use this for long "
+            "5+ minute model builds where the legacy direct-dispatch shows "
+            "as a stalled spinner."
+        ),
+        domains=("finance_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "title": {"type": "string"},
+                "currency": {"type": "string"},
+                "timelineMonths": {"type": "integer", "minimum": 1, "maximum": 60},
+                "sourcePrompt": {"type": "string"},
+                "sourcePromptRef": {"type": "string"},
+                "assumptions": {"type": "object"},
+            }
+        ),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "planId": {"type": "string"},
+                "rootSlug": {"type": "string"},
+            },
+            required=("success", "planId"),
+        ),
+    ),
     "generate_financial_model_workbook": CapabilityDefinition(
         key="generate_financial_model_workbook",
         kind="action",
@@ -9658,6 +9695,59 @@ async def _handle_run_legal_contract_review(
     }
 
 
+async def _handle_run_choreo_financial_model_workbook(
+    *,
+    args: dict[str, Any],
+    scope: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Publish a financial-modeling choreo plan. The build-workbook
+    worker invokes the legacy generate_financial_model_workbook
+    capability via the gateway; the verifier checks the artifact."""
+    from app.services.choreo_orchestrate import dispatch_financial_modeling
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "run_choreo_financial_model_workbook")
+    invocation_id = str(invocation.id) if invocation else ""
+    session_id = (
+        str((scope or {}).get("chatSessionId") or "").strip()
+        or f"finance:{invocation_id or 'standalone'}"
+    )
+
+    resolved_args = dict(args or {})
+    source_prompt = _resolve_source_prompt(resolved_args, scope or {})
+    if source_prompt:
+        resolved_args["sourcePrompt"] = source_prompt
+
+    result = await dispatch_financial_modeling(
+        business_profile_id=tenant_scope.business_profile_id,
+        session_id=session_id,
+        args=resolved_args,
+    )
+    plan_id = result["plan_id"]
+    await _emit_choreo_orchestrate_event(plan_id)
+
+    return {
+        "success": True,
+        "planId": plan_id,
+        "rootSlug": result.get("root_slug"),
+        "cards": [
+            _legal_review_card(
+                invocation_id=invocation_id,
+                plan_id=plan_id,
+                summary=result.get("summary") or "Financial model build queued",
+            ),
+        ],
+        "uiActions": [
+            _toast(
+                "success",
+                "Financial model build queued — handoffs will stream in.",
+            ),
+        ],
+    }
+
+
 async def _handle_run_legal_compliance_check(
     *,
     args: dict[str, Any],
@@ -10433,6 +10523,7 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "generate_companies_house_filing_packet": _handle_generate_companies_house_filing_packet,
     "run_legal_contract_review": _handle_run_legal_contract_review,
     "run_legal_compliance_check": _handle_run_legal_compliance_check,
+    "run_choreo_financial_model_workbook": _handle_run_choreo_financial_model_workbook,
     "query_stripe_invoices": _handle_query_stripe_invoices,
     "query_stripe_charges": _handle_query_stripe_charges,
     "query_stripe_balance": _handle_query_stripe_balance,
