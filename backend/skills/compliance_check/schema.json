@@ -1,0 +1,32 @@
+{
+  "id": "compliance_check",
+  "name": "Compliance Check",
+  "domain": "legal_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "compliance check",
+    "are we compliant with",
+    "does this comply with",
+    "does this satisfy",
+    "GDPR compliance",
+    "UK GDPR compliance",
+    "CCPA compliance",
+    "SOC 2 compliance",
+    "ISO 27001 compliance",
+    "HIPAA compliance",
+    "PCI-DSS compliance",
+    "AML KYC compliance",
+    "EU AI Act compliance",
+    "DORA compliance",
+    "NIS2 compliance",
+    "regulatory check",
+    "policy compliance",
+    "audit readiness",
+    "what do we need to comply with",
+    "compliance gap analysis",
+    "compliance requirements"
+  ],
+  "output_format": "text",
+  "requires_data": ["business_profile"],
+  "inline": false
+}

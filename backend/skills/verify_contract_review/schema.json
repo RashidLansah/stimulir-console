@@ -1,0 +1,17 @@
+{
+  "id": "verify_contract_review",
+  "name": "Verify Contract Review",
+  "domain": "legal_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "verify the contract review",
+    "verify this contract review",
+    "audit the contract review",
+    "sanity check the contract review",
+    "validate the contract review",
+    "double-check the contract review"
+  ],
+  "output_format": "text",
+  "requires_data": ["business_profile"],
+  "inline": false
+}
