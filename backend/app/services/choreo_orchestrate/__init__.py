@@ -29,8 +29,14 @@ from app.services.choreo_orchestrate.plan import (
     TaskType,
 )
 from app.services.choreo_orchestrate.runner import (
+    HandoffSink,
     PlanResult,
     run_plan,
+)
+from app.services.choreo_orchestrate.sinks import (
+    fan_out,
+    make_db_sink,
+    make_logging_sink,
 )
 from app.services.choreo_orchestrate.spawner import (
     FakeSpawner,
@@ -44,6 +50,7 @@ __all__ = [
     "FailureSignal",
     "FakeSpawner",
     "Handoff",
+    "HandoffSink",
     "HandoffStatus",
     "Plan",
     "PlanResult",
@@ -56,5 +63,8 @@ __all__ = [
     "TaskType",
     "VerifierVerdict",
     "classify_failure",
+    "fan_out",
+    "make_db_sink",
+    "make_logging_sink",
     "run_plan",
 ]

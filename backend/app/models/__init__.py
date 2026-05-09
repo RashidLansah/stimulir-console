@@ -172,3 +172,6 @@ from app.models.growth import (
 
 # Tutor proficiency tracking
 from app.models.tutor import UserFeatureProficiency
+
+# choreo_orchestrate planner / worker / verifier persistence
+from app.models.choreo_orchestrate import ChoreoHandoffRow, ChoreoPlanRow

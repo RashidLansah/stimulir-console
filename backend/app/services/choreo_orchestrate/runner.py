@@ -20,6 +20,8 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from typing import Awaitable, Callable
+
 from app.services.choreo_orchestrate.failure_classifier import (
     FailureSignal,
     classify_failure,
@@ -31,6 +33,8 @@ from app.services.choreo_orchestrate.plan import (
     TaskRunStatus,
 )
 from app.services.choreo_orchestrate.spawner import Spawner, SpawnerError
+
+HandoffSink = Callable[[Handoff], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
 
@@ -188,7 +192,12 @@ async def _run_one_task(
         )
 
 
-async def run_plan(plan: Plan, spawner: Spawner) -> PlanResult:
+async def run_plan(
+    plan: Plan,
+    spawner: Spawner,
+    *,
+    handoff_sink: HandoffSink | None = None,
+) -> PlanResult:
     """Walk `plan` to quiescence using `spawner`. Returns full state.
 
     Concurrency: every iteration spawns *all* currently-eligible pending
@@ -196,6 +205,12 @@ async def run_plan(plan: Plan, spawner: Spawner) -> PlanResult:
     re-evaluating the graph. This matches Cursor's plugin step semantics
     (one wave at a time) and keeps the loop trivially understandable.
     Real Choreo functions get the same shape via repeated `step.run`.
+
+    `handoff_sink` is an optional best-effort observer fired once per
+    handoff received (success, partial, error, or synthetic failure).
+    A sink that raises is logged and swallowed; the loop continues.
+    Use this to persist handoffs to a DB or push to an SSE stream
+    without coupling the runner to that infrastructure.
     """
     states: dict[str, _TaskState] = {
         t.name: _TaskState(name=t.name) for t in plan.tasks
@@ -227,6 +242,17 @@ async def run_plan(plan: Plan, spawner: Spawner) -> PlanResult:
             st = states[task.name]
             st.handoffs.append(handoff)
             all_handoffs[task.name].append(handoff)
+
+            if handoff_sink is not None:
+                try:
+                    await handoff_sink(handoff)
+                except Exception:
+                    logger.exception(
+                        "handoff_sink raised for task=%s attempt=%d; "
+                        "continuing loop",
+                        task.name,
+                        handoff.attempt,
+                    )
 
             if handoff.is_retryable_failure and st.attempts < task.max_attempts:
                 logger.info(

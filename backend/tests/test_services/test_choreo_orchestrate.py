@@ -401,6 +401,70 @@ async def test_failed_task_blocks_dependent_but_siblings_still_run():
 # --------------------------- Verifier verdict ---------------------------
 
 
+# --------------------------- Handoff sink ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_handoff_sink_fires_once_per_handoff_including_failures():
+    """The sink should observe the synthetic failure handoff AND the
+    successful retry handoff for the same task."""
+    captured: list[Handoff] = []
+
+    async def sink(handoff):
+        captured.append(handoff)
+
+    async def build_handler(task, attempt):
+        if attempt == 1:
+            raise SpawnerError("network blip", error_type="ConnectionError")
+        return _ok_handoff("build", attempt)
+
+    plan = Plan(
+        session_id="s1",
+        root_slug="x",
+        goal="g",
+        tasks=[_make_task("build", max_attempts=2)],
+    )
+    spawner = FakeSpawner(handlers={"build": build_handler})
+    result = await run_plan(plan, spawner, handoff_sink=sink)
+
+    assert result.statuses["build"] is TaskRunStatus.SUCCESS
+    assert len(captured) == 2
+    assert captured[0].status is HandoffStatus.FAILURE
+    assert captured[0].attempt == 1
+    assert captured[1].status is HandoffStatus.SUCCESS
+    assert captured[1].attempt == 2
+
+
+@pytest.mark.asyncio
+async def test_handoff_sink_failure_does_not_break_loop():
+    """A sink that raises must not crash the runner — Cursor's
+    'correctness does not change when Slack is down' invariant."""
+    call_count = 0
+
+    async def flaky_sink(handoff):
+        nonlocal call_count
+        call_count += 1
+        raise RuntimeError("sink exploded")
+
+    async def h(task, attempt):
+        return _ok_handoff(task.name, attempt)
+
+    plan = Plan(
+        session_id="s1",
+        root_slug="x",
+        goal="g",
+        tasks=[_make_task("a"), _make_task("b", depends_on=["a"])],
+    )
+    spawner = FakeSpawner(handlers={"a": h, "b": h})
+    result = await run_plan(plan, spawner, handoff_sink=flaky_sink)
+
+    assert call_count == 2
+    assert result.all_succeeded
+
+
+# --------------------------- Verifier verdict ---------------------------
+
+
 @pytest.mark.asyncio
 async def test_verifier_verdict_round_trips_to_handoff():
     async def worker_h(task, attempt):
