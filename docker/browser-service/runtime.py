@@ -1,8 +1,10 @@
+import asyncio
 import json
 import logging
 import os
+import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 # Import browser-use with compatibility across minor API shifts.
 from browser_use import Agent, Browser
@@ -38,6 +40,49 @@ BOOKKEEPER_AGENT_2 = "bookkeeper-agent-2"
 
 def _is_bookkeeper_agent(agent_name: Optional[str]) -> bool:
     return agent_name in {BOOKKEEPER_AGENT_1, BOOKKEEPER_AGENT_2}
+
+
+# JS payload for the deterministic /extract endpoint. Wrapped in JSON.stringify
+# because page.evaluate() returns a JSON-encoded string for non-string return
+# values; controlling the encoding both ways gives a clean contract.
+_EXTRACT_JS = r"""
+() => {
+  const meta = (sel) => {
+    const el = document.querySelector(sel);
+    if (!el) return '';
+    return (el.getAttribute('content') || '').trim();
+  };
+  return JSON.stringify({
+    title: (document.title || '').trim(),
+    meta_description: meta('meta[name="description"]'),
+    og_title: meta('meta[property="og:title"]'),
+    og_description: meta('meta[property="og:description"]'),
+    headings: Array.from(document.querySelectorAll('h1,h2,h3'))
+      .slice(0, 10)
+      .map(h => (h.textContent || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean),
+    body: ((document.body && document.body.innerText) || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  });
+}
+"""
+
+_READY_JS = "() => document.readyState"
+
+
+def _empty_extract(url: str) -> Dict[str, Any]:
+    return {
+        "url": url,
+        "fetch_ok": False,
+        "title": "",
+        "meta_description": "",
+        "og_title": "",
+        "og_description": "",
+        "headings": [],
+        "body_chars": 0,
+        "body": "",
+    }
 
 
 class WorkerRuntimeConfig:
@@ -300,6 +345,91 @@ class WorkerRuntime:
         if last_error is not None:
             raise last_error
         return Agent(task=task, llm=llm, browser=browser)
+
+    async def _wait_for_dom_ready(self, page: Any, timeout_seconds: float) -> None:
+        """Poll document.readyState until 'interactive' or 'complete', or timeout.
+        browser-use 0.11.x does not expose a wait_for_load helper at this layer."""
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            try:
+                state = await page.evaluate(_READY_JS)
+            except Exception:
+                return
+            normalised = (state or "").strip().strip('"').lower()
+            if normalised in ("complete", "interactive"):
+                return
+            await asyncio.sleep(0.2)
+
+    async def extract_page(
+        self,
+        url: str,
+        *,
+        max_chars: int = 3000,
+        timeout_seconds: float = 30.0,
+    ) -> Dict[str, Any]:
+        """Deterministic page extraction. NO LLM, NO Agent. One Chromium
+        render → DOM extract → structured payload. Mirrors the upstream
+        research-company `extract_page_browser_use.py` adapter so the same
+        contract is available to the backend without burning Agent tokens.
+
+        Returns:
+            { url, fetch_ok, title, meta_description, og_title, og_description,
+              headings: [...], body_chars, body }
+        """
+        browser = None
+        try:
+            browser = await self.create_browser()
+            page = await self.open_page_for_capture(browser)
+            if page is None:
+                return _empty_extract(url)
+
+            try:
+                if hasattr(page, "goto"):
+                    await asyncio.wait_for(page.goto(url), timeout=timeout_seconds)
+                elif hasattr(page, "navigate"):
+                    await asyncio.wait_for(page.navigate(url), timeout=timeout_seconds)
+                else:
+                    return _empty_extract(url)
+            except asyncio.TimeoutError:
+                logger.warning("extract_page: navigation timeout for %s", url)
+                return _empty_extract(url)
+
+            await self._wait_for_dom_ready(page, timeout_seconds)
+
+            try:
+                raw = await asyncio.wait_for(page.evaluate(_EXTRACT_JS), timeout=timeout_seconds)
+            except asyncio.TimeoutError:
+                logger.warning("extract_page: evaluate timeout for %s", url)
+                return _empty_extract(url)
+
+            if isinstance(raw, str):
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError:
+                    data = {}
+            elif isinstance(raw, dict):
+                data = raw
+            else:
+                data = {}
+
+            body = (data.get("body") or "")[:max_chars]
+            return {
+                "url": url,
+                "fetch_ok": True,
+                "title": data.get("title") or "",
+                "meta_description": data.get("meta_description") or "",
+                "og_title": data.get("og_title") or "",
+                "og_description": data.get("og_description") or "",
+                "headings": data.get("headings") or [],
+                "body_chars": len(body),
+                "body": body,
+            }
+        except Exception as exc:
+            logger.warning("extract_page failed for %s: %s", url, exc)
+            return _empty_extract(url)
+        finally:
+            if browser is not None:
+                await self.close_browser_safe(browser)
 
     def build_llm(self, requested_model: Optional[str], *, agent_name: Optional[str] = None) -> Any:
         model = self.config.resolve_model(requested_model, agent_name=agent_name)

@@ -933,7 +933,7 @@ async def test_handle_run_growth_research_returns_worker_dispatch_card(monkeypat
             "task_ids": [str(task_id)],
             "query": "AI finance operations companies",
             "max_results": 10,
-            "skill_id": "company_research",
+            "skill_id": "research_company",
         }
     )
     monkeypatch.setattr(cg.growth_api, "queue_company_research_request", run_mock)

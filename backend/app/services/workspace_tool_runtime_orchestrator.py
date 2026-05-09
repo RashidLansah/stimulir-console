@@ -97,13 +97,6 @@ from app.services.runtime_policy import RuntimePolicy, get_runtime_policy
 logger = logging.getLogger(__name__)
 
 
-FINANCIAL_MODELING_RAW_ARTIFACT_ABORT_MESSAGE = (
-    "I stopped this because Financial Modeling started writing a raw workbook artifact. "
-    "Workbook generation must run through the `generate_financial_model_workbook` capability with structured assumptions. "
-    "Please provide explicit Bull/Bear scenario targets or deltas before generating."
-)
-
-
 @dataclass(frozen=True)
 class LaneDecision:
     use_sandbox: bool
@@ -948,10 +941,25 @@ class WorkspaceToolRuntimeOrchestrator:
         if not text:
             return True
         patterns = (
-            r"\b(?:let me|i(?:'ll| will)|i can|i should)\s+(?:now\s+)?(?:emit|produce|send|call|invoke|run|trigger)\s+(?:the\s+)?(?:tool[_\s-]?intent|tool|capability|workflow)\b",
-            r"\b(?:emit|produce|send|call|invoke|run|trigger)ing?\s+(?:the\s+)?(?:tool[_\s-]?intent|tool|capability|workflow)\s+(?:now|next)\b",
-            r"\b(?:tool[_\s-]?intent|capability)\s+(?:now|next)\b",
+            r"\b(?:let me|i(?:'ll| will)|i can|i should|i need to|i must)\s+(?:now\s+)?(?:emit|produce|send|call|invoke|run|trigger|output|return|include|structure|construct|build)\s+(?:the\s+)?(?:json\s+)?(?:tool[_\s-]?intents?|tool|capability|workflow|control\s+block)\b",
+            r"\b(?:let me|i(?:'ll| will)|i can|i should|i need to|i must)\s+(?:now\s+)?(?:include|put|place)\s+.+\b(?:in|as)\s+(?:the\s+)?(?:json\s+)?(?:tool[_\s-]?intents?|tool[_\s-]?intent|control\s+block)\b",
+            r"\b(?:emit|produce|send|call|invoke|run|trigger|output|return|include|structure|construct|build)ing?\s+(?:the\s+)?(?:json\s+)?(?:tool[_\s-]?intents?|tool|capability|workflow|control\s+block)\s+(?:now|next|properly)?\b",
+            r"\b(?:tool[_\s-]?intents?|capability|control\s+block)\s+(?:now|next)\b",
+            r"\b(?:provided|contains|has)\s+.+\b(?:key|material|required)\s+(?:assumptions|inputs)\b.+\b(?:tool[_\s-]?intents?|capability|control\s+block)\b",
             r"\b(?:generating|creating|building)\s+(?:the\s+)?(?:artifact|workbook|report|packet)\s+(?:now|next)\b",
+            r"\b(?:building|generating|creating)\s+(?:the\s+)?(?:\d+[-\s]?(?:month|year)\s+)?(?:financial\s+model|workbook)\b",
+        )
+        return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in patterns)
+
+    @staticmethod
+    def _looks_like_financial_modeling_generation_handoff(content: str) -> bool:
+        text = " ".join(str(content or "").strip().split()).lower()
+        if not text:
+            return False
+        patterns = (
+            r"\b(?:building|generating|creating)\s+(?:the\s+)?(?:\d+[-\s]?(?:month|year)\s+)?(?:financial\s+model|workbook)\b",
+            r"\bworkbook\s+(?:will|would|is going to)\s+(?:include|contain|have)\b",
+            r"\b(?:all|the)\s+\d+\s+sheets?\s+with\s+formulas\b",
         )
         return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in patterns)
 
@@ -961,6 +969,7 @@ class WorkspaceToolRuntimeOrchestrator:
         active_skill: dict[str, Any],
         latest_user_message: str,
         previous_assistant_draft: str,
+        artifact_required: bool = False,
     ) -> str:
         skill_id = str(active_skill.get("skill_id") or active_skill.get("id") or "").strip()
         skill_name = str(active_skill.get("skill_name") or active_skill.get("name") or skill_id or "matched skill").strip()
@@ -974,10 +983,20 @@ class WorkspaceToolRuntimeOrchestrator:
             if primary_capability
             else ""
         )
+        strict_contract = ""
+        if skill_id == "financial_modeling" and artifact_required:
+            strict_contract = (
+                "\nThis Financial Modeling turn requires a workbook artifact. "
+                "If the latest user message already contains sufficient modelling assumptions, you MUST output only a valid JSON object with `tool_intents` for the workbook capability. "
+                "Do not answer with reasoning, a plan, or a prose summary. "
+                "If the previous draft started a raw `<antArtifact>` workbook, discard that artifact draft and output the structured workbook capability intent instead. "
+                "Ask one concise plain-text question only if material assumptions are actually missing."
+            )
         return (
             "<tool_intent_turn_continuation>\n"
             f"The previous assistant stream for `{skill_name}` (`{skill_id}`) ended without a valid `tool_intents` control block."
             f"{capability_hint}\n"
+            f"{strict_contract}\n"
             "Continue the same turn. Follow the active skill instructions and capability manifest.\n"
             "If the latest user request requires a capability/action/artifact and enough inputs are present, output ONLY a valid JSON object with `tool_intents`.\n"
             "If inputs are missing, output exactly one concise user-facing question in plain text.\n"
@@ -1036,7 +1055,30 @@ class WorkspaceToolRuntimeOrchestrator:
         active_skill = self._active_tool_intent_skill(context)
         if not active_skill:
             return [], ""
-        if previous_assistant_draft.strip() and not self._looks_like_unfinished_tool_intent_handoff(previous_assistant_draft):
+        artifact_required = bool(
+            (context or {}).get("artifact_required")
+            or (context or {}).get("artifactRequired")
+            or (context or {}).get("require_artifact")
+            or (context or {}).get("requireArtifact")
+        )
+        active_skill_id = str(active_skill.get("skill_id") or active_skill.get("id") or "").strip()
+        raw_financial_modeling_artifact_draft = (
+            active_skill_id == "financial_modeling"
+            and "<antartifact" in str(previous_assistant_draft or "").lower()
+        )
+        should_force_financial_modeling_retry = (
+            active_skill_id == "financial_modeling"
+            and artifact_required
+            and (
+                not previous_assistant_draft.strip()
+                or raw_financial_modeling_artifact_draft
+            )
+        )
+        if (
+            previous_assistant_draft.strip()
+            and not should_force_financial_modeling_retry
+            and not self._looks_like_unfinished_tool_intent_handoff(previous_assistant_draft)
+        ):
             return [], ""
 
         latest_user = str(
@@ -1049,6 +1091,7 @@ class WorkspaceToolRuntimeOrchestrator:
             active_skill=active_skill,
             latest_user_message=latest_user,
             previous_assistant_draft=previous_assistant_draft,
+            artifact_required=artifact_required,
         )
         continuation_text = await self._collect_direct_llm_text(
             prompt=continuation_prompt,
@@ -2190,6 +2233,7 @@ class WorkspaceToolRuntimeOrchestrator:
         *,
         source: AsyncGenerator[Dict[str, Any], None],
         idle_timeout_seconds: int,
+        source_label: str = "stream",
     ) -> AsyncGenerator[Dict[str, Any], None]:
         iterator = source.__aiter__()
         while True:
@@ -2198,8 +2242,49 @@ class WorkspaceToolRuntimeOrchestrator:
             except StopAsyncIteration:
                 break
             except asyncio.TimeoutError as exc:
-                raise TimeoutError(f"No sandbox stream activity for {idle_timeout_seconds}s") from exc
+                label = str(source_label or "stream").strip() or "stream"
+                raise TimeoutError(f"No {label} activity for {idle_timeout_seconds}s") from exc
             yield event
+
+    @staticmethod
+    def _artifact_tool_intent_no_visible_output_timeout_seconds(context: Optional[Dict[str, Any]]) -> int:
+        ctx = context or {}
+        raw = (
+            ctx.get("tool_intent_no_visible_output_timeout_seconds")
+            or ctx.get("toolIntentNoVisibleOutputTimeoutSeconds")
+            or getattr(settings, "TOOL_INTENT_DIRECT_NO_VISIBLE_OUTPUT_TIMEOUT_SECONDS", 15)
+        )
+        try:
+            timeout = int(raw)
+        except (TypeError, ValueError):
+            timeout = 15
+        return max(5, min(timeout, 60))
+
+    @staticmethod
+    def _should_cut_over_artifact_tool_intent_no_visible_output(
+        *,
+        context: Optional[Dict[str, Any]],
+        active_source_kind: str,
+    ) -> bool:
+        if str(active_source_kind or "").strip() not in {"direct", "direct_llm"}:
+            return False
+        ctx = context or {}
+        active_skill = ctx.get("_active_skill") if isinstance(ctx.get("_active_skill"), dict) else {}
+        output_format = str(
+            active_skill.get("output_format")
+            or active_skill.get("outputFormat")
+            or ctx.get("output_format")
+            or ctx.get("outputFormat")
+            or ""
+        ).strip()
+        if output_format != "tool_intents":
+            return False
+        return bool(
+            ctx.get("artifact_required")
+            or ctx.get("artifactRequired")
+            or ctx.get("require_artifact")
+            or ctx.get("requireArtifact")
+        )
 
     @staticmethod
     def _normalize_stream_text(value: Any) -> str:
@@ -2420,6 +2505,25 @@ class WorkspaceToolRuntimeOrchestrator:
         return ""
 
     @staticmethod
+    def _latest_material_financial_model_user_message(messages: list[dict[str, Any]] | None = None) -> str:
+        try:
+            from app.services.financial_model_workbook import has_material_financial_model_assumptions
+        except Exception:
+            return ""
+        for message in reversed(messages or []):
+            if not isinstance(message, dict):
+                continue
+            if str(message.get("role") or "").strip().lower() != "user":
+                continue
+            content = message.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            text = content.strip()
+            if has_material_financial_model_assumptions(source_prompt=text):
+                return text
+        return ""
+
+    @staticmethod
     def _extract_prompt_urls(text: str) -> list[str]:
         urls: list[str] = []
         seen: set[str] = set()
@@ -2570,7 +2674,11 @@ class WorkspaceToolRuntimeOrchestrator:
         return [{"tool": "send_via_email", "args": args}]
 
     @staticmethod
-    def _default_tool_intents_for_active_skill(context: Optional[Dict[str, Any]]) -> list[dict[str, Any]]:
+    def _default_tool_intents_for_active_skill(
+        context: Optional[Dict[str, Any]],
+        *,
+        messages: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         active_skill = (context or {}).get("_active_skill")
         if not isinstance(active_skill, dict):
             return []
@@ -2581,6 +2689,29 @@ class WorkspaceToolRuntimeOrchestrator:
             auto_dispatch = auto_dispatch.strip().lower() in {"1", "true", "yes", "on"}
         if not auto_dispatch:
             return []
+        skill_id = str(active_skill.get("skill_id") or active_skill.get("id") or "").strip()
+        financial_modeling_material_prompt = False
+        if skill_id == "financial_modeling":
+            latest_user = str(
+                (context or {}).get("latestUserMessage")
+                or (context or {}).get("latest_user_message")
+                or (context or {}).get("lastUserMessage")
+                or (context or {}).get("last_user_message")
+                or (context or {}).get("userPrompt")
+                or (context or {}).get("user_prompt")
+                or ""
+            ).strip()
+            material_user = latest_user
+            try:
+                from app.services.financial_model_workbook import has_material_financial_model_assumptions
+
+                if not has_material_financial_model_assumptions(source_prompt=material_user):
+                    material_user = WorkspaceToolRuntimeOrchestrator._latest_material_financial_model_user_message(messages)
+                financial_modeling_material_prompt = has_material_financial_model_assumptions(source_prompt=material_user)
+                if not financial_modeling_material_prompt:
+                    return []
+            except Exception:
+                return []
         requires_artifact = active_skill.get("auto_dispatch_requires_artifact")
         if isinstance(requires_artifact, str):
             requires_artifact = requires_artifact.strip().lower() in {"1", "true", "yes", "on"}
@@ -2591,7 +2722,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 or (context or {}).get("require_artifact")
                 or (context or {}).get("requireArtifact")
             )
-            if not artifact_required:
+            if not artifact_required and not financial_modeling_material_prompt:
                 return []
         tool_key = str(
             active_skill.get("primary_capability")
@@ -2608,27 +2739,39 @@ class WorkspaceToolRuntimeOrchestrator:
         args = dict(raw_args) if isinstance(raw_args, dict) else {}
         return [{"tool": tool_key, "args": args}]
 
-    def _financial_modeling_raw_artifact_abort_events(self) -> list[str]:
-        return [
-            self._sse({"type": "phase", "phase": "finalizing"}),
-            self._sse(
-                {
-                    "type": "item.completed",
-                    "data": {
-                        "item": {
-                            "item_id": "item-final",
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": FINANCIAL_MODELING_RAW_ARTIFACT_ABORT_MESSAGE,
-                                }
-                            ],
-                        }
-                    },
-                }
-            ),
-            self._sse({"type": "done"}),
-        ]
+    @staticmethod
+    def _log_tool_intent_diagnostics(
+        *,
+        skill_id: str | None,
+        skill_name: str | None,
+        lane: str,
+        domain: str,
+        stage: str,
+        streamed_text_accumulated: str,
+        content_emitted: bool,
+        control_only_tool_intent: bool,
+        default_skill_tool_intents: list[dict[str, Any]],
+        continuation_tool_intents: list[dict[str, Any]],
+        continuation_visible_content: str,
+        artifact_required: bool,
+        error_code: str | None = None,
+    ) -> None:
+        logger.info(
+            "[skill-flow] tool_intent_diag skill=%s name=%s lane=%s domain=%s stage=%s content=%s control_only=%s default_intents=%d continuation_intents=%d continuation_visible=%s streamed_chars=%d artifact_required=%s error_code=%s",
+            skill_id or "?",
+            skill_name or "?",
+            lane,
+            domain,
+            stage,
+            content_emitted,
+            control_only_tool_intent,
+            len(default_skill_tool_intents or []),
+            len(continuation_tool_intents or []),
+            bool(str(continuation_visible_content or "").strip()),
+            len(str(streamed_text_accumulated or "")),
+            artifact_required,
+            error_code or "",
+        )
 
     def _finalize_stream_content(
         self,
@@ -3873,6 +4016,16 @@ class WorkspaceToolRuntimeOrchestrator:
             ).strip()
             if not latest_user:
                 latest_user = self._latest_user_message(messages)
+            if str(_active_skill_id or "").strip() == "financial_modeling" and latest_user:
+                try:
+                    from app.services.financial_model_workbook import has_material_financial_model_assumptions
+
+                    if not has_material_financial_model_assumptions(source_prompt=latest_user):
+                        material_user = self._latest_material_financial_model_user_message(messages)
+                        if material_user:
+                            latest_user = material_user
+                except Exception:
+                    pass
             if latest_user:
                 scope["latestUserMessage"] = latest_user
                 scope["latest_user_message"] = latest_user
@@ -4055,7 +4208,7 @@ class WorkspaceToolRuntimeOrchestrator:
                         }
                     )
 
-        default_skill_tool_intents = self._default_tool_intents_for_active_skill(context)
+        default_skill_tool_intents = self._default_tool_intents_for_active_skill(context, messages=messages)
         if default_skill_tool_intents:
             display_label = _active_skill_name or _active_skill_id or "Skill"
             yield self._runtime_selected_event(lane="skill", label=display_label)
@@ -4128,7 +4281,44 @@ class WorkspaceToolRuntimeOrchestrator:
             artifact_phase_emitted = False
             artifact_marker_window = ""
             inside_think_tag = False  # Track if we're inside a <think> block
+            financial_modeling_raw_artifact_blocked = False
+            financial_modeling_artifact_required = bool(
+                (context or {}).get("artifact_required")
+                or (context or {}).get("artifactRequired")
+                or (context or {}).get("require_artifact")
+                or (context or {}).get("requireArtifact")
+            )
             chunker = StreamChunker(self._sse)
+            tool_intent_no_visible_timeout_seconds = (
+                self._artifact_tool_intent_no_visible_output_timeout_seconds(context)
+            )
+            tool_intent_no_visible_cutover = self._should_cut_over_artifact_tool_intent_no_visible_output(
+                context=context,
+                active_source_kind=active_runtime_kind,
+            )
+            tool_intent_no_visible_started_at = time.monotonic()
+
+            def _wrap_direct_tool_intent_source(
+                source: AsyncGenerator[Dict[str, Any], None],
+            ) -> AsyncGenerator[Dict[str, Any], None]:
+                if not tool_intent_no_visible_cutover:
+                    return source
+                return self._iter_events_with_idle_timeout(
+                    source=source,
+                    idle_timeout_seconds=tool_intent_no_visible_timeout_seconds,
+                    source_label="direct LLM stream",
+                )
+
+            def _direct_tool_intent_no_visible_timed_out() -> bool:
+                return (
+                    tool_intent_no_visible_cutover
+                    and (not content_emitted)
+                    and (not non_text_output_emitted)
+                    and (
+                        time.monotonic() - tool_intent_no_visible_started_at
+                        >= tool_intent_no_visible_timeout_seconds
+                    )
+                )
 
             def _is_artifact_marker_pending(window: str) -> bool:
                 marker = "<antartifact"
@@ -4202,7 +4392,10 @@ class WorkspaceToolRuntimeOrchestrator:
                         "system_prompt": direct_system_prompt,
                     }
                     direct_llm_kwargs.update(adaptive_inference_overrides(context, adaptive_selection))
-                    event_source = self._iter_direct_llm_events(**direct_llm_kwargs)
+                    tool_intent_no_visible_started_at = time.monotonic()
+                    event_source = _wrap_direct_tool_intent_source(
+                        self._iter_direct_llm_events(**direct_llm_kwargs)
+                    )
 
                 while True:
                     fallback_to_direct = False
@@ -4248,19 +4441,20 @@ class WorkspaceToolRuntimeOrchestrator:
                                     if visible_delta.strip():
                                         probe = f"{artifact_marker_window}{visible_delta}".lower()
                                         artifact_marker_window = probe[-256:]
-                                        if str(_active_skill_id or "").strip() == "financial_modeling" and "<antartifact" in probe:
+                                        if (
+                                            str(_active_skill_id or "").strip() == "financial_modeling"
+                                            and (financial_modeling_raw_artifact_blocked or "<antartifact" in probe)
+                                        ):
+                                            financial_modeling_raw_artifact_blocked = True
                                             chunker.clear_pending_buffer()
-                                            if _skill_execution_id:
-                                                with contextlib.suppress(Exception):
-                                                    await _update_skill_execution_outcome_durable(
-                                                        db,
-                                                        execution_id=_skill_execution_id,
-                                                        outcome="no_tool_intent",
-                                                        execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
-                                                    )
-                                            for _evt in self._financial_modeling_raw_artifact_abort_events():
-                                                yield _evt
-                                            return
+                                            continue
+                                        if (
+                                            str(_active_skill_id or "").strip() == "financial_modeling"
+                                            and financial_modeling_artifact_required
+                                            and self._looks_like_financial_modeling_generation_handoff(streamed_text_accumulated)
+                                        ):
+                                            chunker.clear_pending_buffer()
+                                            break
                                         if (not artifact_phase_emitted) and ("<antartifact" in probe):
                                             artifact_phase_emitted = True
                                             yield self._sse({"type": "phase", "phase": "validating_artifact"})
@@ -4286,18 +4480,11 @@ class WorkspaceToolRuntimeOrchestrator:
                                                     completed_text += text
                                 if completed_text:
                                     if str(_active_skill_id or "").strip() == "financial_modeling" and "<antartifact" in completed_text.lower():
+                                        financial_modeling_raw_artifact_blocked = True
                                         chunker.clear_pending_buffer()
-                                        if _skill_execution_id:
-                                            with contextlib.suppress(Exception):
-                                                await _update_skill_execution_outcome_durable(
-                                                    db,
-                                                    execution_id=_skill_execution_id,
-                                                    outcome="no_tool_intent",
-                                                    execution_time_ms=int((time.monotonic() - stream_started_at) * 1000),
-                                                )
-                                        for _evt in self._financial_modeling_raw_artifact_abort_events():
-                                            yield _evt
-                                        return
+                                        if not streamed_text_accumulated:
+                                            streamed_text_accumulated = completed_text
+                                        continue
                                     if not content_emitted:
                                         if not writing_phase_emitted and not artifact_phase_emitted:
                                             writing_phase_emitted = True
@@ -4317,6 +4504,12 @@ class WorkspaceToolRuntimeOrchestrator:
                                 if event_type == "reasoning_delta":
                                     payload["reasoning"] = str(data.get("reasoning") or event.get("reasoning") or "")
                                 yield self._sse(payload)
+                                if _direct_tool_intent_no_visible_timed_out():
+                                    logger.warning(
+                                        "Direct LLM stream only produced hidden reasoning for %ss; cutting over to tool-intent continuation.",
+                                        tool_intent_no_visible_timeout_seconds,
+                                    )
+                                    break
                                 continue
 
                             if event_type == "status_update":
@@ -4362,6 +4555,12 @@ class WorkspaceToolRuntimeOrchestrator:
                                 yield self._sse({"type": "done"})
                                 return
                     except Exception as exc:
+                        if isinstance(exc, TimeoutError) and tool_intent_no_visible_cutover and not content_emitted and not non_text_output_emitted:
+                            logger.warning(
+                                "Direct LLM stream produced no visible artifact/tool signal after %ss; cutting over to tool-intent continuation.",
+                                tool_intent_no_visible_timeout_seconds,
+                            )
+                            break
                         if active_runtime_kind == "coding_runtime" and not content_emitted:
                             yield self._sse({
                                 "type": "error",
@@ -4386,9 +4585,12 @@ class WorkspaceToolRuntimeOrchestrator:
                         active_stream_lane = display_lane
                         active_runtime_kind = "direct"
                         yield self._runtime_selected_event(lane=display_lane, label=display_label)
-                        event_source = self._iter_direct_llm_events(
-                            prompt=prompt,
-                            system_prompt=direct_system_prompt,
+                        tool_intent_no_visible_started_at = time.monotonic()
+                        event_source = _wrap_direct_tool_intent_source(
+                            self._iter_direct_llm_events(
+                                prompt=prompt,
+                                system_prompt=direct_system_prompt,
+                            )
                         )
                         continue
                     break
@@ -4415,6 +4617,12 @@ class WorkspaceToolRuntimeOrchestrator:
             control_only_tool_intent = False
             continuation_tool_intents: list[dict[str, Any]] = []
             continuation_visible_content = ""
+            artifact_required = bool(
+                (context or {}).get("artifact_required")
+                or (context or {}).get("artifactRequired")
+                or (context or {}).get("require_artifact")
+                or (context or {}).get("requireArtifact")
+            )
             if not content_emitted and streamed_text_accumulated:
                 try:
                     _control_intents, _ = self._extract_stream_tool_intent_block(streamed_text_accumulated)
@@ -4422,7 +4630,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 except Exception:
                     control_only_tool_intent = False
             if not content_emitted and not control_only_tool_intent:
-                default_skill_tool_intents = self._default_tool_intents_for_active_skill(context)
+                default_skill_tool_intents = self._default_tool_intents_for_active_skill(context, messages=messages)
 
             if not control_only_tool_intent and not default_skill_tool_intents:
                 try:
@@ -4441,6 +4649,22 @@ class WorkspaceToolRuntimeOrchestrator:
                 if continuation_visible_content and not content_emitted:
                     content_emitted = True
                     streamed_text_accumulated = continuation_visible_content
+
+            if _active_skill_id == "financial_modeling":
+                self._log_tool_intent_diagnostics(
+                    skill_id=_active_skill_id,
+                    skill_name=_active_skill_name,
+                    lane=active_stream_lane,
+                    domain=domain,
+                    stage="post_recovery",
+                    streamed_text_accumulated=streamed_text_accumulated,
+                    content_emitted=content_emitted,
+                    control_only_tool_intent=control_only_tool_intent,
+                    default_skill_tool_intents=default_skill_tool_intents,
+                    continuation_tool_intents=continuation_tool_intents,
+                    continuation_visible_content=continuation_visible_content,
+                    artifact_required=artifact_required,
+                )
 
             if (
                 not content_emitted
@@ -4461,6 +4685,22 @@ class WorkspaceToolRuntimeOrchestrator:
                         selection=adaptive_selection,
                         failure_code="execution_failed",
                         failure_detail=failure_detail,
+                    )
+                if _active_skill_id == "financial_modeling":
+                    self._log_tool_intent_diagnostics(
+                        skill_id=_active_skill_id,
+                        skill_name=_active_skill_name,
+                        lane=active_stream_lane,
+                        domain=domain,
+                        stage="no_content_error",
+                        streamed_text_accumulated=streamed_text_accumulated,
+                        content_emitted=content_emitted,
+                        control_only_tool_intent=control_only_tool_intent,
+                        default_skill_tool_intents=default_skill_tool_intents,
+                        continuation_tool_intents=continuation_tool_intents,
+                        continuation_visible_content=continuation_visible_content,
+                        artifact_required=artifact_required,
+                        error_code=error_code,
                     )
                 yield self._sse({"type": "error", "error": failure_detail, "error_code": error_code})
                 yield self._sse({"type": "done"})
@@ -4484,7 +4724,10 @@ class WorkspaceToolRuntimeOrchestrator:
                 if continuation_visible_content:
                     final_content = continuation_visible_content
                     recovered_artifacts = []
-                elif continuation_tool_intents and self._looks_like_unfinished_tool_intent_handoff(final_content):
+                elif continuation_tool_intents and (
+                    financial_modeling_raw_artifact_blocked
+                    or self._looks_like_unfinished_tool_intent_handoff(final_content)
+                ):
                     final_content = "Starting the requested workflow."
                     recovered_artifacts = []
                 if recovered_artifacts:
@@ -4752,6 +4995,24 @@ class WorkspaceToolRuntimeOrchestrator:
                         active_stream_lane,
                         domain,
                     )
+                    if (
+                        _active_skill_id == "financial_modeling"
+                        and artifact_required
+                        and not non_text_output_emitted
+                        and (
+                            not content_emitted
+                            or self._looks_like_unfinished_tool_intent_handoff(streamed_text_accumulated)
+                        )
+                    ):
+                        yield self._sse(
+                            {
+                                "type": "error",
+                                "error": "Financial Modeling matched this request but the model did not emit the required workbook tool intent. Please retry.",
+                                "error_code": "required_tool_intent_missing",
+                            }
+                        )
+                        yield self._sse({"type": "done"})
+                        return
 
             yield self._sse({"type": "done"})
             return
@@ -4974,7 +5235,47 @@ class WorkspaceToolRuntimeOrchestrator:
             chunker = StreamChunker(self._sse)
             artifact_marker_window = ""
             artifact_event_seen = False
+            financial_modeling_raw_artifact_blocked = False
+            financial_modeling_artifact_required = bool(
+                (context or {}).get("artifact_required")
+                or (context or {}).get("artifactRequired")
+                or (context or {}).get("require_artifact")
+                or (context or {}).get("requireArtifact")
+            )
             fallback_used = False
+            tool_intent_no_visible_timeout_seconds = (
+                self._artifact_tool_intent_no_visible_output_timeout_seconds(context)
+            )
+            tool_intent_no_visible_cutover = self._should_cut_over_artifact_tool_intent_no_visible_output(
+                context=context,
+                active_source_kind="direct_llm",
+            )
+            tool_intent_no_visible_started_at = time.monotonic()
+
+            def _wrap_direct_tool_intent_source(
+                source: AsyncGenerator[Dict[str, Any], None],
+            ) -> AsyncGenerator[Dict[str, Any], None]:
+                if not tool_intent_no_visible_cutover:
+                    return source
+                return self._iter_events_with_idle_timeout(
+                    source=source,
+                    idle_timeout_seconds=tool_intent_no_visible_timeout_seconds,
+                    source_label="direct LLM stream",
+                )
+
+            def _direct_tool_intent_no_visible_timed_out() -> bool:
+                return (
+                    active_source_kind == "direct_llm"
+                    and tool_intent_no_visible_cutover
+                    and (not content_emitted)
+                    and (not artifact_event_seen)
+                    and (not non_text_output_emitted)
+                    and (not awaiting_agent_input)
+                    and (
+                        time.monotonic() - tool_intent_no_visible_started_at
+                        >= tool_intent_no_visible_timeout_seconds
+                    )
+                )
 
             def _is_artifact_marker_pending(window: str) -> bool:
                 marker = "<antartifact"
@@ -5042,15 +5343,19 @@ class WorkspaceToolRuntimeOrchestrator:
                     active_source: AsyncGenerator[Dict[str, Any], None] = self._iter_events_with_idle_timeout(
                         source=source,
                         idle_timeout_seconds=idle_timeout_seconds,
+                        source_label="sandbox stream",
                     )
                 else:
                     active_source = source
             else:
                 active_source_kind = "direct_llm"
                 active_source_started_at = time.monotonic()
-                active_source = self._iter_direct_llm_events(
-                    prompt=prompt,
-                    system_prompt=system_prompt,
+                tool_intent_no_visible_started_at = active_source_started_at
+                active_source = _wrap_direct_tool_intent_source(
+                    self._iter_direct_llm_events(
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                    )
                 )
 
             while True:
@@ -5082,19 +5387,20 @@ class WorkspaceToolRuntimeOrchestrator:
                                 )
                                 probe = f"{artifact_marker_window}{delta}".lower()
                                 artifact_marker_window = probe[-256:]
-                                if str(_active_skill_id or "").strip() == "financial_modeling" and "<antartifact" in probe:
+                                if (
+                                    str(_active_skill_id or "").strip() == "financial_modeling"
+                                    and (financial_modeling_raw_artifact_blocked or "<antartifact" in probe)
+                                ):
+                                    financial_modeling_raw_artifact_blocked = True
                                     chunker.clear_pending_buffer()
-                                    if _skill_execution_id:
-                                        with contextlib.suppress(Exception):
-                                            await _update_skill_execution_outcome_durable(
-                                                db,
-                                                execution_id=_skill_execution_id,
-                                                outcome="no_tool_intent",
-                                                execution_time_ms=int((time.monotonic() - run_started_at) * 1000),
-                                            )
-                                    for _evt in self._financial_modeling_raw_artifact_abort_events():
-                                        yield _evt
-                                    return
+                                    continue
+                                if (
+                                    str(_active_skill_id or "").strip() == "financial_modeling"
+                                    and financial_modeling_artifact_required
+                                    and self._looks_like_financial_modeling_generation_handoff(streamed_text_accumulated)
+                                ):
+                                    chunker.clear_pending_buffer()
+                                    break
                                 if (not artifact_phase_emitted) and ("<antartifact" in probe):
                                     artifact_phase_emitted = True
                                     yield self._sse({"type": "phase", "phase": "validating_artifact"})
@@ -5112,18 +5418,11 @@ class WorkspaceToolRuntimeOrchestrator:
                             completed_text = _extract_text_from_item_payload(item)
                             if completed_text:
                                 if str(_active_skill_id or "").strip() == "financial_modeling" and "<antartifact" in completed_text.lower():
+                                    financial_modeling_raw_artifact_blocked = True
                                     chunker.clear_pending_buffer()
-                                    if _skill_execution_id:
-                                        with contextlib.suppress(Exception):
-                                            await _update_skill_execution_outcome_durable(
-                                                db,
-                                                execution_id=_skill_execution_id,
-                                                outcome="no_tool_intent",
-                                                execution_time_ms=int((time.monotonic() - run_started_at) * 1000),
-                                            )
-                                    for _evt in self._financial_modeling_raw_artifact_abort_events():
-                                        yield _evt
-                                    return
+                                    if not streamed_text_accumulated:
+                                        streamed_text_accumulated = completed_text
+                                    continue
                                 if not content_emitted:
                                     if not writing_phase_emitted and not artifact_phase_emitted:
                                         writing_phase_emitted = True
@@ -5223,6 +5522,12 @@ class WorkspaceToolRuntimeOrchestrator:
                                     yield self._sse({"type": "phase", "phase": "reasoning"})
                                 payload["reasoning"] = str(data.get("reasoning") or event.get("reasoning") or "")
                             yield self._sse(payload)
+                            if _direct_tool_intent_no_visible_timed_out():
+                                logger.warning(
+                                    "Direct LLM stream only produced hidden reasoning for %ss; cutting over to tool-intent continuation.",
+                                    tool_intent_no_visible_timeout_seconds,
+                                )
+                                break
                             continue
 
                         if event_type in {"tool_call_start", "tool_call_result", "tool_call_error"}:
@@ -5287,6 +5592,19 @@ class WorkspaceToolRuntimeOrchestrator:
                             return
                 except Exception as exc:
                     if (
+                        isinstance(exc, TimeoutError)
+                        and active_source_kind == "direct_llm"
+                        and tool_intent_no_visible_cutover
+                        and (not content_emitted)
+                        and (not artifact_event_seen)
+                        and (not non_text_output_emitted)
+                        and (not awaiting_agent_input)
+                    ):
+                        logger.warning(
+                            "Direct LLM stream produced no visible artifact/tool signal after %ss; cutting over to tool-intent continuation.",
+                            tool_intent_no_visible_timeout_seconds,
+                        )
+                    elif (
                         active_source_kind == "sandbox"
                         and decision.mode == "auto"
                         and (not fallback_used)
@@ -5323,9 +5641,12 @@ class WorkspaceToolRuntimeOrchestrator:
                 if fallback_pending:
                     active_source_kind = "direct_llm"
                     active_source_started_at = time.monotonic()
-                    active_source = self._iter_direct_llm_events(
-                        prompt=prompt,
-                        system_prompt=system_prompt,
+                    tool_intent_no_visible_started_at = active_source_started_at
+                    active_source = _wrap_direct_tool_intent_source(
+                        self._iter_direct_llm_events(
+                            prompt=prompt,
+                            system_prompt=system_prompt,
+                        )
                     )
                     continue
                 break
@@ -5343,6 +5664,12 @@ class WorkspaceToolRuntimeOrchestrator:
         control_only_intents: list[dict[str, Any]] = []
         continuation_tool_intents: list[dict[str, Any]] = []
         continuation_visible_content = ""
+        artifact_required = bool(
+            (context or {}).get("artifact_required")
+            or (context or {}).get("artifactRequired")
+            or (context or {}).get("require_artifact")
+            or (context or {}).get("requireArtifact")
+        )
         if not content_emitted and streamed_text_accumulated:
             try:
                 control_only_intents, _ = self._extract_stream_tool_intent_block(streamed_text_accumulated)
@@ -5351,7 +5678,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 control_only_tool_intent = False
                 control_only_intents = []
         if not content_emitted and not control_only_tool_intent:
-            default_skill_tool_intents = self._default_tool_intents_for_active_skill(context)
+            default_skill_tool_intents = self._default_tool_intents_for_active_skill(context, messages=messages)
 
         if not control_only_tool_intent and not default_skill_tool_intents:
             try:
@@ -5371,6 +5698,22 @@ class WorkspaceToolRuntimeOrchestrator:
                 content_emitted = True
                 streamed_text_accumulated = continuation_visible_content
 
+        if _active_skill_id == "financial_modeling":
+            self._log_tool_intent_diagnostics(
+                skill_id=_active_skill_id,
+                skill_name=_active_skill_name,
+                lane=active_source_kind,
+                domain=domain,
+                stage="post_recovery",
+                streamed_text_accumulated=streamed_text_accumulated,
+                content_emitted=content_emitted,
+                control_only_tool_intent=control_only_tool_intent,
+                default_skill_tool_intents=default_skill_tool_intents,
+                continuation_tool_intents=continuation_tool_intents,
+                continuation_visible_content=continuation_visible_content,
+                artifact_required=artifact_required,
+            )
+
         if (
             not content_emitted
             and not non_text_output_emitted
@@ -5385,6 +5728,22 @@ class WorkspaceToolRuntimeOrchestrator:
                 if error_code == "sandbox_no_content"
                 else "LLM turn ended without assistant response content."
             )
+            if _active_skill_id == "financial_modeling":
+                self._log_tool_intent_diagnostics(
+                    skill_id=_active_skill_id,
+                    skill_name=_active_skill_name,
+                    lane=active_source_kind,
+                    domain=domain,
+                    stage="no_content_error",
+                    streamed_text_accumulated=streamed_text_accumulated,
+                    content_emitted=content_emitted,
+                    control_only_tool_intent=control_only_tool_intent,
+                    default_skill_tool_intents=default_skill_tool_intents,
+                    continuation_tool_intents=continuation_tool_intents,
+                    continuation_visible_content=continuation_visible_content,
+                    artifact_required=artifact_required,
+                    error_code=error_code,
+                )
             yield self._sse(
                 {
                     "type": "error",
@@ -5404,7 +5763,10 @@ class WorkspaceToolRuntimeOrchestrator:
             if continuation_visible_content:
                 final_content = continuation_visible_content
                 recovered_artifacts = []
-            elif continuation_tool_intents and self._looks_like_unfinished_tool_intent_handoff(final_content):
+            elif continuation_tool_intents and (
+                financial_modeling_raw_artifact_blocked
+                or self._looks_like_unfinished_tool_intent_handoff(final_content)
+            ):
                 final_content = "Starting the requested workflow."
                 recovered_artifacts = []
             if recovered_artifacts and not artifact_event_seen:
@@ -5655,6 +6017,24 @@ class WorkspaceToolRuntimeOrchestrator:
                     active_source_kind,
                     domain,
                 )
+                if (
+                    _active_skill_id == "financial_modeling"
+                    and artifact_required
+                    and not non_text_output_emitted
+                    and (
+                        not content_emitted
+                        or self._looks_like_unfinished_tool_intent_handoff(streamed_text_accumulated)
+                    )
+                ):
+                    yield self._sse(
+                        {
+                            "type": "error",
+                            "error": "Financial Modeling matched this request but the model did not emit the required workbook tool intent. Please retry.",
+                            "error_code": "required_tool_intent_missing",
+                        }
+                    )
+                    yield self._sse({"type": "done"})
+                    return
 
         run_duration_seconds = max(time.monotonic() - run_started_at, 0.0)
         total_tool_actions = deterministic_tool_action_count + runtime_tool_action_count

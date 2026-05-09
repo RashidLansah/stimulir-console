@@ -39,7 +39,7 @@ const ARTIFACT_TYPES: { value: ArtifactType; label: string; icon: React.Componen
   { value: 'demo_script', label: 'Discovery Call Script', icon: BookOpen },
   { value: 'onboarding_guide', label: 'Onboarding Guide', icon: FileText },
   { value: 'content_chain', label: 'Content Chain', icon: Sparkles },
-  { value: 'company_research', label: 'Company Research', icon: Search },
+  { value: 'research_company', label: 'Company Research', icon: Search },
 ];
 
 export function ArtifactFactory() {

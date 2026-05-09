@@ -75,6 +75,29 @@ class ExecuteResponse(BaseModel):
     message: str | None = None
 
 
+class ExtractRequest(BaseModel):
+    """Request payload for the deterministic /extract endpoint.
+
+    Mirrors the contract of `extract_page_browser_use.py` from the upstream
+    `research-company` skill so callers can swap freely between the standalone
+    CLI script and this in-cluster endpoint."""
+    url: str
+    max_chars: int = 3000
+    timeout_seconds: float = 30.0
+
+
+class ExtractResponse(BaseModel):
+    url: str
+    fetch_ok: bool
+    title: str
+    meta_description: str
+    og_title: str
+    og_description: str
+    headings: list[str]
+    body_chars: int
+    body: str
+
+
 class ProbeAuthRequest(BaseModel):
     provider: str = "xero"
     task_id: str | None = None
@@ -903,6 +926,55 @@ async def probe_auth_post(request: ProbeAuthRequest):
                 pass
         if storage_state_path:
             runtime.cleanup_storage_state(task_id)
+
+
+@app.post("/extract", response_model=ExtractResponse)
+async def extract_page(request: ExtractRequest):
+    """Deterministic page extraction. Renders the URL in Chromium and returns
+    structured TITLE / META / OG / HEADINGS / BODY. NO LLM call, NO Agent loop —
+    one round-trip. Use this for cheap, reliable homepage scraping. Use
+    /execute when you actually need autonomous navigation.
+
+    Mirrors the `extract_page_browser_use.py` contract from the upstream
+    `research-company` skill: same field names, same JSON shape, same
+    fallback behavior on failure (FETCH_OK false + empty fields)."""
+    logger.info(
+        "browser_extract service=%s url=%s timeout=%ss",
+        config.service_name,
+        request.url,
+        request.timeout_seconds,
+    )
+    try:
+        result = await runtime.extract_page(
+            request.url,
+            max_chars=request.max_chars,
+            timeout_seconds=request.timeout_seconds,
+        )
+    except Exception as exc:
+        logger.exception("extract_page endpoint failed for %s: %s", request.url, exc)
+        return ExtractResponse(
+            url=request.url,
+            fetch_ok=False,
+            title="",
+            meta_description="",
+            og_title="",
+            og_description="",
+            headings=[],
+            body_chars=0,
+            body="",
+        )
+
+    return ExtractResponse(
+        url=result["url"],
+        fetch_ok=result["fetch_ok"],
+        title=result["title"],
+        meta_description=result["meta_description"],
+        og_title=result["og_title"],
+        og_description=result["og_description"],
+        headings=result["headings"],
+        body_chars=result["body_chars"],
+        body=result["body"],
+    )
 
 
 @app.post("/execute", response_model=ExecuteResponse)

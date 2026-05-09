@@ -1962,11 +1962,13 @@ CAPABILITY_KEY_ALIASES: dict[str, str] = {
     "run_radar_search": "run_growth_radar_search",
     "search_growth_radar": "run_growth_radar_search",
     "dispatch_growth_radar_search": "run_growth_radar_search",
-    "company_research": "run_growth_research",
+    "research_company": "run_growth_research",
+    "company_research": "run_growth_research",  # back-compat alias for legacy skill id
     "growth_research": "run_growth_research",
     "research_companies": "run_growth_research",
     "research_prospects": "run_growth_research",
-    "run_company_research": "run_growth_research",
+    "run_research_company": "run_growth_research",
+    "run_company_research": "run_growth_research",  # back-compat alias for legacy tool name
     "queue_growth_experiment": "run_growth_experiment",
     "dispatch_growth_experiment": "run_growth_experiment",
     "content_chain": "generate_growth_content_chain",
@@ -9445,6 +9447,8 @@ async def _handle_generate_financial_model_workbook(
         or "Stimulir"
     )
     run_sync = bool(resolved_args.pop("_sync", False) or resolved_args.pop("sync", False))
+    if isinstance(invocation, CapabilityInvocation):
+        invocation.args = _json_safe(resolved_args)
     if isinstance(invocation, CapabilityInvocation) and not run_sync:
         inv_id = str(invocation.id)
         if _schedule_financial_model_workbook_generation(

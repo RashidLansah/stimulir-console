@@ -56,6 +56,25 @@ def _runtime_not_found() -> CodingRuntimeClientError:
     return CodingRuntimeClientError("session not found", status_code=404)
 
 
+def test_latest_material_financial_model_user_message_skips_follow_through():
+    material_prompt = (
+        "Start fresh. Build a 24-month GBP financial model. "
+        "M12 revenue target £31,000/month, M18 revenue target £47,000/month, "
+        "M24 revenue target £63,000/month. Starting consulting revenue £14,400/month. "
+        "Current cash £36,000. Gross margin 75%. Pre-raise OpEx £6,600/month. "
+        "Post-raise payroll includes Founder 1 £3,000/month and hires at M7-M12 £5,000/month. "
+        "Fundraise Month 6, recommended raise £3.5M. No CAPEX planned."
+    )
+
+    assert WorkspaceToolRuntimeOrchestrator._latest_material_financial_model_user_message(
+        [
+            {"role": "user", "content": material_prompt},
+            {"role": "assistant", "content": "I can build that workbook."},
+            {"role": "user", "content": "carry on"},
+        ]
+    ) == material_prompt
+
+
 class _AsyncSessionContext:
     def __init__(self, session):
         self.session = session
@@ -1815,6 +1834,210 @@ async def test_stream_chat_turn_continues_tool_intent_skill_after_empty_direct_t
 
 
 @pytest.mark.asyncio
+async def test_stream_chat_turn_auto_queues_financial_model_when_material_prompt_is_present(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    async def should_not_stream_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        raise AssertionError("material financial model prompts should queue before direct LLM streaming")
+        yield  # pragma: no cover
+
+    material_prompt = (
+        "Start fresh. Do not use Stripe, bank, or connected accounting data. "
+        "Build an editable Stimulir financial model workbook artifact for a 24-month projection in GBP. "
+        "M12 revenue target £31,000/month, M18 revenue target £47,000/month, M24 revenue target £63,000/month. "
+        "Current cash £36,000. Fundraise month 6, raise cases £2M, £3.5M, £5M. "
+        "Starting consulting revenue £14,400/month, starting SaaS revenue £0. Gross margin 75%, SaaS COGS 25%. "
+        "Pre-raise payroll and OpEx: Founder 1 £3,000/month, Ghana FTE £1,600/month, Other OpEx £2,000/month. "
+        "Post-raise payroll: Founder 2 £1,500/month, Ghana FTE £2,500/month, additional hires. "
+        "Revenue scenario logic: Base 80/20 consulting/SaaS, Bull 70/30, Bear 60/40. "
+        "Include sheets for Intro, Settings, Assumptions, Dashboard, Revenue, COGS, Payroll, OpEx, CAPEX, statements, annuals, scenarios, checks."
+    )
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", should_not_stream_direct_llm_events)
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.get_capability_definition",
+        lambda _key: SimpleNamespace(kind="action", ext_app_supported=True),
+    )
+    execute_capability_mock = AsyncMock(return_value=(SimpleNamespace(id=str(uuid4())), {"success": True, "cards": []}))
+    monkeypatch.setattr("app.services.capabilities_gateway.execute_capability", execute_capability_mock)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context={
+            "business_profile_id": str(uuid4()),
+            "latest_user_message": material_prompt,
+            "artifact_required": True,
+            "_active_skill": {
+                "skill_id": "financial_modeling",
+                "skill_name": "Financial Modeling",
+                "output_format": "tool_intents",
+                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
+                "auto_dispatch_on_empty_tool_intent": True,
+                "auto_dispatch_requires_artifact": True,
+            },
+            "_skill_execution_id": str(uuid4()),
+        },
+        messages=[{"role": "user", "content": material_prompt}],
+        system_prompt=None,
+        db=SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock()),
+        current_user={"id": str(uuid4())},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert not any(p.get("type") == "error" for p in payloads)
+    assert any(p.get("type") == "skill_activated" and p.get("skill_id") == "financial_modeling" for p in payloads)
+    assert any(
+        p.get("type") == "tool_call_start"
+        and p.get("tool_name") == "generate_financial_model_workbook"
+        for p in payloads
+    )
+    execute_capability_mock.assert_awaited_once()
+    assert execute_capability_mock.await_args.kwargs["args"] == {"sourcePromptRef": "latest_user_message"}
+
+
+def test_default_tool_intents_for_financial_modeling_requires_material_prompt():
+    context = {
+        "artifact_required": True,
+        "latest_user_message": "Start fresh and ask me how to seed the model.",
+        "_active_skill": {
+            "skill_id": "financial_modeling",
+            "output_format": "tool_intents",
+            "primary_capability": "generate_financial_model_workbook",
+            "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
+            "auto_dispatch_on_empty_tool_intent": True,
+            "auto_dispatch_requires_artifact": True,
+        },
+    }
+
+    assert WorkspaceToolRuntimeOrchestrator._default_tool_intents_for_active_skill(context) == []
+
+
+def test_default_tool_intents_for_financial_modeling_material_prompt_does_not_depend_on_artifact_flag():
+    context = {
+        "artifact_required": False,
+        "latest_user_message": (
+            "Start fresh. Build a 24-month GBP financial model workbook. "
+            "M12 revenue target £31,000/month, M18 revenue target £47,000/month, "
+            "M24 revenue target £63,000/month. Starting consulting revenue £14,400/month. "
+            "Current cash £36,000. Gross margin 75%. Pre-raise OpEx £6,600/month. "
+            "Post-raise payroll includes Founder 1 £3,000/month and hires at M7-M12 £5,000/month. "
+            "Fundraise Month 6, recommended raise £3.5M. CAPEX month 1 £5,000."
+        ),
+        "_active_skill": {
+            "skill_id": "financial_modeling",
+            "output_format": "tool_intents",
+            "primary_capability": "generate_financial_model_workbook",
+            "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
+            "auto_dispatch_on_empty_tool_intent": True,
+            "auto_dispatch_requires_artifact": True,
+        },
+    }
+
+    assert WorkspaceToolRuntimeOrchestrator._default_tool_intents_for_active_skill(context) == [
+        {"tool": "generate_financial_model_workbook", "args": {"sourcePromptRef": "latest_user_message"}}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_cuts_over_financial_modeling_reasoning_only_stall(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    calls = 0
+    monotonic_now = -20.0
+
+    def fake_monotonic() -> float:
+        nonlocal monotonic_now
+        monotonic_now += 20.0
+        return monotonic_now
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {"type": "reasoning_start", "data": {}}
+            yield {"type": "reasoning_delta", "data": {"reasoning": "Building the workbook internally."}}
+            raise AssertionError("reasoning-only stream should cut over before waiting for more events")
+        assert "<tool_intent_turn_continuation>" in prompt
+        yield {
+            "type": "item.delta",
+            "data": {
+                "delta": (
+                    '{"tool_intents":[{"tool":"generate_financial_model_workbook",'
+                    '"args":{"sourcePromptRef":"latest_user_message",'
+                    '"currency":"GBP","timelineMonths":24,'
+                    '"assumptions":{"baseline":"start_fresh","scenarioMix":{"base":"80/20","bull":"70/30","bear":"60/40"},'
+                    '"revenueTargets":{"m12":31000,"m18":47000,"m24":63000},'
+                    '"startingRevenue":{"consulting":14400},"startingCash":36000,"grossMargin":0.75}}}]}'
+                )
+            },
+        }
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator_module.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        orchestrator_module,
+        "_update_skill_execution_outcome_durable",
+        AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.get_capability_definition",
+        lambda _key: SimpleNamespace(kind="action", ext_app_supported=True),
+    )
+    execute_capability_mock = AsyncMock(return_value=(SimpleNamespace(id=str(uuid4())), {"success": True, "cards": []}))
+    monkeypatch.setattr("app.services.capabilities_gateway.execute_capability", execute_capability_mock)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context={
+            "business_profile_id": str(uuid4()),
+            "latest_user_message": (
+                "Start fresh. Build a 24-month GBP financial model. "
+                "M12 revenue target £31,000/month, M18 £47,000/month, M24 £63,000/month. "
+                "Revenue scenario logic: Base 80/20 consulting/SaaS, Bull 70/30, Bear 60/40."
+            ),
+            "artifact_required": True,
+            "_active_skill": {
+                "skill_id": "financial_modeling",
+                "skill_name": "Financial Modeling",
+                "output_format": "tool_intents",
+                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
+                "auto_dispatch_on_empty_tool_intent": False,
+                "auto_dispatch_requires_artifact": True,
+            },
+            "_skill_execution_id": str(uuid4()),
+        },
+        messages=[{"role": "user", "content": "Start fresh with the complete assumptions above."}],
+        system_prompt=None,
+        db=SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock()),
+        current_user={"id": str(uuid4())},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert calls == 2
+    assert not any(p.get("type") == "error" for p in payloads)
+    assert any(
+        p.get("type") == "tool_call_start"
+        and p.get("tool_name") == "generate_financial_model_workbook"
+        for p in payloads
+    )
+    execute_capability_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_stream_chat_turn_continues_after_unfinished_tool_intent_handoff(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
     calls = 0
@@ -1825,7 +2048,12 @@ async def test_stream_chat_turn_continues_after_unfinished_tool_intent_handoff(m
         if calls == 1:
             yield {
                 "type": "item.delta",
-                "data": {"delta": "The user has provided the assumptions. Let me emit the tool intent now."},
+                "data": {
+                    "delta": (
+                        "The user explicitly provided all the key assumptions, "
+                        "so I should include them in the tool_intents."
+                    )
+                },
             }
             yield {"type": "turn.ended", "data": {}}
             return
@@ -1901,14 +2129,192 @@ async def test_stream_chat_turn_continues_after_unfinished_tool_intent_handoff(m
 
 
 @pytest.mark.asyncio
-async def test_stream_chat_turn_does_not_dispatch_financial_modeling_without_model_tool_intent(monkeypatch):
+async def test_stream_chat_turn_recovers_financial_modeling_raw_artifact_draft(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
-
-    direct_llm_called = False
+    calls = 0
 
     async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
-        nonlocal direct_llm_called
-        direct_llm_called = True
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                "type": "item.delta",
+                "data": {
+                    "delta": (
+                        '<antArtifact identifier="finance-model" '
+                        'type="application/vnd.stimulir.workbook+json" '
+                        'title="Stimulir 24-Month Financial Model">'
+                        '{"title":"Stimulir 24-Month Financial Model"}'
+                        "</antArtifact>"
+                    )
+                },
+            }
+            yield {"type": "turn.ended", "data": {}}
+            return
+        assert "<tool_intent_turn_continuation>" in prompt
+        assert "discard that artifact draft" in prompt
+        yield {
+            "type": "item.delta",
+            "data": {
+                "delta": (
+                    '{"tool_intents":[{"tool":"generate_financial_model_workbook",'
+                    '"args":{"sourcePromptRef":"latest_user_message",'
+                    '"currency":"GBP","timelineMonths":24,'
+                    '"assumptions":{"baseline":"start_fresh","scenarioMix":{"base":"80/20","bull":"70/30","bear":"60/40"},'
+                    '"revenueTargets":{"m12":31000,"m18":47000,"m24":63000}}}}]}'
+                )
+            },
+        }
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.get_capability_definition",
+        lambda _key: SimpleNamespace(kind="action", ext_app_supported=True),
+    )
+    execute_capability_mock = AsyncMock(return_value=(SimpleNamespace(id=str(uuid4())), {"success": True, "cards": []}))
+    monkeypatch.setattr("app.services.capabilities_gateway.execute_capability", execute_capability_mock)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context={
+            "business_profile_id": str(uuid4()),
+            "latest_user_message": (
+                "Start fresh. Build a 24-month GBP financial model. "
+                "M12 revenue target £31,000/month, M18 £47,000/month, M24 £63,000/month. "
+                "Revenue scenario logic: Base 80/20 consulting/SaaS, Bull 70/30, Bear 60/40."
+            ),
+            "artifact_required": True,
+            "_active_skill": {
+                "skill_id": "financial_modeling",
+                "skill_name": "Financial Modeling",
+                "output_format": "tool_intents",
+                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
+                "auto_dispatch_on_empty_tool_intent": False,
+                "auto_dispatch_requires_artifact": True,
+            },
+            "_skill_execution_id": str(uuid4()),
+        },
+        messages=[{"role": "user", "content": "Start fresh with the complete assumptions above."}],
+        system_prompt=None,
+        db=SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock()),
+        current_user={"id": str(uuid4())},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert calls == 2
+    assert not any(p.get("type") == "error" for p in payloads)
+    assert not any("started writing a raw workbook" in json.dumps(p) for p in payloads)
+    assert any(
+        p.get("type") == "tool_call_start"
+        and p.get("tool_name") == "generate_financial_model_workbook"
+        for p in payloads
+    )
+    execute_capability_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_cuts_over_financial_modeling_generation_prose(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    calls = 0
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                "type": "item.delta",
+                "data": {
+                    "delta": (
+                        "Building the 24-month financial model with the assumptions you've provided. "
+                        "The workbook will include all 13 sheets with formulas driving the projections."
+                    )
+                },
+            }
+            raise AssertionError("financial model generation prose should cut over before the stream continues")
+        assert "<tool_intent_turn_continuation>" in prompt
+        yield {
+            "type": "item.delta",
+            "data": {
+                "delta": (
+                    '{"tool_intents":[{"tool":"generate_financial_model_workbook",'
+                    '"args":{"sourcePromptRef":"latest_user_message",'
+                    '"currency":"GBP","timelineMonths":24,'
+                    '"assumptions":{"baseline":"start_fresh","scenarioMix":{"base":"80/20","bull":"70/30","bear":"60/40"},'
+                    '"revenueTargets":{"m12":31000,"m18":47000,"m24":63000}}}}]}'
+                )
+            },
+        }
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.get_capability_definition",
+        lambda _key: SimpleNamespace(kind="action", ext_app_supported=True),
+    )
+    execute_capability_mock = AsyncMock(return_value=(SimpleNamespace(id=str(uuid4())), {"success": True, "cards": []}))
+    monkeypatch.setattr("app.services.capabilities_gateway.execute_capability", execute_capability_mock)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context={
+            "business_profile_id": str(uuid4()),
+            "latest_user_message": (
+                "Start fresh. Build a 24-month GBP financial model. "
+                "M12 revenue target £31,000/month, M18 £47,000/month, M24 £63,000/month. "
+                "Revenue scenario logic: Base 80/20 consulting/SaaS, Bull 70/30, Bear 60/40."
+            ),
+            "artifact_required": True,
+            "_active_skill": {
+                "skill_id": "financial_modeling",
+                "skill_name": "Financial Modeling",
+                "output_format": "tool_intents",
+                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
+                "auto_dispatch_on_empty_tool_intent": False,
+                "auto_dispatch_requires_artifact": True,
+            },
+            "_skill_execution_id": str(uuid4()),
+        },
+        messages=[{"role": "user", "content": "Start fresh with the complete assumptions above."}],
+        system_prompt=None,
+        db=SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock()),
+        current_user={"id": str(uuid4())},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert calls == 2
+    assert "Building the 24-month financial model" not in _collect_final_text(payloads)
+    assert any(
+        p.get("type") == "tool_call_start"
+        and p.get("tool_name") == "generate_financial_model_workbook"
+        for p in payloads
+    )
+    execute_capability_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_preserves_financial_modeling_missing_input_question_without_dispatch(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    direct_llm_calls = 0
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        nonlocal direct_llm_calls
+        direct_llm_calls += 1
         yield {"type": "reasoning_start", "data": {}}
         yield {"type": "reasoning_delta", "data": {"reasoning": "Need to ask for scenario assumptions."}}
         yield {"type": "reasoning_done", "data": {}}
@@ -1962,15 +2368,15 @@ async def test_stream_chat_turn_does_not_dispatch_financial_modeling_without_mod
     ):
         payloads.append(_parse_sse_line(line))
 
-    assert not any(p.get("type") == "error" and str(p.get("error_code") or "").endswith("_no_content") for p in payloads)
+    assert not any(p.get("type") == "error" for p in payloads)
+    assert "I still need the bull and bear scenario assumptions" in _collect_final_text(payloads)
     assert not any(
         p.get("type") == "tool_call_start"
         and p.get("tool_name") == "generate_financial_model_workbook"
         for p in payloads
     )
     execute_capability_mock.assert_not_awaited()
-    assert direct_llm_called is True
-    assert "bull and bear scenario assumptions" in _collect_final_text(payloads)
+    assert direct_llm_calls == 1
 
 
 @pytest.mark.asyncio

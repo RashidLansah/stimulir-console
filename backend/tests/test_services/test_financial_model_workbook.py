@@ -10,6 +10,7 @@ from app.services import capabilities_gateway
 from app.services.capabilities_gateway import CapabilityExecutionError, _handle_generate_financial_model_workbook
 from app.services.context_studio_artifacts import WORKBOOK_ARTIFACT_TYPE, artifact_is_valid
 from app.services.financial_model_workbook import build_financial_model_workbook_artifact
+from app.models.capability_invocation import CapabilityInvocation
 
 
 FULL_ASSUMPTION_PROMPT = (
@@ -346,6 +347,45 @@ async def test_generate_financial_model_workbook_accepts_rich_latest_user_messag
     dashboard = next(sheet for sheet in payload["model"]["sheets"] if sheet["id"] == "dashboard")
     assert dashboard["rows"][0]["m12"] == 31_000
     assert dashboard["rows"][0]["m24"] == 63_000
+
+
+@pytest.mark.asyncio
+async def test_generate_financial_model_workbook_persists_resolved_source_prompt_for_queue(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_schedule(**kwargs):
+        captured.update(kwargs)
+        return True
+
+    invocation = CapabilityInvocation(
+        id=uuid4(),
+        capability_key="generate_financial_model_workbook",
+        scope={},
+        args={"sourcePromptRef": "latest_user_message"},
+        status="running",
+        ui_state={},
+        result={},
+    )
+    monkeypatch.setattr(capabilities_gateway, "_schedule_financial_model_workbook_generation", fake_schedule)
+
+    result = await _handle_generate_financial_model_workbook(
+        scope={
+            "monthKey": "2026-04",
+            "latestUserMessage": MIX_ONLY_SCENARIO_PROMPT,
+        },
+        args={
+            "sourcePromptRef": "latest_user_message",
+            "currency": "GBP",
+            "timelineMonths": 24,
+            "assumptions": {"baseline": "start_fresh"},
+        },
+        authorized_scope=SimpleNamespace(profile=SimpleNamespace(name="Stimulir")),
+        invocation=invocation,
+    )
+
+    assert result["cards"][0]["status"] == "in_progress"
+    assert invocation.args["sourcePrompt"] == MIX_ONLY_SCENARIO_PROMPT
+    assert captured["resolved_args"]["sourcePrompt"] == MIX_ONLY_SCENARIO_PROMPT
 
 
 @pytest.mark.asyncio

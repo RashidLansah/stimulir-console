@@ -630,6 +630,9 @@ class Settings(BaseSettings):
     # Abort or fall back when the sandbox keeps emitting internal events
     # without ever producing visible assistant output.
     SANDBOX_CHAT_NO_VISIBLE_OUTPUT_TIMEOUT_SECONDS: int = 45
+    # Cut over artifact-required tool-intent direct LLM turns when they only
+    # stream hidden reasoning and never produce text or a capability signal.
+    TOOL_INTENT_DIRECT_NO_VISIBLE_OUTPUT_TIMEOUT_SECONDS: int = 15
 
     # Engineering Choreo Worker
     ENGINEERING_CHOREO_CONCURRENCY: int = 3

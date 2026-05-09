@@ -11,6 +11,26 @@ const EXTENSION_IDS: string[] = [
   // Format: chrome-extension://<id>
 ];
 
+function buildExtensionSessionPayload(session: Session) {
+  return {
+    access_token: session.access_token,
+    refresh_token: session.refresh_token,
+    expires_at: session.expires_at,
+    expires_in: session.expires_in,
+    token_type: session.token_type,
+    user: {
+      id: session.user.id,
+      email: session.user.email,
+      user_metadata: session.user.user_metadata,
+    }
+  }
+}
+
+function dispatchWindowExtensionEvent(type: string, detail: Record<string, unknown>) {
+  window.dispatchEvent(new CustomEvent(type, { detail }))
+  window.postMessage({ source: 'stimulir-console', type, ...detail }, window.location.origin)
+}
+
 /**
  * Broadcast session to Stimulir Browser Extension
  * This enables seamless SSO between Console and Extension
@@ -19,6 +39,8 @@ const broadcastSessionToExtension = (session: Session | null) => {
   if (!session) return;
 
   try {
+    const sessionPayload = buildExtensionSessionPayload(session)
+
     // Method 1: Try chrome.runtime.sendMessage if extension is installed
     // This requires the extension to have externally_connectable in manifest
     const chromeRuntime = typeof chrome !== 'undefined' ? chrome?.runtime : undefined;
@@ -27,18 +49,7 @@ const broadcastSessionToExtension = (session: Session | null) => {
         try {
           chromeRuntime.sendMessage(extId, {
             type: 'CONSOLE_SESSION_UPDATE',
-            session: {
-              access_token: session.access_token,
-              refresh_token: session.refresh_token,
-              expires_at: session.expires_at,
-              expires_in: session.expires_in,
-              token_type: session.token_type,
-              user: {
-                id: session.user.id,
-                email: session.user.email,
-                user_metadata: session.user.user_metadata,
-              }
-            }
+            session: sessionPayload,
           }, (response) => {
             if (chromeRuntime.lastError) {
               console.log('Extension not responding (may not be installed):', chromeRuntime.lastError);
@@ -52,43 +63,13 @@ const broadcastSessionToExtension = (session: Session | null) => {
       });
     }
 
-    // Method 2: Store in localStorage for extension content script to read
-    localStorage.setItem('stimulir_extension_session', JSON.stringify({
-      type: 'CONSOLE_SESSION_UPDATE',
+    // Method 2: Dispatch page-level events/messages for the content script.
+    dispatchWindowExtensionEvent('stimulir-session-update', {
       timestamp: Date.now(),
-      session: {
-        access_token: session.access_token,
-        refresh_token: session.refresh_token,
-        expires_at: session.expires_at,
-        expires_in: session.expires_in,
-        token_type: session.token_type,
-        user: {
-          id: session.user.id,
-          email: session.user.email,
-          user_metadata: session.user.user_metadata,
-        }
-      }
-    }));
+      session: sessionPayload,
+    })
 
-    // Method 3: Dispatch custom event for content script
-    window.dispatchEvent(new CustomEvent('stimulir-session-update', {
-      detail: {
-        session: {
-          access_token: session.access_token,
-          refresh_token: session.refresh_token,
-          expires_at: session.expires_at,
-          expires_in: session.expires_in,
-          token_type: session.token_type,
-          user: {
-            id: session.user.id,
-            email: session.user.email,
-            user_metadata: session.user.user_metadata,
-          }
-        }
-      }
-    }));
-
-    console.log('Session broadcast to extension via localStorage and event');
+    console.log('Session broadcast to extension via runtime message and page event');
   } catch (error) {
     console.error('Failed to broadcast session to extension:', error);
   }
@@ -120,13 +101,8 @@ const broadcastLogoutToExtension = () => {
       });
     }
 
-    // Method 2: Clear localStorage
-    localStorage.removeItem('stimulir_extension_session');
-
-    // Method 3: Dispatch logout event for content script
-    window.dispatchEvent(new CustomEvent('stimulir-session-logout', {
-      detail: { timestamp: Date.now() }
-    }));
+    // Method 2: Dispatch logout event/message for the content script.
+    dispatchWindowExtensionEvent('stimulir-session-logout', { timestamp: Date.now() })
 
     console.log('Logout broadcast to extension');
   } catch (error) {

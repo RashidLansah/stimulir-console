@@ -301,6 +301,89 @@ async def _upload_growth_recordings(
         return {"video_url": None, "trace_url": None}
 
 
+async def growth_browser_extract(
+    url: str,
+    *,
+    max_chars: int = 3000,
+    timeout_seconds: float = 30.0,
+    service_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Deterministic page extraction via the docker browser-service /extract
+    endpoint. NO LLM call, NO Agent loop — one Chromium render → DOM extract.
+
+    Use this for cheap, reliable homepage scraping (multi-candidate research,
+    Step 1 self-research sitemap walks, etc.). Use `execute_growth_browser_task`
+    when you actually need autonomous navigation through auth-walls or
+    multi-page flows.
+
+    Returns the same shape as the upstream `extract_page_browser_use.py` script
+    so callers can swap freely between standalone CLI and this in-cluster
+    endpoint:
+        {url, fetch_ok, title, meta_description, og_title, og_description,
+         headings: [...], body_chars, body}
+
+    On any failure (service unreachable, timeout, 5xx) returns FETCH_OK false
+    + empty fields rather than raising — matching the standalone adapter.
+    """
+    base_url = (service_url or settings.GROWTH_BROWSER_SERVICE_URL or "").rstrip("/")
+    if not base_url:
+        logger.warning("growth_browser_extract: GROWTH_BROWSER_SERVICE_URL not configured")
+        return _empty_extract_result(url)
+
+    endpoint = f"{base_url}/extract"
+    payload = {
+        "url": url,
+        "max_chars": max_chars,
+        "timeout_seconds": timeout_seconds,
+    }
+
+    try:
+        # httpx timeout is independent of the in-browser navigation timeout.
+        # Pad it so the server has a chance to respond cleanly.
+        async with httpx.AsyncClient(timeout=timeout_seconds + 15.0) as client:
+            response = await client.post(endpoint, json=payload)
+            response.raise_for_status()
+            data = response.json()
+    except httpx.HTTPStatusError as exc:
+        logger.warning(
+            "growth_browser_extract HTTP %s for %s: %s",
+            exc.response.status_code,
+            url,
+            (exc.response.text or "")[:200],
+        )
+        return _empty_extract_result(url)
+    except Exception as exc:
+        logger.warning("growth_browser_extract failed for %s: %s", url, exc)
+        return _empty_extract_result(url)
+
+    # Defensive: ensure all fields present even if server returned partial data.
+    return {
+        "url": data.get("url") or url,
+        "fetch_ok": bool(data.get("fetch_ok", False)),
+        "title": data.get("title") or "",
+        "meta_description": data.get("meta_description") or "",
+        "og_title": data.get("og_title") or "",
+        "og_description": data.get("og_description") or "",
+        "headings": data.get("headings") or [],
+        "body_chars": int(data.get("body_chars", 0) or 0),
+        "body": data.get("body") or "",
+    }
+
+
+def _empty_extract_result(url: str) -> Dict[str, Any]:
+    return {
+        "url": url,
+        "fetch_ok": False,
+        "title": "",
+        "meta_description": "",
+        "og_title": "",
+        "og_description": "",
+        "headings": [],
+        "body_chars": 0,
+        "body": "",
+    }
+
+
 def parse_browser_result(result: Dict[str, Any]) -> Dict[str, Any]:
     """Parse the browser task result and extract JSON data."""
     if "error" in result:

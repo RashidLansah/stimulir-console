@@ -50,7 +50,7 @@
   "primary_capability_args": {
     "sourcePromptRef": "latest_user_message"
   },
-  "auto_dispatch_on_empty_tool_intent": false,
+  "auto_dispatch_on_empty_tool_intent": true,
   "auto_dispatch_requires_artifact": true,
   "requires_data": [
     "workspace_tasks",

@@ -95,7 +95,7 @@ def test_growth_worker_runtime_card_promotes_completed_company_research_to_artif
         platform="signal",
         prompt_name="growth_research",
         config={
-            "skill_id": "company_research",
+            "skill_id": "research_company",
             "query": "AI finance operations companies",
         },
         result={
@@ -112,9 +112,9 @@ def test_growth_worker_runtime_card_promotes_completed_company_research_to_artif
     artifact = SimpleNamespace(
         id=artifact_id,
         name="AI finance operations companies - Research",
-        artifact_type="company_research",
+        artifact_type="research_company",
         content={
-            "skill_id": "company_research",
+            "skill_id": "research_company",
             "query": "AI finance operations companies",
             "summary": "Researched 1 company.",
             "row_count": 1,
@@ -139,7 +139,7 @@ def test_growth_worker_runtime_card_promotes_completed_company_research_to_artif
     assert card["status"] == "complete"
     assert card["subtitle"] == "Signal · Research"
     assert card["payload"]["artifactId"] == str(artifact_id)
-    assert card["payload"]["artifactType"] == "company_research"
+    assert card["payload"]["artifactType"] == "research_company"
     assert card["payload"]["rowCount"] == 1
     assert card["payload"]["gridArtifact"]["type"] == "application/vnd.stimulir.grid+json"
     assert card["payload"]["gridArtifact"]["identifier"] == f"growth-company-research-grid-{task_id}"
@@ -157,7 +157,7 @@ def test_growth_worker_runtime_card_exposes_pending_company_research_artifacts()
         platform="signal",
         prompt_name="growth_research",
         config={
-            "skill_id": "company_research",
+            "skill_id": "research_company",
             "query": "AI finance operations companies",
             "artifact_name": "AI Finance Research",
         },
@@ -286,7 +286,7 @@ def test_content_chain_worker_uses_longer_task_timeout():
 def test_company_research_worker_uses_longer_task_timeout():
     task = SimpleNamespace(
         task_type=GrowthTaskType.COMPANY_RESEARCH.value,
-        config={"skill_id": "company_research"},
+        config={"skill_id": "research_company"},
     )
 
     assert GrowthWorkerExecutor._task_running_timeout_seconds(task) == COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS
@@ -299,7 +299,7 @@ async def test_stale_company_research_task_is_marked_failed_on_card_poll():
     task = SimpleNamespace(
         id=uuid4(),
         task_type=GrowthTaskType.COMPANY_RESEARCH.value,
-        config={"skill_id": "company_research"},
+        config={"skill_id": "research_company"},
         status=GrowthTaskStatus.RUNNING.value,
         started_at=now - timedelta(seconds=COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS + 1),
         leased_at=now - timedelta(seconds=COMPANY_RESEARCH_RUNNING_TIMEOUT_SECONDS + 1),

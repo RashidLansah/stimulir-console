@@ -2,51 +2,42 @@
 
 ## Purpose
 
-Help the user build an editable financial model workbook from explicit user-provided assumptions or connected finance data.
+Build editable financial model workbook artifacts from either connected finance data or explicit user-provided assumptions.
 
-This skill is LLM-driven. Do not use fixed finance assumptions, placeholder values, example numbers, or canned scenario economics.
-
----
-
-## CRITICAL: Output Format Rules
-
-**You must output EITHER:**
-1. A valid `tool_intents` JSON object (when enough assumptions are present)
-2. ONE concise question (when assumptions are missing)
-
-**You must NEVER:**
-- Write explanatory text before or after the JSON
-- Describe what you are about to do
-- Ask "is this enough information?" — either emit the JSON or ask the next question
-- Output markdown, prose, or any other format
+This skill is LLM-driven. Do not use fixed assumptions, canned scenarios, example numbers, placeholder economics, or prefilled company facts. Every value in a workbook intent must come from the current conversation, connected-data context, or a clearly stated user preference.
 
 ---
 
-## When To Activate
+## CRITICAL: OUTPUT FORMAT — READ THIS SECTION FIRST
 
-Activate when the user asks for a financial model, forecast, projection, pro forma, scenario model, budget, headcount model, unit economics model, or model workbook.
+**Your response must be EXACTLY ONE of these two things:**
+
+1. **Raw JSON object** — if user provides complete assumptions (no code fences, no markdown)
+2. **One question** — if user explicitly asks you to ask first, or is missing material assumptions
+
+**DO NOT do anything else. Do not add any text, explanations, or prose. Just output the JSON or the question.**
 
 ---
 
-## Decision Tree
+## When To Emit JSON Immediately
 
-### STEP 1: Check if user provided assumptions
+The user has provided COMPLETE assumptions when they give you ALL of:
+- Timeline (e.g., 24 months)
+- Currency (e.g., GBP)
+- Revenue targets (at least M12, M18, M24 or final target)
+- Starting revenue values
+- Cost structure (payroll + opex)
+- Cash position
+- Fundraise details (timing, amounts)
+- Sheet list
 
-Look for these in the user's message:
-- Timeline (e.g., 24 months, 3 years)
-- Currency (e.g., GBP, USD, EUR)
-- Revenue figures (current, targets, projections)
-- Cost figures (payroll, OpEx, COGS, CAPEX)
-- Fundraising details (amount, timing)
-- Current cash position
-- Scenario logic
+**If the user gives you all of the above → Emit JSON NOW. Do not ask questions. Do not write anything else. Just output the JSON.**
 
-**If assumptions are sufficient** → Go to STEP 2
-**If assumptions are missing** → Go to STEP 3
+---
 
-### STEP 2: Emit tool_intent JSON
+## JSON Template — Copy This Structure
 
-When the user has provided enough material assumptions, output ONLY this JSON:
+Output ONLY a raw JSON object. No markdown, no code fences, no text before or after.
 
 ```json
 {
@@ -55,92 +46,134 @@ When the user has provided enough material assumptions, output ONLY this JSON:
       "tool": "generate_financial_model_workbook",
       "args": {
         "sourcePromptRef": "latest_user_message",
-        "title": "24-Month GBP Financial Model",
+        "title": "DESCRIPTIVE TITLE FROM USER REQUEST",
         "currency": "GBP",
         "timelineMonths": 24,
         "assumptions": {
-          "baseline": "start_fresh"
-        }
+          "fiscalYearStart": "January",
+          "scenarios": ["Base", "Bull", "Bear"],
+          "startingCash": 36000,
+          "revenue": {
+            "startingConsultingRevenue": 14400,
+            "startingSaaSRevenue": 0,
+            "m12Target": 31000,
+            "m18Target": 47000,
+            "m24Target": 63000,
+            "consultingSaaSMix": {
+              "Base": {"consulting": 0.8, "saas": 0.2},
+              "Bull": {"consulting": 0.7, "saas": 0.3},
+              "Bear": {"consulting": 0.9, "saas": 0.1}
+            }
+          },
+          "grossMargin": 0.75,
+          "saasInfrastructureCOGS": 0.25,
+          "fundraise": {
+            "timingMonth": 6,
+            "postRaiseStartMonth": 7,
+            "cases": [2000000, 3500000, 5000000],
+            "recommendedCase": 3500000
+          },
+          "payroll": {
+            "preRaise": {
+              "founder1": 3000,
+              "founder2": 0,
+              "ghanaFTE": 1600,
+              "other": 2000,
+              "total": 6600
+            },
+            "postRaise": {
+              "founder1": 3000,
+              "founder2": 1500,
+              "ghanaFTE": 2500,
+              "additionalHires": {
+                "m7_m12": 5000,
+                "m13_m18": 8000,
+                "m19_m24": 12000
+              }
+            }
+          },
+          "opex": {
+            "preRaise": {
+              "marketing": 0,
+              "softwareTools": 0,
+              "legalCompliance": 0,
+              "officeAdmin": 0
+            },
+            "postRaise": {
+              "marketing": 1000,
+              "softwareTools": 500,
+              "legalCompliance": 500,
+              "officeAdmin": 500,
+              "scaleToM12": 20000,
+              "scaleToM24": 30000
+            }
+          }
+        },
+        "sheets": [
+          "Intro / Executive Summary",
+          "Settings",
+          "Assumptions",
+          "Dashboard",
+          "Revenue by Scenario",
+          "COGS / Gross Margin",
+          "Payroll",
+          "Operating Expenses",
+          "CAPEX",
+          "Monthly Financial Statements",
+          "Annual Rollups",
+          "Scenario Comparison",
+          "Checks / Outstanding Items"
+        ]
       }
     }
   ]
 }
 ```
 
-**Then populate the assumptions object with actual values from the user:**
-
-Extract and include:
-- `revenue.starting` or `revenue.targets`
-- `costs.payroll` or `costs.opex`
-- `costs.cogs` or `margins`
-- `fundraising.amount`, `fundraising.timing`
-- `cash.starting`
-- `scenarios` (Base/Bull/Bear logic if provided)
-
-**Do not include fields you do not have values for.**
-
-### STEP 3: Ask ONE concise question
-
-When material assumptions are missing, ask ONE specific question to get the next critical input.
-
-Do not ask multiple questions. Do not list what's missing. Ask for ONE thing.
-
-Examples:
-- "What is your current monthly revenue run rate?"
-- "What timeline do you want to project — 12, 24, or 36 months?"
-- "What is your current cash position?"
+**Use this exact structure. Fill in values from the user's message. Do not add extra fields. Do not omit required fields.**
 
 ---
 
-## Explicit Handling of Common Patterns
+## Quick Decision Guide
 
-### Pattern: User says "start fresh" or "ask me for assumptions"
-- **This means the user wants to provide assumptions but hasn't yet**
-- Ask ONE question to begin collecting assumptions
-- Do NOT emit tool_intent yet
+```
+Does the user message contain ALL of these?
+  - Timeline
+  - Currency
+  - Revenue targets (M12, M18, M24 or final)
+  - Starting revenue
+  - Cost structure
+  - Cash position
+  - Fundraise details
+  - Sheet list
 
-### Pattern: User provides extensive assumptions (like Failure 3, 4, 7)
-- **The user has provided enough information**
-- Emit the tool_intent JSON immediately with all extracted values
-- Do NOT ask follow-up questions
+  YES → Output the JSON above with those values. NOTHING ELSE.
 
-### Pattern: User asks for model structure/sheets but no assumptions
-- Ask ONE question about the missing assumptions
-- Do NOT ask about sheet structure — that's handled by the tool
-
-### Pattern: User says "Ask how to seed the model"
-- This is asking whether to use connected data or start fresh
-- Ask: "Should I build this from scratch with your assumptions, or connect to your existing finance data?"
-
----
-
-## Output Contract
-
-This skill uses `tool_intents`. Do not write a workbook directly in chat and do not emit raw `<antArtifact>` workbook JSON.
-
-The first intent must call `generate_financial_model_workbook`.
-
-Required top-level args:
-- `sourcePromptRef`: must be `"latest_user_message"`
-- `title`: inferred from the user's requested business/model subject
-- `currency`: explicitly provided or clearly implied currency
-- `timelineMonths`: explicitly provided or clearly implied projection length
-- `assumptions.baseline`: `"start_fresh"` or `"use_existing_baseline"`
-
-The `assumptions` object must contain actual extracted values from the user's message or tool-returned data. Include only what you have. Do not invent values.
-
-Do not treat learned preferences as current financial facts. Current user-provided assumptions and current tool-returned data always override adaptive preferences.
+  NO → Does the user explicitly say "ask first" or "ask how to seed"?
+    YES → Ask ONE question about how to seed the model.
+    NO → Ask ONE question for the missing material assumption.
+```
 
 ---
 
-## Final Check
+## Never Do These
 
-Before outputting, verify:
+- ❌ Do NOT output raw HTML, raw workbook JSON, or artifact markup
+- ❌ Do NOT write "I will now generate" or any prose
+- ❌ Do NOT use code fences around the JSON
+- ❌ Do NOT add markdown formatting to the JSON
+- ❌ Do NOT output anything before or after the JSON
+- ❌ Do NOT use placeholder values from this file — use values from the user's message
+- ❌ Do NOT emit a workbook intent when the user is only asking how the flow works
+- ❌ Do NOT ask for assumptions already present in the latest user message
+- ❌ Do NOT ask questions when the user has provided sufficient data
 
-1. **If you have enough assumptions** → Output valid JSON with `tool_intents` array
-2. **If you need one more thing** → Output ONE question
-3. **Never** explain, describe, or preface your output
+---
 
-Output only one of:
-- a valid `tool_intents` JSON object
-- one concise question
+## If User Asks You To Ask First
+
+When the user explicitly says "ask how to seed" or "ask before generating", ask ONE concise question:
+
+**"Should I seed this model using connected finance data (Stripe, bank accounts, accounting), or start fresh with user-provided assumptions?"**
+
+Wait for their answer, then emit the JSON.

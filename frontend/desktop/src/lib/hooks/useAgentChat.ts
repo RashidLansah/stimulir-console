@@ -25,17 +25,20 @@ import type {
 } from '../types/agent-chat';
 import { parseSessionSummaryResponse } from '../agent-chat/session-summary';
 import { stripArtifactMarkupFromText } from '../artifacts/parser';
-import type { ContextPack } from '../agent-chat/context-pack';
 import { hydrateMessageTranscript } from '../agent-chat/transcript-parts';
 import { GRID_ARTIFACT_MIME } from '../types/grid-artifacts';
 import { emitLocalChatHistoryChanged } from '../agent-chat/history';
 
-// Local storage keys for chat history
+// Durable draft index lives in localStorage; larger per-session UI caches are transient.
 const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
 const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
 const EXT_APP_CARDS_KEY = 'stimulir_ext_app_cards';
 const PENDING_ACTIONS_KEY = 'stimulir_pending_actions';
 const FINANCE_ARTIFACT_TYPE = 'application/vnd.stimulir.finance+json' as const;
+const MAX_STORED_SESSION_SUMMARIES = 100;
+const MAX_SESSION_SUMMARY_LENGTH = 280;
+const MAX_SESSION_TITLE_LENGTH = 120;
+const MAX_TOOLS_INTENDED = 12;
 
 interface StoredSession {
   id: string;
@@ -57,9 +60,128 @@ interface StoredSession {
     businessProfileName?: string;
     businessIndustry?: string;
     toolsIntended?: string[];
-    contextPack?: ContextPack;
     platformModelMode?: PlatformModelMode;
   };
+}
+
+type StoredSessionMetadata = NonNullable<StoredSession['metadata']>;
+
+function clipStoredText(value: unknown, limit: number): string | undefined {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return undefined;
+  return trimmed.length <= limit ? trimmed : `${trimmed.slice(0, Math.max(1, limit - 1)).trimEnd()}…`;
+}
+
+function sanitizeStoredSession(input: unknown): StoredSession | null {
+  const raw = input && typeof input === 'object' ? input as Record<string, any> : null;
+  const id = String(raw?.id || '').trim();
+  if (!id) return null;
+
+  const metadata = raw?.metadata && typeof raw.metadata === 'object'
+    ? raw.metadata as Record<string, any>
+    : null;
+  const toolsIntended = Array.isArray(metadata?.toolsIntended)
+    ? metadata.toolsIntended.map((item) => clipStoredText(item, 40)).filter(Boolean).slice(0, MAX_TOOLS_INTENDED) as string[]
+    : undefined;
+
+  const sanitizedMetadata: StoredSessionMetadata = {
+    domain: clipStoredText(metadata?.domain, 40),
+    threadType: clipStoredText(metadata?.threadType, 40) as StoredSessionMetadata['threadType'],
+    operationType: clipStoredText(metadata?.operationType, 60),
+    modeContext: clipStoredText(metadata?.modeContext, 20) as StoredSessionMetadata['modeContext'],
+    monthKey: clipStoredText(metadata?.monthKey, 20),
+    taskCount: typeof metadata?.taskCount === 'number' && Number.isFinite(metadata.taskCount) ? metadata.taskCount : undefined,
+    summary: clipStoredText(metadata?.summary, MAX_SESSION_SUMMARY_LENGTH),
+    topicId: clipStoredText(metadata?.topicId, 120),
+    businessProfileId: clipStoredText(metadata?.businessProfileId, 120),
+    businessProfileName: clipStoredText(metadata?.businessProfileName, 120),
+    businessIndustry: clipStoredText(metadata?.businessIndustry, 80),
+    toolsIntended: toolsIntended && toolsIntended.length > 0 ? toolsIntended : undefined,
+    platformModelMode: clipStoredText(metadata?.platformModelMode, 40) as PlatformModelMode | undefined,
+  };
+
+  const cleanedMetadata = Object.fromEntries(
+    Object.entries(sanitizedMetadata).filter(([, value]) => typeof value !== 'undefined')
+  ) as StoredSessionMetadata;
+
+  return {
+    id,
+    mode: (clipStoredText(raw?.mode, 40) || 'chat') as AgentMode,
+    title: clipStoredText(raw?.title, MAX_SESSION_TITLE_LENGTH) || 'New conversation',
+    createdAt: clipStoredText(raw?.createdAt, 80) || new Date(0).toISOString(),
+    updatedAt: clipStoredText(raw?.updatedAt, 80) || clipStoredText(raw?.createdAt, 80) || new Date(0).toISOString(),
+    messageCount: typeof raw?.messageCount === 'number' && Number.isFinite(raw.messageCount) ? raw.messageCount : 0,
+    metadata: Object.keys(cleanedMetadata || {}).length > 0 ? cleanedMetadata : undefined,
+  };
+}
+
+function compactStoredSessions(input: unknown[]): StoredSession[] {
+  const deduped = new Map<string, StoredSession>();
+  for (const candidate of input || []) {
+    const sanitized = sanitizeStoredSession(candidate);
+    if (!sanitized) continue;
+    const existing = deduped.get(sanitized.id);
+    if (!existing || new Date(sanitized.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
+      deduped.set(sanitized.id, sanitized);
+    }
+  }
+
+  return [...deduped.values()]
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+    .slice(0, MAX_STORED_SESSION_SUMMARIES);
+}
+
+function getSessionStorage(): Storage | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+function readTransientStorageItem(key: string): string | null {
+  const transientStorage = getSessionStorage();
+  const transientValue = transientStorage?.getItem(key) ?? null;
+  if (transientValue !== null) return transientValue;
+
+  try {
+    const legacyValue = localStorage.getItem(key);
+    if (legacyValue !== null && transientStorage) {
+      transientStorage.setItem(key, legacyValue);
+      localStorage.removeItem(key);
+    }
+    return legacyValue;
+  } catch {
+    return null;
+  }
+}
+
+function writeTransientStorageItem(key: string, value: string): boolean {
+  const transientStorage = getSessionStorage();
+  if (!transientStorage) return false;
+
+  try {
+    transientStorage.setItem(key, value);
+    localStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function removeTransientStorageItem(key: string): void {
+  try {
+    getSessionStorage()?.removeItem(key);
+  } catch {
+    // noop
+  }
+
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // noop
+  }
 }
 
 function createSimpleSessionKey(): string {
@@ -485,13 +607,34 @@ function describeAnalysisToolError(name: string, error?: string): string {
 
 // Helper to get sessions from local storage
 function getStoredSessions(): StoredSession[] {
-  return parseStoredArray<StoredSession>(localStorage.getItem(CHAT_SESSIONS_KEY));
+  const raw = parseStoredArray<unknown>(localStorage.getItem(CHAT_SESSIONS_KEY));
+  const compacted = compactStoredSessions(raw);
+  try {
+    const nextSerialized = JSON.stringify(compacted);
+    if (localStorage.getItem(CHAT_SESSIONS_KEY) !== nextSerialized) {
+      localStorage.setItem(CHAT_SESSIONS_KEY, nextSerialized);
+    }
+  } catch {
+    // noop
+  }
+  return compacted;
 }
 
 // Helper to save sessions to local storage
 function saveStoredSessions(sessions: StoredSession[]): boolean {
+  let compacted = compactStoredSessions(sessions as unknown[]);
   try {
-    localStorage.setItem(CHAT_SESSIONS_KEY, JSON.stringify(sessions));
+    while (compacted.length > 0) {
+      try {
+        localStorage.setItem(CHAT_SESSIONS_KEY, JSON.stringify(compacted));
+        emitLocalChatHistoryChanged();
+        return true;
+      } catch (error) {
+        if (compacted.length <= 10) throw error;
+        compacted = compacted.slice(0, Math.max(10, Math.floor(compacted.length / 2)));
+      }
+    }
+    localStorage.removeItem(CHAT_SESSIONS_KEY);
     emitLocalChatHistoryChanged();
     return true;
   } catch (error) {
@@ -502,15 +645,14 @@ function saveStoredSessions(sessions: StoredSession[]): boolean {
 
 // Helper to get messages for a session
 function getStoredMessages(sessionId: string): ChatMessage[] {
-  const messages = parseStoredArray<ChatMessage>(localStorage.getItem(`${CHAT_MESSAGES_KEY}_${sessionId}`));
+  const messages = parseStoredArray<ChatMessage>(readTransientStorageItem(`${CHAT_MESSAGES_KEY}_${sessionId}`));
   return messages.map((message) => hydrateMessageTranscript(message));
 }
 
 // Helper to save messages for a session
 function saveStoredMessages(sessionId: string, messages: ChatMessage[]): boolean {
   try {
-    localStorage.setItem(`${CHAT_MESSAGES_KEY}_${sessionId}`, JSON.stringify(messages));
-    return true;
+    return writeTransientStorageItem(`${CHAT_MESSAGES_KEY}_${sessionId}`, JSON.stringify(messages));
   } catch (error) {
     console.error('[useAgentChat] Failed to persist messages', { sessionId, error });
     return false;
@@ -519,21 +661,21 @@ function saveStoredMessages(sessionId: string, messages: ChatMessage[]): boolean
 
 // Helper to delete messages for a session
 function deleteStoredMessages(sessionId: string) {
-  localStorage.removeItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
+  removeTransientStorageItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
 }
 
 // Helper to get ext-app cards for a session
 function getStoredExtAppCards(sessionId: string): RuntimeExtAppCard[] {
-  return parseStoredArray<RuntimeExtAppCard>(localStorage.getItem(`${EXT_APP_CARDS_KEY}_${sessionId}`));
+  return parseStoredArray<RuntimeExtAppCard>(readTransientStorageItem(`${EXT_APP_CARDS_KEY}_${sessionId}`));
 }
 
 // Helper to save ext-app cards for a session
 function saveStoredExtAppCards(sessionId: string, cards: RuntimeExtAppCard[]): void {
   try {
     if (cards.length === 0) {
-      localStorage.removeItem(`${EXT_APP_CARDS_KEY}_${sessionId}`);
+      removeTransientStorageItem(`${EXT_APP_CARDS_KEY}_${sessionId}`);
     } else {
-      localStorage.setItem(`${EXT_APP_CARDS_KEY}_${sessionId}`, JSON.stringify(cards));
+      writeTransientStorageItem(`${EXT_APP_CARDS_KEY}_${sessionId}`, JSON.stringify(cards));
     }
   } catch {
     // noop
@@ -572,7 +714,7 @@ function syncStoredSessionPlatformModelMode(
 
 // Helper to delete ext-app cards for a session
 function deleteStoredExtAppCards(sessionId: string) {
-  localStorage.removeItem(`${EXT_APP_CARDS_KEY}_${sessionId}`);
+  removeTransientStorageItem(`${EXT_APP_CARDS_KEY}_${sessionId}`);
 }
 
 export function extractExtAppCardsFromMessages(
@@ -731,16 +873,16 @@ export function extractExtAppCardsFromSessionRecords(
 
 // Helper to get pending actions for a session
 function getStoredPendingActions(sessionId: string): ActionProposal[] {
-  return parseStoredArray<ActionProposal>(localStorage.getItem(`${PENDING_ACTIONS_KEY}_${sessionId}`));
+  return parseStoredArray<ActionProposal>(readTransientStorageItem(`${PENDING_ACTIONS_KEY}_${sessionId}`));
 }
 
 // Helper to save pending actions for a session
 function saveStoredPendingActions(sessionId: string, actions: ActionProposal[]): void {
   try {
     if (actions.length === 0) {
-      localStorage.removeItem(`${PENDING_ACTIONS_KEY}_${sessionId}`);
+      removeTransientStorageItem(`${PENDING_ACTIONS_KEY}_${sessionId}`);
     } else {
-      localStorage.setItem(`${PENDING_ACTIONS_KEY}_${sessionId}`, JSON.stringify(actions));
+      writeTransientStorageItem(`${PENDING_ACTIONS_KEY}_${sessionId}`, JSON.stringify(actions));
     }
   } catch {
     // noop
@@ -749,7 +891,7 @@ function saveStoredPendingActions(sessionId: string, actions: ActionProposal[]):
 
 // Helper to delete pending actions for a session
 function deleteStoredPendingActions(sessionId: string) {
-  localStorage.removeItem(`${PENDING_ACTIONS_KEY}_${sessionId}`);
+  removeTransientStorageItem(`${PENDING_ACTIONS_KEY}_${sessionId}`);
 }
 
 function sanitizeSessionTitle(title: string): string {
@@ -1265,7 +1407,7 @@ function generateSessionTitleFallback(messages: ChatMessage[]): string {
   return 'New conversation';
 }
 
-// Save conversation to localStorage
+  // Save the lightweight local draft index plus transient in-tab transcript cache.
 function saveConversationToStorage(
   sessionId: string,
   messages: ChatMessage[],
@@ -1911,7 +2053,6 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           businessProfileName: resolvedContext?.metadata?.businessProfileName,
           businessIndustry: resolvedContext?.metadata?.businessIndustry,
           toolsIntended: Array.isArray(resolvedContext?.metadata?.toolsIntended) ? resolvedContext?.metadata?.toolsIntended : undefined,
-          contextPack: resolvedContext?.metadata?.contextPack as ContextPack | undefined,
           platformModelMode: resolvedContext?.metadata?.platformModelMode as PlatformModelMode | undefined,
         },
       });
@@ -4285,8 +4426,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
   // List sessions
   const listSessions = useCallback(async (): Promise<ChatSessionSummary[]> => {
-    // In simple mode, use the persisted chat session index first and merge any
-    // unsent local drafts as a fallback.
+    // In simple mode, backend chat history is authoritative. Keep only local
+    // draft summaries for unsent/new sessions that have not persisted yet.
     if (useSimpleMode) {
       const stored = getStoredSessions();
       try {
@@ -4340,8 +4481,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
   // Delete session
   const deleteSession = useCallback(async (sessionId: string): Promise<void> => {
-    // In simple mode, persisted chat state lives in Postgres but we still keep
-    // a local cache for resume and offline fallback.
+    // In simple mode, persisted chat state lives in Postgres. Only lightweight
+    // draft metadata and transient in-tab caches remain client-side.
     if (useSimpleMode) {
       try {
         await chatSessionsApi.delete(sessionId);

@@ -388,19 +388,8 @@ export function ContextStudio({ opsWorkspace, opsDomain: legacyOpsDomain, defaul
   const [frozenContext, setFrozenContext] = useState<ContextPack | null>(() => {
     if (threadType === 'setup') return null;
     if (freshToken) return null;
-    // When resuming a session via ?session=, restore contextPack from session metadata
     if (sessionRef) {
-      try {
-        const sessions = getStoredChatSessions();
-        const match = sessions.find((s: any) => s.id === sessionRef);
-        const pack = match?.metadata?.contextPack as ContextPack | undefined;
-        if (pack && Array.isArray(pack.tasks) && pack.tasks.length > 0) {
-          return pack;
-        }
-      } catch {
-        // noop
-      }
-      return null;
+      return contextPersistKey ? parseStoredContextPack(localStorage.getItem(contextPersistKey)) : null;
     }
     if (!ctxRef) {
       return contextPersistKey ? parseStoredContextPack(localStorage.getItem(contextPersistKey)) : null;
@@ -429,21 +418,11 @@ export function ContextStudio({ opsWorkspace, opsDomain: legacyOpsDomain, defaul
     setFrozenContext(parseStoredContextPack(localStorage.getItem(contextPersistKey)));
   }, [contextPersistKey, ctxRef, freshToken, sessionRef, threadType]);
 
-  // Restore frozenContext from stored session's contextPack when resuming via ?session=
   useEffect(() => {
     if (threadType === 'setup') return;
-    if (!sessionRef) return;
-    try {
-      const sessions = getStoredChatSessions();
-      const match = sessions.find((s) => s.id === sessionRef);
-      const pack = match?.metadata?.contextPack as ContextPack | undefined;
-      if (pack && Array.isArray(pack.tasks) && pack.tasks.length > 0) {
-        setFrozenContext(pack);
-      }
-    } catch {
-      // noop
-    }
-  }, [sessionRef, threadType]);
+    if (!sessionRef || !contextPersistKey) return;
+    setFrozenContext(parseStoredContextPack(localStorage.getItem(contextPersistKey)));
+  }, [contextPersistKey, sessionRef, threadType]);
 
   useEffect(() => {
     if (threadType === 'setup' || !contextPersistKey) return;
@@ -493,15 +472,7 @@ export function ContextStudio({ opsWorkspace, opsDomain: legacyOpsDomain, defaul
         if (typeof candidate?.metadata?.contextKey === 'string' && candidate.metadata.contextKey) {
           return candidate.metadata.contextKey;
         }
-        const pack = candidate?.metadata?.contextPack;
-        if (!pack || !Array.isArray(pack.tasks)) return '';
-        return computeContextKey({
-          domain: pack.domain || candidate?.metadata?.domain || sessionDomainTag,
-          taskId: candidate?.metadata?.topicId || sessionTopicId,
-          monthKey: pack.monthKey || candidate?.metadata?.monthKey || monthKey,
-          pinnedTaskIds: pack.tasks.map((task: any) => task?.id).filter(Boolean),
-          seed: pack.seed,
-        });
+        return '';
       };
 
       const matches = sessions
@@ -543,7 +514,6 @@ export function ContextStudio({ opsWorkspace, opsDomain: legacyOpsDomain, defaul
                 seed: pack.seed,
               })
             : undefined,
-          contextPack: pack || undefined,
           taskCount: pack ? pack.tasks.length : 0,
         },
         updatedAt: new Date().toISOString(),
@@ -1140,7 +1110,6 @@ export function ContextStudio({ opsWorkspace, opsDomain: legacyOpsDomain, defaul
                     taskTypes: opsHeaderFilters.type,
                   },
             toolsIntended,
-            contextPack: frozenContext || undefined,
           },
           autoResume: false,
           pinnedAttachments,

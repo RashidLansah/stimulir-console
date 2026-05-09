@@ -216,7 +216,7 @@ def test_company_research_skill_is_registered_for_growth_ops():
     skill_loader.reload_skills()
     skills = {row["id"]: row for row in skill_loader.list_skills()}
 
-    skill = skills.get("company_research")
+    skill = skills.get("research_company")
 
     assert skill is not None
     assert skill["domain"] == "growth_ops"
@@ -249,4 +249,4 @@ async def test_match_skill_routes_company_research_requests_to_research_worker()
     )
 
     assert skill is not None
-    assert skill.id == "company_research"
+    assert skill.id == "research_company"

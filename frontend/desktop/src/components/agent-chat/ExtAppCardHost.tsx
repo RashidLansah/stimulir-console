@@ -682,7 +682,7 @@ function GrowthRadarResultsBody({
       {signalHighlights.length > 0 ? (
         <div className="space-y-2">
           <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Top signals</div>
-          <div className="grid gap-2">
+          <div className="grid grid-cols-1 gap-2">
             {signalHighlights.slice(0, 3).map((item, index) => {
               const title = String(item.title || `Signal ${index + 1}`).trim();
               const source = String(item.source || '').trim();
@@ -693,18 +693,18 @@ function GrowthRadarResultsBody({
                 : [];
               const sourceUrl = String(item.sourceUrl || '').trim();
               return (
-                <div key={`${title}:${index}`} className="rounded-xl border border-border bg-background p-3">
+                <div key={`${title}:${index}`} className="min-w-0 rounded-xl border border-border bg-background p-3">
                   <div className="flex items-start justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="text-sm font-semibold text-foreground">{title}</div>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="break-words text-sm font-semibold text-foreground">{title}</div>
                       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                        {source ? <span>{source}</span> : null}
+                        {source ? <span className="break-words">{source}</span> : null}
                         {stage ? <span className="rounded-full bg-secondary px-2 py-0.5">{stage}</span> : null}
                         {urgencyLabel && urgencyLabel !== 'N/A' ? <span>Urgency {urgencyLabel}</span> : null}
                       </div>
                     </div>
                     {sourceUrl ? (
-                      <a href={sourceUrl} target="_blank" rel="noreferrer" className="text-muted-foreground hover:text-foreground">
+                      <a href={sourceUrl} target="_blank" rel="noreferrer" className="shrink-0 text-muted-foreground hover:text-foreground">
                         <ExternalLink className="h-4 w-4" />
                       </a>
                     ) : null}
@@ -752,33 +752,33 @@ function GrowthResearchBody({
           onOpenArtifact={onOpenArtifact}
         />
       ))}
-      <div className="rounded-xl border border-border bg-background p-3">
+      <div className="min-w-0 rounded-xl border border-border bg-background p-3">
         <div className="flex items-center justify-between gap-3">
-          <div>
+          <div className="min-w-0 flex-1">
             <div className="text-sm font-semibold text-foreground">Signal Research</div>
             <p className="mt-1 text-xs text-muted-foreground">{rowCount} companie(s) researched</p>
           </div>
-          <span className="rounded-full bg-secondary px-2 py-1 text-xs text-foreground">Research</span>
+          <span className="shrink-0 rounded-full bg-secondary px-2 py-1 text-xs text-foreground">Research</span>
         </div>
-        {query ? <p className="mt-2 text-sm text-foreground">{query}</p> : null}
+        {query ? <p className="mt-2 break-words text-sm text-foreground">{query}</p> : null}
       </div>
       {topCompanies.length > 0 ? (
-        <div className="grid gap-2">
+        <div className="grid grid-cols-1 gap-2">
           {topCompanies.slice(0, 4).map((item, index) => {
             const name = String(item.companyName || `Company ${index + 1}`).trim();
             const score = item.icpFitScore != null ? String(item.icpFitScore) : '';
             const reasoning = String(item.fitReasoning || '').trim();
             const website = String(item.website || '').trim();
             return (
-              <div key={`${name}:${index}`} className="rounded-xl border border-border bg-background p-3">
+              <div key={`${name}:${index}`} className="min-w-0 rounded-xl border border-border bg-background p-3">
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-foreground">{name}</div>
+                  <div className="min-w-0 flex-1">
+                    <div className="break-words text-sm font-semibold text-foreground">{name}</div>
                     {website ? <div className="truncate text-xs text-muted-foreground">{website}</div> : null}
                   </div>
-                  {score ? <span className="rounded-full bg-secondary px-2 py-1 text-xs text-foreground">ICP {score}</span> : null}
+                  {score ? <span className="shrink-0 rounded-full bg-secondary px-2 py-1 text-xs text-foreground">ICP {score}</span> : null}
                 </div>
-                {reasoning ? <p className="mt-2 text-xs text-muted-foreground">{reasoning}</p> : null}
+                {reasoning ? <p className="mt-2 break-words text-xs text-muted-foreground">{reasoning}</p> : null}
               </div>
             );
           })}

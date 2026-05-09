@@ -46,7 +46,7 @@ export type ArtifactType =
   | 'objection_handler'
   | 'onboarding_guide'
   | 'content_chain'
-  | 'company_research';
+  | 'research_company';
 
 export type ArtifactStatus = 'draft' | 'review' | 'published' | 'archived';
 

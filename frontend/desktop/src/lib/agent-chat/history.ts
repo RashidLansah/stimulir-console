@@ -187,6 +187,11 @@ export function deleteLocalChatHistorySession(sessionId: string): void {
     const nextSessions = sessions.filter((session) => session.id !== sessionId);
     localStorage.setItem(CHAT_SESSIONS_KEY, JSON.stringify(nextSessions));
     localStorage.removeItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
+    try {
+      sessionStorage.removeItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
+    } catch {
+      // noop
+    }
     emitLocalChatHistoryChanged();
   } catch {
     // noop

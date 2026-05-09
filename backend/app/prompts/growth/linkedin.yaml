@@ -47,7 +47,7 @@ signal_search:
 
     done([{{"source":"linkedin","source_id":"7418998298314776577","title":null,"author":"Jane Smith","author_profile_url":"https://www.linkedin.com/in/janesmith","author_title":"CFO at Acme Corp","posted_ago":"2d","content":"full post text here up to 300 chars...","score":145,"num_comments":23,"comments":[{{"author":"John Doe","text":"full comment text here","posted_ago":"1d"}}]}},{{"source":"linkedin","source_id":"7418998298314776578","title":null,"author":"Bob Jones","author_profile_url":"https://www.linkedin.com/in/bobjones","author_title":"VP Finance","posted_ago":"3d","content":"second post content...","score":89,"num_comments":12,"comments":[]}},{{"source":"linkedin","source_id":"7418998298314776579","title":null,"author":"Alice Chen","author_profile_url":"https://www.linkedin.com/in/alicechen","author_title":"Controller","posted_ago":"5d","content":"third post content...","score":67,"num_comments":8,"comments":[]}}])
 
-company_research:
+research_company:
   name: "linkedin_company_{company}"
   description: "Research {company} on LinkedIn for decision makers and recent posts"
   platform: "linkedin"
