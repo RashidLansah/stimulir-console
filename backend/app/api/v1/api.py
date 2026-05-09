@@ -9,6 +9,7 @@ from app.api.v1 import (
     business_profiles,
     business_settings,
     capabilities,
+    choreo_orchestrate as choreo_orchestrate_api,
     chat_attachments,
     chat_sessions,
     contacts,
@@ -98,3 +99,8 @@ api_router.include_router(ledger.router, tags=["ledger"])
 api_router.include_router(tutor.router, prefix="/tutor", tags=["tutor"])
 api_router.include_router(voice_sessions.router, tags=["voice-sessions"])
 api_router.include_router(devices.router, prefix="/devices", tags=["devices"])
+api_router.include_router(
+    choreo_orchestrate_api.router,
+    prefix="/choreo-orchestrate",
+    tags=["choreo-orchestrate"],
+)
