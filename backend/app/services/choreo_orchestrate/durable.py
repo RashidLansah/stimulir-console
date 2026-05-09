@@ -43,7 +43,10 @@ DEFAULT_TRIGGER_EVENT = "choreo_orchestrate.plan_published"
 DEFAULT_FUNCTION_ID = "choreo-orchestrate-run-plan"
 
 
-SpawnerFactory = Callable[[Any], Spawner]
+# spawner_factory takes both the Choreo EventContext AND the loaded
+# Plan so factories can capture per-plan state (business_profile_id,
+# session_id, etc.) into a closure.
+SpawnerFactory = Callable[[Any, Plan], Spawner]
 SinkFactory = Callable[[Any, UUID], HandoffSink]
 
 
@@ -123,7 +126,7 @@ def make_orchestrate_handler(
             timeout=30,
         )
 
-        spawner = spawner_factory(ctx)
+        spawner = spawner_factory(ctx, plan)
         sink = sink_factory(ctx, plan_id)
 
         result: PlanResult = await step.run(

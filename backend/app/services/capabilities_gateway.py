@@ -2081,11 +2081,17 @@ CAPABILITY_KEY_ALIASES: dict[str, str] = {
     "simulate_content_chain": "generate_growth_content_chain",
     "substack_content_chain": "generate_growth_content_chain",
     "adaptive_intelligence_content_chain": "generate_growth_content_chain",
-    "financial_model": "generate_financial_model_workbook",
-    "financial_model_workbook": "generate_financial_model_workbook",
-    "generate_financial_model": "generate_financial_model_workbook",
-    "build_financial_model": "generate_financial_model_workbook",
-    "create_financial_model_workbook": "generate_financial_model_workbook",
+    # Route the legacy capability key through the choreo wrapper so chat
+    # dispatches via the financial_modeling skill flow through the
+    # planner / worker / verifier layer + handoff streaming. The choreo
+    # handler's worker step still calls back to the legacy compiler via
+    # the gateway dispatcher in choreo_orchestrate_worker.
+    "generate_financial_model_workbook": "run_choreo_financial_model_workbook",
+    "financial_model": "run_choreo_financial_model_workbook",
+    "financial_model_workbook": "run_choreo_financial_model_workbook",
+    "generate_financial_model": "run_choreo_financial_model_workbook",
+    "build_financial_model": "run_choreo_financial_model_workbook",
+    "create_financial_model_workbook": "run_choreo_financial_model_workbook",
 }
 
 

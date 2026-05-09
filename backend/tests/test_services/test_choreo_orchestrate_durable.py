@@ -104,7 +104,7 @@ async def test_handler_drives_load_run_persist_steps_in_order():
     spawner = FakeSpawner(handlers={"contract-review": fake_handler})
 
     handler = make_orchestrate_handler(
-        spawner_factory=lambda _ctx: spawner,
+        spawner_factory=lambda _ctx, _plan: spawner,
         sink_factory=lambda _ctx, _pid: (lambda h: _noop_async()),
         plan_loader=loader,
         state_persister=persister,
@@ -175,7 +175,7 @@ async def test_handler_returns_partial_on_blocked_subtree():
     spawner = FakeSpawner(handlers={"research": fail_handler, "build": ok_handler})
 
     handler = make_orchestrate_handler(
-        spawner_factory=lambda _ctx: spawner,
+        spawner_factory=lambda _ctx, _plan: spawner,
         sink_factory=lambda _ctx, _pid: _noop_async,
         plan_loader=loader,
         state_persister=persister,
@@ -209,7 +209,7 @@ async def test_handler_accepts_dict_style_event_context():
         )
 
     handler = make_orchestrate_handler(
-        spawner_factory=lambda _ctx: FakeSpawner(handlers={"contract-review": ok}),
+        spawner_factory=lambda _ctx, _plan: FakeSpawner(handlers={"contract-review": ok}),
         sink_factory=lambda _ctx, _pid: _noop_async,
         plan_loader=loader,
         state_persister=persister,
@@ -234,7 +234,7 @@ def test_register_calls_choreo_function_with_expected_metadata():
 
     register_orchestrate_function(
         fake_choreo,
-        spawner_factory=lambda _ctx: FakeSpawner(),
+        spawner_factory=lambda _ctx, _plan: FakeSpawner(),
     )
 
     fake_choreo.function.assert_called_once()
@@ -257,7 +257,7 @@ def test_register_honors_custom_function_id_and_trigger():
         trigger_event="custom.event",
         retries=5,
         timeout_seconds=900,
-        spawner_factory=lambda _ctx: FakeSpawner(),
+        spawner_factory=lambda _ctx, _plan: FakeSpawner(),
     )
 
     fake_choreo.function.assert_called_once()
@@ -275,7 +275,7 @@ def test_register_returns_handler_callable_for_direct_invocation():
 
     handler = register_orchestrate_function(
         fake_choreo,
-        spawner_factory=lambda _ctx: FakeSpawner(),
+        spawner_factory=lambda _ctx, _plan: FakeSpawner(),
     )
     assert callable(handler)
 

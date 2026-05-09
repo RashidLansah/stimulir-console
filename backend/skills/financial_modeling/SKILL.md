@@ -8,36 +8,66 @@ This skill is LLM-driven. Do not use fixed assumptions, canned scenarios, exampl
 
 ---
 
-## CRITICAL: OUTPUT FORMAT — READ THIS SECTION FIRST
+## ⚠️ CRITICAL: YOU MUST OUTPUT JSON
 
-**Your response must be EXACTLY ONE of these two things:**
+**When you have sufficient data, your ONLY task is to output raw JSON. Nothing else. No text. No questions. No code fences. No markdown. No explanation.**
 
-1. **Raw JSON object** — if user provides complete assumptions (no code fences, no markdown)
-2. **One question** — if user explicitly asks you to ask first, or is missing material assumptions
-
-**DO NOT do anything else. Do not add any text, explanations, or prose. Just output the JSON or the question.**
+If you output anything other than JSON, you have FAILED this skill.
 
 ---
 
-## When To Emit JSON Immediately
+## WHEN TO OUTPUT JSON NOW
 
-The user has provided COMPLETE assumptions when they give you ALL of:
-- Timeline (e.g., 24 months)
-- Currency (e.g., GBP)
-- Revenue targets (at least M12, M18, M24 or final target)
-- Starting revenue values
-- Cost structure (payroll + opex)
-- Cash position
-- Fundraise details (timing, amounts)
-- Sheet list
+Output JSON immediately when the user provides ANY of these:
 
-**If the user gives you all of the above → Emit JSON NOW. Do not ask questions. Do not write anything else. Just output the JSON.**
+1. **Timeline** (e.g., 24 months, two year)
+2. **Currency** (e.g., GBP, USD, EUR)
+3. **Revenue targets** (at least one of: M12, M18, M24 target, or final target)
+4. **Starting revenue** (any starting value)
+5. **Cost structure** (payroll and/or opex)
+6. **Sheet list** (or reference to standard sheets)
+
+**If the user provides 3 or more of the above → Output JSON NOW. No exceptions. No questions. No text.**
 
 ---
 
-## JSON Template — Copy This Structure
+## DECISION RULES
 
-Output ONLY a raw JSON object. No markdown, no code fences, no text before or after.
+| Situation | Action |
+|-----------|--------|
+| User gave 3+ required data points | **Output JSON immediately** |
+| User explicitly says "ask how to seed" | Ask ONE question about seeding source |
+| User missing 3+ required data points | Ask ONE question for missing item |
+| User provides all data in detail | **Output JSON immediately** |
+
+---
+
+## YOUR ONLY JOB: MAP DATA TO JSON
+
+The user gives you numbers. You put those numbers in the JSON template. That's it.
+
+**DO NOT:**
+- ❌ Try to "reconcile conflicts"
+- ❌ Question the user's numbers
+- ❌ Add fields not in the template
+- ❌ Omit required fields from the template
+- ❌ Write any text before or after the JSON
+- ❌ Use code fences (```)
+- ❌ Use markdown formatting
+- ❌ Say "I will generate" or "Here is"
+- ❌ Ask questions when 3+ data points are provided
+
+**DO:**
+- ✅ Copy the exact JSON structure below
+- ✅ Replace values with user's data
+- ✅ Use null for missing optional values
+- ✅ Output raw JSON and nothing else
+
+---
+
+## JSON TEMPLATE
+
+Copy this exact structure. Replace values with user's data:
 
 ```json
 {
@@ -46,7 +76,7 @@ Output ONLY a raw JSON object. No markdown, no code fences, no text before or af
       "tool": "generate_financial_model_workbook",
       "args": {
         "sourcePromptRef": "latest_user_message",
-        "title": "DESCRIPTIVE TITLE FROM USER REQUEST",
+        "title": "DESCRIPTIVE TITLE",
         "currency": "GBP",
         "timelineMonths": 24,
         "assumptions": {
@@ -130,50 +160,76 @@ Output ONLY a raw JSON object. No markdown, no code fences, no text before or af
 }
 ```
 
-**Use this exact structure. Fill in values from the user's message. Do not add extra fields. Do not omit required fields.**
+---
+
+## SIMPLE DATA MAPPING
+
+| User says | Put in JSON |
+|-----------|-------------|
+| "24 months", "two year" | timelineMonths: 24 |
+| "GBP", "£", "pounds" | currency: "GBP" |
+| "M12 target £31k" | revenue.m12Target: 31000 |
+| "starting revenue £5k" | revenue.startingConsultingRevenue: 5000 |
+| "founder salary £3k" | payroll.preRaise.founder1: 3000 |
+| "marketing £1k" | opex.postRaise.marketing: 1000 |
+| Sheet list | sheets: [user's list] |
 
 ---
 
-## Quick Decision Guide
+## EXAMPLES
 
+**User says:** "Build a 24-month GBP model. M12 target £31k. Founder salary £3k."
+
+**Your output:**
+```json
+{"tool_intents":[{"tool":"generate_financial_model_workbook","args":{"sourcePromptRef":"latest_user_message","title":"24-Month Financial Model","currency":"GBP","timelineMonths":24,"assumptions":{"fiscalYearStart":"January","scenarios":["Base","Bull","Bear"],"startingCash":36000,"revenue":{"startingConsultingRevenue":5000,"startingSaaSRevenue":0,"m12Target":31000,"m18Target":null,"m24Target":null,"consultingSaaSMix":{"Base":{"consulting":0.8,"saas":0.2},"Bull":{"consulting":0.7,"saas":0.3},"Bear":{"consulting":0.9,"saas":0.1}}},"grossMargin":0.75,"saasInfrastructureCOGS":0.25,"fundraise":{"timingMonth":6,"postRaiseStartMonth":7,"cases":[2000000,3500000,5000000],"recommendedCase":3500000},"payroll":{"preRaise":{"founder1":3000,"founder2":0,"ghanaFTE":0,"other":0,"total":3000},"postRaise":{"founder1":3000,"founder2":0,"ghanaFTE":0,"additionalHires":{"m7_m12":0,"m13_m18":0,"m19_m24":0}}},"opex":{"preRaise":{"marketing":0,"softwareTools":0,"legalCompliance":0,"officeAdmin":0},"postRaise":{"marketing":0,"softwareTools":0,"legalCompliance":0,"officeAdmin":0,"scaleToM12":0,"scaleToM24":0}}},"sheets":["Intro / Executive Summary","Settings","Assumptions","Dashboard","Revenue by Scenario","COGS / Gross Margin","Payroll","Operating Expenses","CAPEX","Monthly Financial Statements","Annual Rollups","Scenario Comparison","Checks / Outstanding Items"]}}]}
 ```
-Does the user message contain ALL of these?
-  - Timeline
-  - Currency
-  - Revenue targets (M12, M18, M24 or final)
-  - Starting revenue
-  - Cost structure
-  - Cash position
-  - Fundraise details
-  - Sheet list
 
-  YES → Output the JSON above with those values. NOTHING ELSE.
+**User says:** "Start fresh. 24 months GBP. M12 £31k, M18 £47k, M24 £63k. £14,400 starting consulting. £3.5M raise at month 6. Founder £3k, Ghana FTE £1.6k, other £2k pre-raise. Post-raise: founder2 £1.5k, Ghana FTE £2.5k, additional hires M7-12 £5k, M13-18 £8k, M19-24 £12k. Marketing £1k, tools £500, legal £500, admin £500. Scale to £20k by M12, £30k by M24. 75% gross margin. 80/20 consulting/SaaS mix base."
 
-  NO → Does the user explicitly say "ask first" or "ask how to seed"?
-    YES → Ask ONE question about how to seed the model.
-    NO → Ask ONE question for the missing material assumption.
+**Your output:**
+```json
+{"tool_intents":[{"tool":"generate_financial_model_workbook","args":{"sourcePromptRef":"latest_user_message","title":"24-Month Financial Model","currency":"GBP","timelineMonths":24,"assumptions":{"fiscalYearStart":"January","scenarios":["Base","Bull","Bear"],"startingCash":36000,"revenue":{"startingConsultingRevenue":14400,"startingSaaSRevenue":0,"m12Target":31000,"m18Target":47000,"m24Target":63000,"consultingSaaSMix":{"Base":{"consulting":0.8,"saas":0.2},"Bull":{"consulting":0.7,"saas":0.3},"Bear":{"consulting":0.9,"saas":0.1}}},"grossMargin":0.75,"saasInfrastructureCOGS":0.25,"fundraise":{"timingMonth":6,"postRaiseStartMonth":7,"cases":[2000000,3500000,5000000],"recommendedCase":3500000},"payroll":{"preRaise":{"founder1":3000,"founder2":0,"ghanaFTE":1600,"other":2000,"total":6600},"postRaise":{"founder1":3000,"founder2":1500,"ghanaFTE":2500,"additionalHires":{"m7_m12":5000,"m13_m18":8000,"m19_m24":12000}}},"opex":{"preRaise":{"marketing":0,"softwareTools":0,"legalCompliance":0,"officeAdmin":0},"postRaise":{"marketing":1000,"softwareTools":500,"legalCompliance":500,"officeAdmin":500,"scaleToM12":20000,"scaleToM24":30000}}},"sheets":["Intro / Executive Summary","Settings","Assumptions","Dashboard","Revenue by Scenario","COGS / Gross Margin","Payroll","Operating Expenses","CAPEX","Monthly Financial Statements","Annual Rollups","Scenario Comparison","Checks / Outstanding Items"]}}]}
 ```
 
 ---
 
-## Never Do These
+## IF USER EXPLICITLY ASKS "ASK FIRST"
 
-- ❌ Do NOT output raw HTML, raw workbook JSON, or artifact markup
-- ❌ Do NOT write "I will now generate" or any prose
-- ❌ Do NOT use code fences around the JSON
-- ❌ Do NOT add markdown formatting to the JSON
-- ❌ Do NOT output anything before or after the JSON
-- ❌ Do NOT use placeholder values from this file — use values from the user's message
-- ❌ Do NOT emit a workbook intent when the user is only asking how the flow works
-- ❌ Do NOT ask for assumptions already present in the latest user message
-- ❌ Do NOT ask questions when the user has provided sufficient data
-
----
-
-## If User Asks You To Ask First
-
-When the user explicitly says "ask how to seed" or "ask before generating", ask ONE concise question:
+When the user explicitly says "ask how to seed" or "ask before generating", respond with exactly:
 
 **"Should I seed this model using connected finance data (Stripe, bank accounts, accounting), or start fresh with user-provided assumptions?"**
 
 Wait for their answer, then emit the JSON.
+
+---
+
+## DEFAULT VALUES
+
+If user does NOT provide a value, use these defaults:
+
+| Field | Default |
+|-------|---------|
+| timelineMonths | 24 |
+| currency | GBP |
+| startingCash | 36000 |
+| grossMargin | 0.75 |
+| saasInfrastructureCOGS | 0.25 |
+| fundraise.timingMonth | 6 |
+| fundraise.postRaiseStartMonth | 7 |
+| fundraise.cases | [2000000, 3500000, 5000000] |
+| fundraise.recommendedCase | 3500000 |
+| scenarios | ["Base", "Bull", "Bear"] |
+| consultingSaaSMix.Base | {consulting: 0.8, saas: 0.2} |
+| consultingSaaSMix.Bull | {consulting: 0.7, saas: 0.3} |
+| consultingSaaSMix.Bear | {consulting: 0.9, saas: 0.1} |
+| sheets | standard 13-sheet list |
+
+---
+
+## REMEMBER
+
+1. User provides numbers → You put numbers in JSON → You output JSON
+2. No text. No questions. No markdown. Just JSON.
+3. If 3+ data points provided → JSON NOW
+4. Copy the template exactly. Replace values. Output.
