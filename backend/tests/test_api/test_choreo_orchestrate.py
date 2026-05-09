@@ -602,6 +602,184 @@ async def test_toggle_andon_returns_404_for_cross_tenant(monkeypatch):
     assert resp.status_code == 404
 
 
+# --------------------------- SSE event stream ---------------------------
+
+
+def _serialize_handoff_row_data(**fields):
+    """Build an object that mimics ChoreoHandoffRow's attribute access."""
+    from datetime import datetime, timezone
+
+    defaults = dict(
+        task_name="contract-review",
+        attempt=1,
+        status="success",
+        summary="ok",
+        verdict=None,
+        evidence={},
+        failure_mode=None,
+        error_text=None,
+        started_at=datetime.now(timezone.utc),
+        finished_at=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc),
+    )
+    defaults.update(fields)
+    obj = MagicMock()
+    for k, v in defaults.items():
+        setattr(obj, k, v)
+    return obj
+
+
+def test_sse_format_helper_emits_well_formed_event():
+    payload = choreo_orchestrate_api._format_sse(
+        "handoff.written", {"plan_id": "abc", "task_name": "x"}
+    )
+    text = payload.decode()
+    assert text.startswith("event: handoff.written\n")
+    assert 'data: {"plan_id": "abc", "task_name": "x"}' in text
+    assert text.endswith("\n\n")
+
+
+def test_serialize_handoff_row_includes_expected_fields():
+    row = _serialize_handoff_row_data(
+        task_name="build-workbook", attempt=2, status="success",
+        evidence={"clauses_reviewed": 8},
+    )
+    out = choreo_orchestrate_api._serialize_handoff_row(row)
+    assert out["task_name"] == "build-workbook"
+    assert out["attempt"] == 2
+    assert out["status"] == "success"
+    assert out["evidence"] == {"clauses_reviewed": 8}
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_emits_handoff_then_quiescent_then_closes(monkeypatch):
+    """End-to-end: stream sees one handoff, then plan.state_json shows
+    no PENDING / RUNNING tasks -> emit plan.quiescent + close."""
+    from datetime import datetime, timezone
+
+    plan_id = uuid4()
+
+    handoff_row = _serialize_handoff_row_data(
+        task_name="contract-review",
+        attempt=1,
+        status="success",
+        created_at=datetime.now(timezone.utc),
+    )
+
+    polls: list[int] = []
+
+    async def fake_session_cm():
+        class _Session:
+            async def execute(self, stmt):
+                polls.append(1)
+                # First poll: return the handoff. Subsequent polls:
+                # return the state_json query result.
+                # We distinguish by counting prior polls.
+                fake_result = MagicMock()
+                if len(polls) == 1:
+                    # Handoff query -> [handoff_row]
+                    scalars = MagicMock()
+                    scalars.all = MagicMock(return_value=[handoff_row])
+                    fake_result.scalars = MagicMock(return_value=scalars)
+                elif len(polls) == 2:
+                    # state_json query -> all-success
+                    fake_result.one = MagicMock(
+                        return_value=({"contract-review": "success"}, False)
+                    )
+                else:
+                    # Grace-window handoff query -> []
+                    scalars = MagicMock()
+                    scalars.all = MagicMock(return_value=[])
+                    fake_result.scalars = MagicMock(return_value=scalars)
+                return fake_result
+
+        class _CM:
+            async def __aenter__(self):
+                return _Session()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        return _CM()
+
+    def fake_get_async_session():
+        # Return a fresh CM each call (the generator opens it inside its loop)
+        return _BuildSession()
+
+    class _BuildSession:
+        async def __aenter__(self):
+            return _Session()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Session:
+        async def execute(self, stmt):
+            polls.append(1)
+            fake_result = MagicMock()
+            if len(polls) == 1:
+                scalars = MagicMock()
+                scalars.all = MagicMock(return_value=[handoff_row])
+                fake_result.scalars = MagicMock(return_value=scalars)
+            elif len(polls) == 2:
+                fake_result.one = MagicMock(
+                    return_value=({"contract-review": "success"}, False)
+                )
+            else:
+                scalars = MagicMock()
+                scalars.all = MagicMock(return_value=[])
+                fake_result.scalars = MagicMock(return_value=scalars)
+            return fake_result
+
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "get_async_session",
+        fake_get_async_session,
+    )
+
+    events: list[str] = []
+    async for chunk in choreo_orchestrate_api._handoff_event_stream(
+        plan_id,
+        poll_interval=0.01,
+        overall_timeout_seconds=10,
+        quiescent_grace_seconds=0.05,
+    ):
+        events.append(chunk.decode())
+
+    joined = "".join(events)
+    assert "event: handoff.written" in joined
+    assert '"task_name": "contract-review"' in joined
+    assert "event: plan.quiescent" in joined
+
+
+@pytest.mark.asyncio
+async def test_sse_endpoint_returns_404_for_cross_tenant(monkeypatch):
+    fake_repo = MagicMock()
+    fake_repo.get_plan_business_profile_id = AsyncMock(
+        return_value=UUID("99999999-9999-9999-9999-999999999999"),
+    )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "ChoreoOrchestrateRepository",
+        lambda: fake_repo,
+    )
+
+    fake_result = MagicMock()
+    fake_result.scalar_one_or_none = MagicMock(return_value=None)
+    fake_db = MagicMock()
+    fake_db.execute = AsyncMock(return_value=fake_result)
+
+    async def db_override():
+        return fake_db
+
+    app = _build_test_app(db_override=db_override)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.get(f"/choreo-orchestrate/plans/{uuid4()}/events")
+
+    assert resp.status_code == 404
+
+
 # --------------------------- Auth gate ---------------------------
 
 

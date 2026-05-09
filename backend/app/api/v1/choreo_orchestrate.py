@@ -1,37 +1,44 @@
 """choreo_orchestrate REST API.
 
-Three endpoints, all authenticated and scoped to a business profile
+Four endpoints, all authenticated and scoped to a business profile
 the caller is a member of.
 
-  POST   /plans                 publish a Plan and emit the Choreo event
-  GET    /plans/{plan_id}       load plan + every handoff persisted
-  POST   /plans/{plan_id}/andon toggle the andon flag (pauses new spawns)
+  POST   /plans                  publish a Plan and emit the Choreo event
+  GET    /plans/{plan_id}        load plan + every handoff persisted
+  GET    /plans/{plan_id}/events SSE stream of handoff events as they land
+  POST   /plans/{plan_id}/andon  toggle the andon flag (pauses new spawns)
 
 Multi-tenancy
 - POST requires plan.business_profile_id; user must be a ProfileMember
   of that profile or the request is denied (403).
-- GET / andon: 404 if the plan's business_profile_id doesn't match a
-  profile the caller is a member of. Returning 404 (not 403) avoids
-  leaking the existence of plans across tenants.
+- GET / andon / events: 404 if the plan's business_profile_id doesn't
+  match a profile the caller is a member of. Returning 404 (not 403)
+  avoids leaking the existence of plans across tenants.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, AsyncGenerator
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from app.core.database import get_db
+from app.core.database import get_async_session, get_db
+from app.models.choreo_orchestrate import ChoreoHandoffRow
 from app.models.user import ProfileMember
 from app.services.choreo_orchestrate import (
     DEFAULT_TRIGGER_EVENT,
     Plan,
     PlanValidationError,
+    TaskRunStatus,
 )
 from app.services.choreo_orchestrate.repository import ChoreoOrchestrateRepository
 
@@ -356,6 +363,209 @@ async def get_plan_endpoint(
         andon=False,  # andon flag persisted on row but not surfaced
                        # via load_plan today; future: include in repo output
         handoffs=handoff_outs,
+    )
+
+
+# =============================================================================
+# SSE handoff stream
+# =============================================================================
+
+
+# Poll interval and timeout chosen to match useAgentChat's existing SSE
+# rhythms; both are overridable for tests.
+_SSE_POLL_INTERVAL_SECONDS = 1.0
+_SSE_OVERALL_TIMEOUT_SECONDS = 60 * 60  # 1h hard cap so connections don't leak
+_SSE_QUIESCENT_GRACE_SECONDS = 5  # keep streaming briefly after quiescence
+
+
+def _serialize_handoff_row(row: ChoreoHandoffRow) -> dict[str, Any]:
+    return {
+        "task_name": row.task_name,
+        "attempt": row.attempt,
+        "status": row.status,
+        "summary": row.summary or "",
+        "verdict": row.verdict,
+        "evidence": row.evidence or {},
+        "failure_mode": row.failure_mode,
+        "error_text": row.error_text,
+        "started_at": row.started_at.isoformat() if row.started_at else None,
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+    }
+
+
+def _format_sse(event: str, data: dict[str, Any]) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n".encode()
+
+
+async def _handoff_event_stream(
+    plan_id: UUID,
+    *,
+    poll_interval: float = _SSE_POLL_INTERVAL_SECONDS,
+    overall_timeout_seconds: float = _SSE_OVERALL_TIMEOUT_SECONDS,
+    quiescent_grace_seconds: float = _SSE_QUIESCENT_GRACE_SECONDS,
+) -> AsyncGenerator[bytes, None]:
+    """Yield handoff.written / plan.quiescent / plan.timeout SSE events.
+
+    Polls the choreo_handoffs table for new rows since the last seen
+    `created_at` timestamp. After every wave of handoffs, checks the
+    plan's state_json: if no task is still PENDING or RUNNING, emit
+    plan.quiescent and stream for `quiescent_grace_seconds` more (catches
+    a late-arriving handoff from a concurrent worker) before closing.
+    """
+    started = datetime.now(timezone.utc)
+    last_seen_created_at: datetime | None = None
+
+    while True:
+        elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+        if elapsed > overall_timeout_seconds:
+            yield _format_sse(
+                "plan.timeout",
+                {"plan_id": str(plan_id), "elapsed_seconds": int(elapsed)},
+            )
+            return
+
+        async with get_async_session() as db:
+            stmt = (
+                select(ChoreoHandoffRow)
+                .where(ChoreoHandoffRow.plan_id == plan_id)
+                .order_by(ChoreoHandoffRow.created_at.asc(), ChoreoHandoffRow.attempt.asc())
+            )
+            if last_seen_created_at is not None:
+                stmt = stmt.where(ChoreoHandoffRow.created_at > last_seen_created_at)
+
+            result = await db.execute(stmt)
+            new_rows: list[ChoreoHandoffRow] = list(result.scalars().all())
+
+            for row in new_rows:
+                yield _format_sse(
+                    "handoff.written",
+                    {"plan_id": str(plan_id), **_serialize_handoff_row(row)},
+                )
+                if row.failure_mode:
+                    yield _format_sse(
+                        "failure.classified",
+                        {
+                            "plan_id": str(plan_id),
+                            "task_name": row.task_name,
+                            "attempt": row.attempt,
+                            "failure_mode": row.failure_mode,
+                            "error_text": row.error_text,
+                        },
+                    )
+                if row.created_at and (
+                    last_seen_created_at is None or row.created_at > last_seen_created_at
+                ):
+                    last_seen_created_at = row.created_at
+
+            # Check quiescence by reading plan.state_json
+            try:
+                from app.models.choreo_orchestrate import ChoreoPlanRow
+
+                plan_result = await db.execute(
+                    select(ChoreoPlanRow.state_json, ChoreoPlanRow.andon).where(
+                        ChoreoPlanRow.id == plan_id
+                    )
+                )
+                state_json, andon = plan_result.one()
+            except Exception:
+                state_json, andon = None, False
+
+        if andon:
+            yield _format_sse("plan.andon_raised", {"plan_id": str(plan_id)})
+
+        if isinstance(state_json, dict) and state_json:
+            in_flight = {TaskRunStatus.PENDING.value, TaskRunStatus.RUNNING.value}
+            if not any(s in in_flight for s in state_json.values()):
+                yield _format_sse(
+                    "plan.quiescent",
+                    {"plan_id": str(plan_id), "statuses": state_json},
+                )
+                # Brief grace window so a late-arriving handoff still
+                # reaches the client.
+                await asyncio.sleep(quiescent_grace_seconds)
+                # One last poll for any rows that landed during grace.
+                async with get_async_session() as db:
+                    grace_stmt = (
+                        select(ChoreoHandoffRow)
+                        .where(ChoreoHandoffRow.plan_id == plan_id)
+                        .order_by(
+                            ChoreoHandoffRow.created_at.asc(),
+                            ChoreoHandoffRow.attempt.asc(),
+                        )
+                    )
+                    if last_seen_created_at is not None:
+                        grace_stmt = grace_stmt.where(
+                            ChoreoHandoffRow.created_at > last_seen_created_at
+                        )
+                    grace_rows = (await db.execute(grace_stmt)).scalars().all()
+                    for row in grace_rows:
+                        yield _format_sse(
+                            "handoff.written",
+                            {"plan_id": str(plan_id), **_serialize_handoff_row(row)},
+                        )
+                return
+
+        await asyncio.sleep(poll_interval)
+
+
+@router.get(
+    "/plans/{plan_id}/events",
+    responses={200: {"content": {"text/event-stream": {}}}},
+)
+async def stream_plan_events_endpoint(
+    plan_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+) -> StreamingResponse:
+    """SSE stream of handoff events for a single plan. Events:
+
+      event: handoff.written         data: {plan_id, task_name, attempt, status, ...}
+      event: failure.classified      data: {plan_id, task_name, attempt, failure_mode, error_text}
+      event: plan.andon_raised       data: {plan_id}
+      event: plan.quiescent          data: {plan_id, statuses}
+      event: plan.timeout            data: {plan_id, elapsed_seconds}
+
+    Closes after plan.quiescent (with a brief grace window) or
+    plan.timeout. Cross-tenant access returns 404 before the stream opens.
+    """
+    user_id = _coerce_user_uuid(current_user)
+    repo = ChoreoOrchestrateRepository()
+
+    try:
+        plan_bp_id = await repo.get_plan_business_profile_id(db, plan_id)
+    except Exception as exc:
+        message = str(exc).lower()
+        if "no row" in message or "no result" in message:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"plan {plan_id} not found",
+            ) from exc
+        logger.exception("choreo_orchestrate: failed to resolve plan %s", plan_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="failed to load plan",
+        ) from exc
+
+    if plan_bp_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"plan {plan_id} not found",
+        )
+
+    await _assert_user_in_profile(
+        db,
+        business_profile_id=plan_bp_id,
+        user_id=user_id,
+        not_found_status=status.HTTP_404_NOT_FOUND,
+    )
+
+    return StreamingResponse(
+        _handoff_event_stream(plan_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",  # disable proxy buffering
+        },
     )
 
 
