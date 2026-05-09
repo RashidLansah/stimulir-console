@@ -35,6 +35,10 @@ from app.services.choreo_orchestrate.durable import (
     publish_plan,
     register_orchestrate_function,
 )
+from app.services.choreo_orchestrate.llm_spawner import (
+    LLMSpawner,
+    parse_handoff_text,
+)
 from app.services.choreo_orchestrate.runner import (
     HandoffSink,
     PlanResult,
@@ -61,6 +65,7 @@ __all__ = [
     "Handoff",
     "HandoffSink",
     "HandoffStatus",
+    "LLMSpawner",
     "Plan",
     "PlanResult",
     "PlanValidationError",
@@ -76,6 +81,7 @@ __all__ = [
     "make_db_sink",
     "make_logging_sink",
     "make_orchestrate_handler",
+    "parse_handoff_text",
     "publish_plan",
     "register_orchestrate_function",
     "run_plan",
