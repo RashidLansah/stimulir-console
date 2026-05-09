@@ -39,6 +39,12 @@ class ChoreoPlanRow(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
     session_id = Column(String(120), nullable=False, index=True)
+    business_profile_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     root_slug = Column(String(80), nullable=False)
     goal = Column(Text, nullable=False)
     summary = Column(Text, nullable=False, default="")

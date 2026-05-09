@@ -71,6 +71,12 @@ class Plan(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     session_id: str = Field(min_length=1)
+    business_profile_id: str | None = Field(
+        default=None,
+        description="UUID of the business profile this plan is scoped to. "
+        "Optional in the schema for forward-compat; the API layer "
+        "enforces presence + membership.",
+    )
     root_slug: str = Field(min_length=1, max_length=80)
     goal: str = Field(min_length=1)
     summary: str = ""

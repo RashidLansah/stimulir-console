@@ -73,9 +73,18 @@ class ChoreoOrchestrateRepository:
     """
 
     async def create_plan(self, db: AsyncSession, plan: Plan) -> UUID:
-        """Insert a new Plan row. Returns the generated UUID."""
+        """Insert a new Plan row. Returns the generated UUID.
+
+        plan.business_profile_id (when set) is mirrored onto the row so
+        downstream queries can scope efficiently via the indexed column
+        without re-parsing plan_json.
+        """
+        bp_id: UUID | None = None
+        if plan.business_profile_id:
+            bp_id = UUID(plan.business_profile_id)
         row = ChoreoPlanRow(
             session_id=plan.session_id,
+            business_profile_id=bp_id,
             root_slug=plan.root_slug,
             goal=plan.goal,
             summary=plan.summary,
@@ -86,6 +95,22 @@ class ChoreoOrchestrateRepository:
         db.add(row)
         await db.flush()
         return row.id
+
+    async def get_plan_business_profile_id(
+        self,
+        db: AsyncSession,
+        plan_id: UUID,
+    ) -> UUID | None:
+        """Return the business_profile_id stored on a plan row.
+
+        Used by API handlers to enforce row-level scoping without
+        loading the full plan + handoffs. Raises if the plan doesn't
+        exist (caller maps to 404).
+        """
+        result = await db.execute(
+            select(ChoreoPlanRow.business_profile_id).where(ChoreoPlanRow.id == plan_id)
+        )
+        return result.scalar_one()
 
     async def persist_handoff(
         self,

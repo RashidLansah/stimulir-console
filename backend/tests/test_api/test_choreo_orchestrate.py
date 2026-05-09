@@ -4,16 +4,19 @@ Covers all three endpoints with FastAPI's dependency-override mechanism
 so we drive request handlers without standing up the live database or
 Choreo server. Auth is mocked via deps.get_current_user override.
 
-Known gap (documented intentionally):
-  - No row-level (business_profile) scoping yet. A follow-up migration
-    adds business_profile_id to choreo_plans; this test file gains the
-    scoping assertion at that point.
+Multi-tenancy
+- Existing happy-path tests stub the membership check so they focus on
+  the endpoint contract.
+- A separate test group exercises the real _assert_user_in_profile
+  helper against a fake DB that returns / withholds ProfileMember rows,
+  covering: 400 (no business_profile_id), 403 (non-member POST), 404
+  (cross-tenant GET / andon).
 """
 from __future__ import annotations
 
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
@@ -22,6 +25,10 @@ from httpx import ASGITransport, AsyncClient
 from app.api import deps
 from app.api.v1 import choreo_orchestrate as choreo_orchestrate_api
 from app.core.database import get_db
+
+
+_FIXED_USER_ID = "11111111-1111-1111-1111-111111111111"
+_FIXED_BP_ID = "22222222-2222-2222-2222-222222222222"
 
 
 def _build_test_app(
@@ -37,12 +44,13 @@ def _build_test_app(
 
 
 async def _fake_user():
-    return {"id": str(uuid4()), "email": "tester@example.com"}
+    return {"id": _FIXED_USER_ID, "email": "tester@example.com"}
 
 
 def _valid_plan_payload() -> dict[str, Any]:
     return {
         "session_id": "chat-99",
+        "business_profile_id": _FIXED_BP_ID,
         "root_slug": "legal-review-msa",
         "goal": "review the MSA",
         "tasks": [
@@ -59,6 +67,11 @@ def _valid_plan_payload() -> dict[str, Any]:
             },
         ],
     }
+
+
+async def _noop_member_assert(_db, *, business_profile_id, user_id, not_found_status=None):
+    """Stub: caller is always a member."""
+    return None
 
 
 # --------------------------- POST /plans ---------------------------
@@ -82,8 +95,12 @@ async def test_publish_plan_success(monkeypatch):
         "ChoreoOrchestrateRepository",
         lambda: fake_repo,
     )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "_assert_user_in_profile",
+        _noop_member_assert,
+    )
 
-    # Stub the Choreo event emission so the test stays offline.
     async def _emit(plan_id):
         return "evt-123"
 
@@ -120,6 +137,11 @@ async def test_publish_plan_400_on_invalid_plan(monkeypatch):
         "ChoreoOrchestrateRepository",
         lambda: MagicMock(),
     )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "_assert_user_in_profile",
+        _noop_member_assert,
+    )
 
     app = _build_test_app(db_override=db_override)
     transport = ASGITransport(app=app)
@@ -127,6 +149,7 @@ async def test_publish_plan_400_on_invalid_plan(monkeypatch):
     bad_payload = {
         "plan": {
             "session_id": "s",
+            "business_profile_id": _FIXED_BP_ID,
             "root_slug": "x",
             "goal": "g",
             "tasks": [
@@ -141,6 +164,92 @@ async def test_publish_plan_400_on_invalid_plan(monkeypatch):
 
     assert resp.status_code == 400
     assert "depends on unknown task" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_publish_plan_400_when_business_profile_id_missing(monkeypatch):
+    """Closing the multi-tenancy gap: no business_profile_id, no plan."""
+    fake_db = AsyncMock()
+
+    async def db_override():
+        return fake_db
+
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "ChoreoOrchestrateRepository",
+        lambda: MagicMock(),
+    )
+
+    payload = _valid_plan_payload()
+    payload.pop("business_profile_id")
+
+    app = _build_test_app(db_override=db_override)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.post(
+            "/choreo-orchestrate/plans",
+            json={"plan": payload},
+        )
+
+    assert resp.status_code == 400
+    assert "business_profile_id" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_publish_plan_400_when_business_profile_id_not_uuid(monkeypatch):
+    fake_db = AsyncMock()
+
+    async def db_override():
+        return fake_db
+
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "ChoreoOrchestrateRepository",
+        lambda: MagicMock(),
+    )
+
+    payload = _valid_plan_payload()
+    payload["business_profile_id"] = "not-a-uuid"
+
+    app = _build_test_app(db_override=db_override)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.post(
+            "/choreo-orchestrate/plans",
+            json={"plan": payload},
+        )
+
+    assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_publish_plan_403_when_user_not_member_of_business_profile(monkeypatch):
+    """Real _assert_user_in_profile against a fake db where ProfileMember
+    SELECT returns no row → 403."""
+    fake_db = MagicMock()
+    fake_result = MagicMock()
+    fake_result.scalar_one_or_none = MagicMock(return_value=None)
+    fake_db.execute = AsyncMock(return_value=fake_result)
+
+    async def db_override():
+        return fake_db
+
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "ChoreoOrchestrateRepository",
+        lambda: MagicMock(create_plan=AsyncMock(return_value=uuid4())),
+    )
+
+    app = _build_test_app(db_override=db_override)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.post(
+            "/choreo-orchestrate/plans",
+            json={"plan": _valid_plan_payload()},
+        )
+
+    assert resp.status_code == 403
+    assert "not a member" in resp.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -163,6 +272,11 @@ async def test_publish_plan_emits_event_with_idempotency_key(monkeypatch):
         choreo_orchestrate_api,
         "ChoreoOrchestrateRepository",
         lambda: fake_repo,
+    )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "_assert_user_in_profile",
+        _noop_member_assert,
     )
 
     captured: dict[str, Any] = {}
@@ -217,9 +331,14 @@ async def test_publish_plan_returns_201_when_event_emission_fails(monkeypatch):
         "ChoreoOrchestrateRepository",
         lambda: fake_repo,
     )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "_assert_user_in_profile",
+        _noop_member_assert,
+    )
 
     async def _emit_fails(_plan_id):
-        return None  # internal helper already swallows + logs
+        return None
 
     monkeypatch.setattr(
         choreo_orchestrate_api, "_emit_published_event", _emit_fails
@@ -256,6 +375,7 @@ async def test_get_plan_returns_plan_and_handoffs(monkeypatch):
 
     plan = Plan(
         session_id="chat-99",
+        business_profile_id=_FIXED_BP_ID,
         root_slug="legal-review-msa",
         goal="review the MSA",
         tasks=[
@@ -288,11 +408,17 @@ async def test_get_plan_returns_plan_and_handoffs(monkeypatch):
     ]
 
     fake_repo = MagicMock()
+    fake_repo.get_plan_business_profile_id = AsyncMock(return_value=UUID(_FIXED_BP_ID))
     fake_repo.load_plan = AsyncMock(return_value=(plan, handoffs))
     monkeypatch.setattr(
         choreo_orchestrate_api,
         "ChoreoOrchestrateRepository",
         lambda: fake_repo,
+    )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "_assert_user_in_profile",
+        _noop_member_assert,
     )
 
     fake_db = AsyncMock()
@@ -322,7 +448,67 @@ async def test_get_plan_returns_plan_and_handoffs(monkeypatch):
 @pytest.mark.asyncio
 async def test_get_plan_returns_404_when_missing(monkeypatch):
     fake_repo = MagicMock()
-    fake_repo.load_plan = AsyncMock(side_effect=Exception("No row was found"))
+    fake_repo.get_plan_business_profile_id = AsyncMock(
+        side_effect=Exception("No row was found"),
+    )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "ChoreoOrchestrateRepository",
+        lambda: fake_repo,
+    )
+
+    fake_db = AsyncMock()
+
+    async def db_override():
+        return fake_db
+
+    app = _build_test_app(db_override=db_override)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.get(f"/choreo-orchestrate/plans/{uuid4()}")
+
+    assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_get_plan_returns_404_for_cross_tenant_access(monkeypatch):
+    """Plan exists but caller is not a member of its profile.
+    404 (not 403) avoids leaking existence across tenants."""
+    plan_id = uuid4()
+    other_bp_id = UUID("99999999-9999-9999-9999-999999999999")
+
+    fake_repo = MagicMock()
+    fake_repo.get_plan_business_profile_id = AsyncMock(return_value=other_bp_id)
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "ChoreoOrchestrateRepository",
+        lambda: fake_repo,
+    )
+
+    # Real _assert_user_in_profile against a fake_db whose ProfileMember
+    # SELECT returns nothing.
+    fake_result = MagicMock()
+    fake_result.scalar_one_or_none = MagicMock(return_value=None)
+    fake_db = MagicMock()
+    fake_db.execute = AsyncMock(return_value=fake_result)
+
+    async def db_override():
+        return fake_db
+
+    app = _build_test_app(db_override=db_override)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.get(f"/choreo-orchestrate/plans/{plan_id}")
+
+    assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_get_plan_returns_404_for_legacy_plan_with_no_business_profile(monkeypatch):
+    """Pre-multi-tenancy plan (business_profile_id IS NULL) is hidden
+    rather than surfaced — fail closed when scoping evidence is absent."""
+    fake_repo = MagicMock()
+    fake_repo.get_plan_business_profile_id = AsyncMock(return_value=None)
     monkeypatch.setattr(
         choreo_orchestrate_api,
         "ChoreoOrchestrateRepository",
@@ -348,11 +534,17 @@ async def test_get_plan_returns_404_when_missing(monkeypatch):
 @pytest.mark.asyncio
 async def test_toggle_andon_returns_new_value(monkeypatch):
     fake_repo = MagicMock()
+    fake_repo.get_plan_business_profile_id = AsyncMock(return_value=UUID(_FIXED_BP_ID))
     fake_repo.set_andon = AsyncMock()
     monkeypatch.setattr(
         choreo_orchestrate_api,
         "ChoreoOrchestrateRepository",
         lambda: fake_repo,
+    )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "_assert_user_in_profile",
+        _noop_member_assert,
     )
 
     fake_db = AsyncMock()
@@ -379,6 +571,37 @@ async def test_toggle_andon_returns_new_value(monkeypatch):
     fake_db.commit.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_toggle_andon_returns_404_for_cross_tenant(monkeypatch):
+    fake_repo = MagicMock()
+    fake_repo.get_plan_business_profile_id = AsyncMock(
+        return_value=UUID("99999999-9999-9999-9999-999999999999"),
+    )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "ChoreoOrchestrateRepository",
+        lambda: fake_repo,
+    )
+
+    fake_result = MagicMock()
+    fake_result.scalar_one_or_none = MagicMock(return_value=None)
+    fake_db = MagicMock()
+    fake_db.execute = AsyncMock(return_value=fake_result)
+
+    async def db_override():
+        return fake_db
+
+    app = _build_test_app(db_override=db_override)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.post(
+            f"/choreo-orchestrate/plans/{uuid4()}/andon",
+            json={"andon": True},
+        )
+
+    assert resp.status_code == 404
+
+
 # --------------------------- Auth gate ---------------------------
 
 
@@ -396,7 +619,6 @@ async def test_publish_plan_requires_authentication():
         return fake_db
 
     app.dependency_overrides[get_db] = db_override
-    # NOTE: deliberately not overriding deps.get_current_user
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
@@ -406,18 +628,3 @@ async def test_publish_plan_requires_authentication():
         )
 
     assert resp.status_code in {401, 403, 422}
-
-
-# --------------------------- Documented gap ---------------------------
-
-
-def test_business_profile_scoping_is_a_documented_followup():
-    """This module ships without per-business-profile row scoping. The
-    follow-up migration adds business_profile_id to choreo_plans + the
-    matching dependency check; THIS test gets replaced with positive
-    scoping coverage at that point.
-    """
-    # If this test's docstring is the only thing keeping the gap visible,
-    # at least make it a hard signal in CI: bump it to a real scoping
-    # check the moment the column lands.
-    assert True

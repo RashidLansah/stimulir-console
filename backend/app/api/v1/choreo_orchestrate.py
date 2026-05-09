@@ -1,13 +1,18 @@
 """choreo_orchestrate REST API.
 
-Three endpoints. Authenticated; row-level (business profile) scoping is
-NOT yet enforced — a follow-up migration adds business_profile_id to
-choreo_plans and the matching FK + check, then this module flips on the
-guard. Documented in tests as a known gap.
+Three endpoints, all authenticated and scoped to a business profile
+the caller is a member of.
 
   POST   /plans                 publish a Plan and emit the Choreo event
   GET    /plans/{plan_id}       load plan + every handoff persisted
   POST   /plans/{plan_id}/andon toggle the andon flag (pauses new spawns)
+
+Multi-tenancy
+- POST requires plan.business_profile_id; user must be a ProfileMember
+  of that profile or the request is denied (403).
+- GET / andon: 404 if the plan's business_profile_id doesn't match a
+  profile the caller is a member of. Returning 404 (not 403) avoids
+  leaking the existence of plans across tenants.
 """
 from __future__ import annotations
 
@@ -17,10 +22,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.core.database import get_db
+from app.models.user import ProfileMember
 from app.services.choreo_orchestrate import (
     DEFAULT_TRIGGER_EVENT,
     Plan,
@@ -97,6 +104,53 @@ class AndonResponse(BaseModel):
 
 
 # =============================================================================
+# Multi-tenant scoping helpers
+# =============================================================================
+
+
+def _coerce_user_uuid(current_user: dict) -> UUID:
+    raw = str(current_user.get("id") or "").strip()
+    if not raw:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="missing user id",
+        )
+    try:
+        return UUID(raw)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid user id",
+        ) from exc
+
+
+async def _assert_user_in_profile(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    user_id: UUID,
+    not_found_status: int = status.HTTP_403_FORBIDDEN,
+) -> None:
+    """Raise HTTPException(403 / 404) when the user is not a member of
+    the named profile. POST uses 403 (intent to act on a known scope);
+    GET and andon use 404 to avoid leaking existence across tenants.
+    """
+    result = await db.execute(
+        select(ProfileMember.id).where(
+            ProfileMember.profile_id == business_profile_id,
+            ProfileMember.user_id == user_id,
+        )
+    )
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(
+            status_code=not_found_status,
+            detail="not a member of the target business profile"
+            if not_found_status == status.HTTP_403_FORBIDDEN
+            else "plan not found",
+        )
+
+
+# =============================================================================
 # Choreo event emission helper
 # =============================================================================
 
@@ -151,8 +205,12 @@ async def publish_plan_endpoint(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ) -> PublishPlanResponse:
-    """Validate a Plan, persist it, and emit the Choreo trigger event."""
-    _ = current_user  # auth gate only; no row-level scope yet
+    """Validate a Plan, persist it, and emit the Choreo trigger event.
+
+    Plans must declare `business_profile_id`; the caller is verified
+    against the profile membership table before persistence.
+    """
+    user_id = _coerce_user_uuid(current_user)
     try:
         plan = Plan.model_validate(payload.plan)
     except PlanValidationError as exc:
@@ -165,6 +223,26 @@ async def publish_plan_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"plan parse failed: {exc}",
         ) from exc
+
+    if not plan.business_profile_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="plan.business_profile_id is required",
+        )
+    try:
+        bp_id = UUID(plan.business_profile_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="plan.business_profile_id must be a UUID",
+        ) from exc
+
+    await _assert_user_in_profile(
+        db,
+        business_profile_id=bp_id,
+        user_id=user_id,
+        not_found_status=status.HTTP_403_FORBIDDEN,
+    )
 
     repo = ChoreoOrchestrateRepository()
     try:
@@ -189,10 +267,42 @@ async def get_plan_endpoint(
     current_user: dict = Depends(deps.get_current_user),
 ) -> PlanOut:
     """Return the full Plan row + all persisted handoffs in attempt
-    order per task. Useful for a chat UI rendering a "review in
-    progress" timeline."""
-    _ = current_user
+    order per task. Returns 404 when the plan doesn't exist OR when it
+    belongs to a profile the caller is not a member of (avoids leaking
+    cross-tenant existence)."""
+    user_id = _coerce_user_uuid(current_user)
     repo = ChoreoOrchestrateRepository()
+
+    # Scope check before full load: cheap and avoids returning data on
+    # an unauthorized hit.
+    try:
+        plan_bp_id = await repo.get_plan_business_profile_id(db, plan_id)
+    except Exception as exc:
+        message = str(exc).lower()
+        if "no row" in message or "no result" in message:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"plan {plan_id} not found",
+            ) from exc
+        logger.exception("choreo_orchestrate: failed to resolve plan %s", plan_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="failed to load plan",
+        ) from exc
+
+    if plan_bp_id is None:
+        # Pre-multi-tenancy plan — refuse to surface; covered by tests.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"plan {plan_id} not found",
+        )
+
+    await _assert_user_in_profile(
+        db,
+        business_profile_id=plan_bp_id,
+        user_id=user_id,
+        not_found_status=status.HTTP_404_NOT_FOUND,
+    )
 
     try:
         plan, handoffs = await repo.load_plan(db, plan_id)
@@ -259,9 +369,37 @@ async def toggle_andon_endpoint(
     """Raise or clear the andon flag. Set true to pause new spawns
     across the plan's subtree (a running task in flight finishes; new
     work is gated until cleared). Mirrors the Cursor plugin's
-    `:rotating_light:` semantics."""
-    _ = current_user
+    `:rotating_light:` semantics. 404 on cross-tenant access."""
+    user_id = _coerce_user_uuid(current_user)
     repo = ChoreoOrchestrateRepository()
+
+    try:
+        plan_bp_id = await repo.get_plan_business_profile_id(db, plan_id)
+    except Exception as exc:
+        message = str(exc).lower()
+        if "no row" in message or "no result" in message:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"plan {plan_id} not found",
+            ) from exc
+        logger.exception("choreo_orchestrate: failed to resolve plan %s", plan_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="failed to load plan",
+        ) from exc
+
+    if plan_bp_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"plan {plan_id} not found",
+        )
+    await _assert_user_in_profile(
+        db,
+        business_profile_id=plan_bp_id,
+        user_id=user_id,
+        not_found_status=status.HTTP_404_NOT_FOUND,
+    )
+
     try:
         await repo.set_andon(db, plan_id, payload.andon)
         await db.commit()
