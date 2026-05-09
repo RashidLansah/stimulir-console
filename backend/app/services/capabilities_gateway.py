@@ -2081,17 +2081,16 @@ CAPABILITY_KEY_ALIASES: dict[str, str] = {
     "simulate_content_chain": "generate_growth_content_chain",
     "substack_content_chain": "generate_growth_content_chain",
     "adaptive_intelligence_content_chain": "generate_growth_content_chain",
-    # Route the legacy capability key through the choreo wrapper so chat
-    # dispatches via the financial_modeling skill flow through the
-    # planner / worker / verifier layer + handoff streaming. The choreo
-    # handler's worker step still calls back to the legacy compiler via
-    # the gateway dispatcher in choreo_orchestrate_worker.
-    "generate_financial_model_workbook": "run_choreo_financial_model_workbook",
-    "financial_model": "run_choreo_financial_model_workbook",
-    "financial_model_workbook": "run_choreo_financial_model_workbook",
-    "generate_financial_model": "run_choreo_financial_model_workbook",
-    "build_financial_model": "run_choreo_financial_model_workbook",
-    "create_financial_model_workbook": "run_choreo_financial_model_workbook",
+    # NOTE: chat dispatch flips to choreo via the financial_modeling
+    # SKILL.md / schema.json (primary_capability =
+    # run_choreo_financial_model_workbook), NOT via gateway aliases.
+    # That keeps programmatic callers (tests, internal services) using
+    # generate_financial_model_workbook on the legacy synchronous path.
+    "financial_model": "generate_financial_model_workbook",
+    "financial_model_workbook": "generate_financial_model_workbook",
+    "generate_financial_model": "generate_financial_model_workbook",
+    "build_financial_model": "generate_financial_model_workbook",
+    "create_financial_model_workbook": "generate_financial_model_workbook",
 }
 
 
@@ -9569,6 +9568,59 @@ async def _handle_generate_financial_model_workbook(
             business_name=business_name,
         ):
             return _financial_model_workbook_queued_result(inv_id)
+
+    # LLM-driven extraction: when the caller supplied sourcePrompt but
+    # no structured assumptions, ask an LLM to convert the brief into
+    # the structured shape the deterministic compiler expects. Skip
+    # this when callers already passed structured assumptions (e.g.
+    # programmatic dispatch from a saved template). The compiler's
+    # legacy regex extraction still runs as fallback if the LLM step
+    # fails, so this layering doesn't break the existing direct path.
+    from app.services.financial_model_workbook import has_structured_financial_model_assumptions
+
+    if not has_structured_financial_model_assumptions(resolved_args):
+        try:
+            from app.services.financial_model_extraction import (
+                FinancialModelExtractionError,
+                extract_financial_model_assumptions,
+            )
+
+            extracted = await extract_financial_model_assumptions(
+                source_prompt=source_prompt,
+                currency=str(resolved_args.get("currency") or "").strip() or None,
+                timeline_months=(
+                    int(resolved_args["timelineMonths"])
+                    if resolved_args.get("timelineMonths") is not None
+                    else None
+                ),
+                title=str(resolved_args.get("title") or "").strip() or None,
+            )
+        except FinancialModelExtractionError as exc:
+            logger.warning(
+                "financial_model_workbook: LLM extraction failed (%s); "
+                "falling back to compiler regex path",
+                exc,
+            )
+        except Exception as exc:  # noqa: BLE001 - surface unexpected failures
+            logger.warning(
+                "financial_model_workbook: LLM extraction crashed (%s); "
+                "falling back to compiler regex path",
+                exc,
+            )
+        else:
+            existing = resolved_args.get("assumptions")
+            if isinstance(existing, dict):
+                merged = {**existing, **(extracted.get("assumptions") or extracted)}
+            else:
+                # Extractor's response IS the assumptions block
+                merged = dict(extracted)
+            # Pull non-assumption top-level fields that the extractor
+            # may surface (currency / timelineMonths) up to args so the
+            # compiler picks them up.
+            for promoted in ("currency", "timelineMonths"):
+                if promoted in merged and resolved_args.get(promoted) in (None, ""):
+                    resolved_args[promoted] = merged.pop(promoted)
+            resolved_args["assumptions"] = merged
 
     try:
         artifact = build_financial_model_workbook_artifact(

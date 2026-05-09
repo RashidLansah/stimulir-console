@@ -46,7 +46,7 @@
     "24 months"
   ],
   "output_format": "tool_intents",
-  "primary_capability": "generate_financial_model_workbook",
+  "primary_capability": "run_choreo_financial_model_workbook",
   "primary_capability_args": {
     "sourcePromptRef": "latest_user_message"
   },
