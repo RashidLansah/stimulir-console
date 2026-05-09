@@ -1,0 +1,60 @@
+"""Planner / worker / verifier pattern on top of the Choreo durable engine.
+
+This package adds the Cursor `/orchestrate` plugin pattern (Plan + Handoff +
+classified failures + verifier verdicts) as composable primitives. Workers
+and verifiers can be invoked from Choreo durable functions via `step.run`,
+or directly via `run_plan` for tests and short-path callers.
+
+The Choreo SDK already gives us durable step replay; this layer adds the
+*shape* of the work — what a plan looks like, what a worker hands off, how
+a failure is classified, what a verdict means.
+"""
+from app.services.choreo_orchestrate.failure_classifier import (
+    FailureClassification,
+    FailureMode,
+    FailureSignal,
+    RetryStrategy,
+    classify_failure,
+)
+from app.services.choreo_orchestrate.handoff import (
+    Handoff,
+    HandoffStatus,
+    VerifierVerdict,
+)
+from app.services.choreo_orchestrate.plan import (
+    Plan,
+    PlanValidationError,
+    Task,
+    TaskRunStatus,
+    TaskType,
+)
+from app.services.choreo_orchestrate.runner import (
+    PlanResult,
+    run_plan,
+)
+from app.services.choreo_orchestrate.spawner import (
+    FakeSpawner,
+    Spawner,
+    SpawnerError,
+)
+
+__all__ = [
+    "FailureClassification",
+    "FailureMode",
+    "FailureSignal",
+    "FakeSpawner",
+    "Handoff",
+    "HandoffStatus",
+    "Plan",
+    "PlanResult",
+    "PlanValidationError",
+    "RetryStrategy",
+    "Spawner",
+    "SpawnerError",
+    "Task",
+    "TaskRunStatus",
+    "TaskType",
+    "VerifierVerdict",
+    "classify_failure",
+    "run_plan",
+]
