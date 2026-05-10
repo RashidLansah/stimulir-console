@@ -71,11 +71,22 @@ def _extract_summary(result: dict[str, Any]) -> str:
 
 
 def _extract_artifacts(result: dict[str, Any]) -> list[dict[str, Any]]:
-    """Carry any artifact-shaped fields through to the Handoff."""
+    """Carry any artifact-shaped fields through to the Handoff.
+
+    Gateway handlers don't all use the same key. Common shapes:
+    - `artifact` (singular, used by some handlers)
+    - `artifacts` (plural list, used by growth handlers)
+    - `artifactPayload` (used by financial_model + companies_house —
+      the artifact dict goes here verbatim, with title/type/content)
+    - `cards[].payload` (ext-app cards carry artifact-shaped payloads)
+    """
     arts: list[dict[str, Any]] = []
     direct = result.get("artifact")
     if isinstance(direct, dict):
         arts.append(direct)
+    artifact_payload = result.get("artifactPayload")
+    if isinstance(artifact_payload, dict):
+        arts.append(artifact_payload)
     artifacts = result.get("artifacts")
     if isinstance(artifacts, list):
         for a in artifacts:

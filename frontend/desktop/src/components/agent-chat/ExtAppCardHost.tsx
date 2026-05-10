@@ -33,6 +33,7 @@ import {
   type RuntimeExtAppCard,
 } from '@/lib/api/capabilities';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
+import { useChoreoPlan } from '@/lib/hooks/useChoreoPlan';
 import { storeReturnTo } from '@/lib/navigation/continuity';
 import { useToast } from '@/components/ui/toaster';
 import { cn } from '@/lib/utils';
@@ -87,6 +88,7 @@ function cardIcon(card: RuntimeExtAppCard) {
   if (card.type === 'batch_approval_summary') return CheckSquare;
   if (card.type === 'sync_status') return RefreshCw;
   if (card.type === 'worker_dispatch_progress') return Cpu;
+  if (card.type === 'choreo_orchestrate_plan') return Workflow;
   if (card.type === 'growth_content_chain') return FileText;
   if (card.type === 'growth_research') return Building2;
   if (card.type === 'growth_radar_results') return Radar;
@@ -552,6 +554,128 @@ function SyncStatusBody({ card }: { card: RuntimeExtAppCard }) {
   );
 }
 
+function ChoreoOrchestratePlanBody({
+  card,
+  onOpenArtifact,
+}: {
+  card: RuntimeExtAppCard;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+}) {
+  const planId = String(card.payload?.planId || '').trim();
+  const { plan, handoffsByTask, statuses, quiescent, andon, error } = useChoreoPlan(planId || null);
+
+  if (!planId) {
+    return <p className="text-xs text-rose-700">Choreo card missing planId.</p>;
+  }
+  if (error && !plan) {
+    return <p className="text-xs text-rose-700">Failed to load plan: {error}</p>;
+  }
+  if (!plan) {
+    return (
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+        <span>Loading plan…</span>
+      </div>
+    );
+  }
+
+  const tasks = plan.plan.tasks;
+  const total = tasks.length;
+  const terminalCount = tasks.filter((t) => {
+    const s = statuses[t.name];
+    return s && s !== 'pending' && s !== 'running';
+  }).length;
+  const successCount = tasks.filter((t) => statuses[t.name] === 'success').length;
+  const errorCount = tasks.filter((t) => statuses[t.name] === 'error' || statuses[t.name] === 'blocked').length;
+  const progressPct = total > 0 ? Math.round((terminalCount / total) * 100) : 0;
+
+  // Pull artifact-shaped evidence from any handoff (esp. build-workbook).
+  const handoffArtifacts: ParsedArtifactPayload[] = [];
+  for (const taskName of Object.keys(handoffsByTask)) {
+    for (const h of handoffsByTask[taskName] || []) {
+      for (const a of h.artifacts || []) {
+        const parsed = artifactPayloadFromRecord(a);
+        if (parsed) handoffArtifacts.push(parsed);
+      }
+    }
+  }
+
+  const phaseLabel = quiescent
+    ? errorCount > 0 ? 'Completed with errors' : 'Complete'
+    : andon
+      ? 'Andon raised'
+      : 'Running';
+  const phaseColor = quiescent
+    ? errorCount > 0 ? 'text-rose-600' : 'text-emerald-600'
+    : andon
+      ? 'text-rose-600'
+      : 'text-amber-600';
+
+  return (
+    <div className="space-y-3">
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2 text-sm">
+          <span className={cn('font-semibold', phaseColor)}>{phaseLabel}</span>
+          <span className="text-xs text-muted-foreground">
+            {terminalCount}/{total} tasks · {progressPct}%
+          </span>
+        </div>
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+          <div
+            className={cn(
+              'h-full rounded-full transition-all duration-300',
+              quiescent && errorCount === 0
+                ? 'bg-emerald-500'
+                : quiescent
+                  ? 'bg-rose-500'
+                  : 'bg-amber-500',
+            )}
+            style={{ width: `${progressPct}%` }}
+          />
+        </div>
+      </div>
+      <ul className="space-y-1">
+        {tasks.map((task) => {
+          const taskStatus = statuses[task.name] || 'pending';
+          const attempts = handoffsByTask[task.name] || [];
+          const lastHandoff = attempts.length > 0 ? attempts[attempts.length - 1] : null;
+          const verdict = lastHandoff?.verdict;
+          const failureMode = lastHandoff?.failure_mode;
+          const statusClass =
+            taskStatus === 'success' ? 'bg-emerald-100 text-emerald-700'
+              : taskStatus === 'error' || taskStatus === 'blocked' ? 'bg-rose-100 text-rose-700'
+              : taskStatus === 'partial' ? 'bg-yellow-100 text-yellow-800'
+              : taskStatus === 'running' ? 'bg-amber-100 text-amber-700'
+              : 'bg-secondary text-muted-foreground';
+          return (
+            <li key={task.name} className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs">
+              <span className="font-mono text-[11px] text-muted-foreground">{task.type}</span>
+              <span className="font-medium text-foreground">{task.name}</span>
+              <span className={cn('rounded-full px-2 py-0.5 text-[10px] font-medium', statusClass)}>{taskStatus}</span>
+              {verdict ? <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] text-emerald-700">{verdict}</span> : null}
+              {failureMode ? <span className="rounded-full bg-rose-50 px-2 py-0.5 text-[10px] text-rose-700">{failureMode}</span> : null}
+              {lastHandoff?.summary ? (
+                <span className="ml-auto truncate max-w-[200px] text-muted-foreground" title={lastHandoff.summary}>
+                  {lastHandoff.summary}
+                </span>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+      {handoffArtifacts.map((artifact) => (
+        <ArtifactPreviewCard
+          key={`${artifact.identifier || artifact.id || artifact.title}:${artifact.type}`}
+          artifact={artifact}
+          status={card.status}
+          onOpenArtifact={onOpenArtifact}
+        />
+      ))}
+    </div>
+  );
+}
+
+
 function WorkerDispatchProgressBody({
   card,
   onOpenArtifact,
@@ -1011,6 +1135,7 @@ function EmbeddedCardBody({
       {card.type === 'batch_approval_summary' ? <BatchApprovalSummaryBody card={card} /> : null}
       {card.type === 'sync_status' ? <SyncStatusBody card={card} /> : null}
       {card.type === 'worker_dispatch_progress' ? <WorkerDispatchProgressBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
+      {card.type === 'choreo_orchestrate_plan' ? <ChoreoOrchestratePlanBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
       {card.type === 'growth_content_chain' ? <GrowthContentChainBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
       {card.type === 'growth_research' ? <GrowthResearchBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
       {card.type === 'growth_radar_results' ? <GrowthRadarResultsBody card={card} onOpenArtifact={onOpenArtifact} /> : null}

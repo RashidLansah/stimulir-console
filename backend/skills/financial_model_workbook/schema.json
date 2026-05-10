@@ -1,0 +1,33 @@
+{
+  "id": "financial_model_workbook",
+  "name": "Financial Model Workbook Generator",
+  "domain": "",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "generate financial model",
+    "create financial workbook",
+    "build financial model",
+    "financial model spreadsheet",
+    "generate financial spreadsheet",
+    "create financial projection",
+    "build a financial model",
+    "financial model excel",
+    "generate workbook",
+    "create financial model",
+    "make financial model",
+    "financial projection workbook",
+    "budget model spreadsheet",
+    "generate financial report workbook",
+    "P&L model",
+    "income statement model",
+    "cash flow model",
+    "financial forecast workbook",
+    "create a model",
+    "generate a model",
+    "build projection",
+    "financial modeling"
+  ],
+  "output_format": "tool_intent",
+  "requires_data": [],
+  "capability": "generate_financial_model_workbook"
+}
