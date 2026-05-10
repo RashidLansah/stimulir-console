@@ -2227,63 +2227,31 @@ export function WorkerStatusPopover({
 	              ) : null}
 	            </div>
 	          </div>
-	          <div className="flex gap-1 rounded-xl border border-border bg-card p-1">
-	            <button
-	              onClick={() => setActiveTab('ingestion')}
-	              className={cn(
-	                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
-	                activeTab === 'ingestion'
-	                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
-	                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-	              )}
-	            >
-	              Ingestion
-	            </button>
-	            <button
-	              onClick={() => setActiveTab('research')}
-	              className={cn(
-	                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
-	                activeTab === 'research'
-	                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
-	                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-	              )}
-	            >
-	              Research
-	            </button>
-              <button
-                onClick={() => setActiveTab('adapter')}
-                className={cn(
-                  "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
-                  activeTab === 'adapter'
-                    ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
-                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-                )}
-              >
-                Adapter
-              </button>
-	            <button
-	              onClick={() => setActiveTab('bookkeeper')}
-	              className={cn(
-	                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
-	                activeTab === 'bookkeeper'
-	                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
-	                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-	              )}
-	            >
-	              Bookkeeper
-	            </button>
-            <button
-              onClick={() => setActiveTab('choreo')}
-              className={cn(
-                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
-                activeTab === 'choreo'
-                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
-                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-              )}
-            >
-              Choreo
-            </button>
-	          </div>
+          <div className="max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] [touch-action:pan-x]">
+            <div className="inline-flex min-w-max items-center gap-1 rounded-xl border border-border bg-card p-1">
+              {([
+                { id: 'ingestion', label: 'Ingestion' },
+                { id: 'research', label: 'Research' },
+                { id: 'adapter', label: 'Adapter' },
+                { id: 'bookkeeper', label: 'Bookkeeper' },
+                { id: 'choreo', label: 'Choreo' },
+              ] as const).map(({ id, label }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveTab(id)}
+                  className={cn(
+                    'rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors',
+                    activeTab === id
+                      ? 'bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
 	        </div>
 
         {/* Ingestion Tab Content */}
