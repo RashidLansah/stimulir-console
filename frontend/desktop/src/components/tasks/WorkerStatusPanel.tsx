@@ -291,7 +291,7 @@ const CONTENT_CHAIN_PLATFORM_OPTIONS = [
 ];
 
 type WorkerTab = 'ingestion' | 'research' | 'adapter' | 'bookkeeper' | 'choreo';
-type GrowthWorkerTab = 'overview' | 'radar' | 'simulation' | 'leads' | 'playbook';
+type GrowthWorkerTab = 'overview' | 'radar' | 'simulation' | 'leads' | 'playbook' | 'choreo';
 type SignalWorkerMode = 'radar' | 'research';
 type PlaybookWorkerMode = 'builder' | 'content';
 type EngineeringWorkerSnapshot = NonNullable<WorkerStatusPopoverProps['engineeringSnapshot']>;
@@ -727,7 +727,12 @@ export function WorkerStatusPopover({
         { id: 'simulation', label: 'Market Sim', workerKey: 'market_simulation' },
         { id: 'leads', label: 'Leads' },
         { id: 'playbook', label: 'Playbook' },
+        { id: 'choreo', label: 'Choreo' },
       ] as Array<{ id: GrowthWorkerTab; label: string; workerKey?: string }>).filter((tab) => {
+        // Choreo is always available to any workspace member — the
+        // lane shows their own plans regardless of growth_worker
+        // platform feature gating.
+        if (tab.id === 'choreo') return true;
         if (!growthWorkerEnabled && !growthWorkerPreview) return false;
         if (!tab.workerKey) return true;
         const worker = getWorker(tab.workerKey);
@@ -1678,6 +1683,9 @@ export function WorkerStatusPopover({
                 {engineeringError}
               </div>
             ) : null}
+            <div className="mt-4 border-t border-border pt-4">
+              <ChoreoOrchestrateLane />
+            </div>
           </div>
         </div>
       </>
@@ -1988,7 +1996,59 @@ export function WorkerStatusPopover({
                   ) : null}
                 </div>
               ) : null}
+
+              {growthWorkerTab === 'choreo' ? (
+                <div
+                  data-testid="growth-worker-scroll-area"
+                  className="h-full min-h-0 overflow-y-auto overflow-x-hidden bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card"
+                >
+                  <ChoreoOrchestrateLane />
+                </div>
+              ) : null}
             </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  if (opsDomain === 'legal') {
+    // Legal currently has no domain workers — Choreo is the only lane.
+    return renderWorkerOverlay(
+      variant,
+      <>
+        <div
+          ref={panelRef}
+          data-testid="worker-status-popover"
+          className="fixed right-4 top-16 z-50 flex w-[420px] max-w-[calc(100vw-2rem)] flex-col rounded-2xl border border-border bg-white shadow-xl dark:bg-card"
+        >
+          <div className="flex shrink-0 items-center justify-between border-b border-border bg-card px-4 py-3">
+            <div className="flex items-center gap-2">
+              <div className="h-2 w-2 rounded-full bg-indigo-500" />
+              <span className="text-sm font-semibold text-foreground">Legal Worker</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                Choreo only
+              </span>
+              {!isScreen ? (
+                <button
+                  onClick={onClose}
+                  className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+                  title="Close"
+                >
+                  <X className="w-4 h-4 text-muted-foreground" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+          <div className="max-h-[70vh] overflow-y-auto p-4">
+            <ChoreoOrchestrateLane />
+          </div>
+          <div className="px-4 py-2 border-t border-border bg-secondary/20 text-center">
+            <span className="text-[10px] text-muted-foreground">
+              Choreo orchestrates planner / worker / verifier plans across the workspace
+            </span>
           </div>
         </div>
       </>
@@ -2759,9 +2819,6 @@ export function WorkerStatusPopover({
         {activeTab === 'choreo' && (
           <div className="max-h-[70vh] overflow-y-auto p-4">
             <ChoreoOrchestrateLane />
-            <div className="mt-3 border-t border-border px-1 pt-3 text-center text-[11px] text-muted-foreground">
-              Choreo orchestrates planner / worker / verifier plans with checkpoint replay, failure classification, and verifier verdicts. Each row expands to show task progress streaming live.
-            </div>
           </div>
         )}
 
