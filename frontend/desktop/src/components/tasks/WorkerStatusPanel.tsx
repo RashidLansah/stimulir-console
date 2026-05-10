@@ -691,7 +691,7 @@ export function WorkerStatusPopover({
   const [growthStatus, setGrowthStatus] = useState<GrowthOpsStatusResponse | null>(null);
   const [growthActivity, setGrowthActivity] = useState<GrowthWorkerActivityResponse | null>(null);
   const growthStatusInFlightRef = useRef(false);
-  const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('overview');
+  const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('radar');
   const [engineeringWorkerTab, setEngineeringWorkerTab] = useState<'developer' | 'choreo'>('developer');
   const [signalWorkerMode, setSignalWorkerMode] = useState<SignalWorkerMode>('radar');
   const [playbookWorkerMode, setPlaybookWorkerMode] = useState<PlaybookWorkerMode>('builder');
@@ -745,7 +745,7 @@ export function WorkerStatusPopover({
   useEffect(() => {
     if (!isGrowthOps) return;
     if (growthTabs.length === 0) {
-      setGrowthWorkerTab('overview');
+      setGrowthWorkerTab('radar');
       return;
     }
     if (!growthTabs.some((tab) => tab.id === growthWorkerTab)) {

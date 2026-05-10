@@ -1,0 +1,28 @@
+{
+  "id": "growth_overview",
+  "name": "Growth Overview",
+  "domain": "growth_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "growth overview",
+    "growth scorecard",
+    "growth dashboard",
+    "growth at a glance",
+    "growth snapshot",
+    "growth state",
+    "where are we on growth",
+    "growth workspace overview",
+    "show me growth",
+    "scorecard",
+    "pipeline scorecard",
+    "growth metrics",
+    "growth health",
+    "growth summary"
+  ],
+  "output_format": "tool_intents",
+  "primary_capability": "run_growth_overview",
+  "primary_capability_args": {},
+  "auto_dispatch_on_empty_tool_intent": true,
+  "requires_data": ["business_profile"],
+  "inline": false
+}

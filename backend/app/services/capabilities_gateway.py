@@ -1303,6 +1303,32 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ),
         output_schema=_object_schema({"result": {"type": "object"}}, required=("result",)),
     ),
+    "run_growth_overview": CapabilityDefinition(
+        key="run_growth_overview",
+        kind="action",
+        title="Run Growth Overview",
+        description=(
+            "Render the Growth Scorecard as an ext-app card in chat. "
+            "Composes signals captured / qualified, pipeline value, "
+            "conversion rate, top bottlenecks, recommendations, and "
+            "experiment status from the active business profile's "
+            "live growth data. Replaces the GrowthOverview tab that "
+            "previously lived inside the Worker popover."
+        ),
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "cards": {"type": "array"},
+            },
+            required=("success",),
+        ),
+    ),
     "run_growth_research": CapabilityDefinition(
         key="run_growth_research",
         kind="action",
@@ -7068,6 +7094,49 @@ async def _handle_generate_growth_content_chain(
     }
 
 
+async def _handle_run_growth_overview(
+    *,
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Render the growth scorecard as an ext-app card.
+
+    The card is a thin handle: payload carries `requestedAt` and
+    `businessProfileId` so the frontend can mount the live
+    GrowthOverview component (which fetches its own metrics /
+    bottlenecks / recommendations from the existing growth APIs).
+    Keeping the data-fetch on the frontend avoids duplicating the
+    aggregation logic and keeps the card payload small.
+    """
+    tenant_scope = _require_authorized_scope(authorized_scope, "run_growth_overview")
+    invocation_id = str(invocation.id) if invocation else ""
+    business_profile_id = str(tenant_scope.business_profile_id)
+    return {
+        "success": True,
+        "summary": "Growth scorecard rendered.",
+        "cards": [
+            {
+                "cardId": f"growth-overview:{invocation_id or business_profile_id}",
+                "type": "growth_overview",
+                "status": "complete",
+                "title": "Growth scorecard",
+                "subtitle": "Live snapshot of pipeline, signals, and bottlenecks",
+                "payload": {
+                    "invocationId": invocation_id,
+                    "businessProfileId": business_profile_id,
+                    "requestedAt": datetime.utcnow().isoformat() + "Z",
+                    "appId": "growth-overview",
+                },
+            }
+        ],
+        "uiActions": [
+            _toast("info", "Growth scorecard rendered."),
+        ],
+    }
+
+
 async def _handle_run_growth_research(
     *,
     db: AsyncSession,
@@ -10569,6 +10638,7 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "execute_action_proposal": _handle_execute_action_proposal,
     "run_growth_radar": _handle_run_growth_radar,
     "run_growth_radar_search": _handle_run_growth_radar_search,
+    "run_growth_overview": _handle_run_growth_overview,
     "run_growth_research": _handle_run_growth_research,
     "run_growth_experiment": _handle_run_growth_experiment,
     "generate_growth_content_chain": _handle_generate_growth_content_chain,

@@ -32,7 +32,9 @@ export type KnownExtAppCardType =
   | 'engineering_integration_summary'
   | 'engineering_pull_request_summary'
   | 'engineering_linear_issue_summary'
-  | 'growth_lead_summary';
+  | 'growth_lead_summary'
+  | 'growth_overview'
+  | 'choreo_orchestrate_plan';
 export type ExtAppCardType = KnownExtAppCardType | (string & {});
 export type ExtAppCardStatus =
   | 'pending'

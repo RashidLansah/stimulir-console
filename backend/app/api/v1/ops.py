@@ -178,9 +178,9 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
     ],
     "growth": [
         {
-            "key": "search-signals",
-            "label": "Search signals",
-            "prompt": "Show me the latest demand signals and flag the ones worth qualifying.",
+            "key": "growth-overview",
+            "label": "Growth overview",
+            "prompt": "Give me a growth overview: signals captured this period, qualified leads, pipeline value, conversion rate, top bottlenecks, and the next recommended move. Render as the growth scorecard.",
         },
         {
             "key": "pipeline-status",

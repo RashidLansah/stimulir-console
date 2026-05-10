@@ -34,6 +34,7 @@ import {
 } from '@/lib/api/capabilities';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { useChoreoPlan } from '@/lib/hooks/useChoreoPlan';
+import { GrowthOverview } from '@/components/growth/GrowthOverview';
 import { storeReturnTo } from '@/lib/navigation/continuity';
 import { useToast } from '@/components/ui/toaster';
 import { cn } from '@/lib/utils';
@@ -89,6 +90,7 @@ function cardIcon(card: RuntimeExtAppCard) {
   if (card.type === 'sync_status') return RefreshCw;
   if (card.type === 'worker_dispatch_progress') return Cpu;
   if (card.type === 'choreo_orchestrate_plan') return Workflow;
+  if (card.type === 'growth_overview') return BarChart3;
   if (card.type === 'growth_content_chain') return FileText;
   if (card.type === 'growth_research') return Building2;
   if (card.type === 'growth_radar_results') return Radar;
@@ -553,6 +555,25 @@ function SyncStatusBody({ card }: { card: RuntimeExtAppCard }) {
     </div>
   );
 }
+
+function GrowthOverviewBody({ card }: { card: RuntimeExtAppCard }) {
+  // Mounts the live growth scorecard inline. The card is a thin
+  // handle (just carries businessProfileId + requestedAt timestamp);
+  // GrowthOverview fetches its own data from the existing growth
+  // APIs so we don't duplicate the aggregation logic on the backend.
+  const requestedAt = String(card.payload?.requestedAt || '').trim();
+  return (
+    <div className="space-y-2">
+      {requestedAt ? (
+        <p className="text-[11px] text-muted-foreground">
+          Snapshot fetched {new Date(requestedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+        </p>
+      ) : null}
+      <GrowthOverview compact />
+    </div>
+  );
+}
+
 
 function ChoreoOrchestratePlanBody({
   card,
@@ -1138,6 +1159,7 @@ function EmbeddedCardBody({
       {card.type === 'choreo_orchestrate_plan' ? <ChoreoOrchestratePlanBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
       {card.type === 'growth_content_chain' ? <GrowthContentChainBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
       {card.type === 'growth_research' ? <GrowthResearchBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
+      {card.type === 'growth_overview' ? <GrowthOverviewBody card={card} /> : null}
       {card.type === 'growth_radar_results' ? <GrowthRadarResultsBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
       {card.type === 'growth_signal_grid' ? (
         <div className="space-y-3">
