@@ -692,6 +692,7 @@ export function WorkerStatusPopover({
   const [growthActivity, setGrowthActivity] = useState<GrowthWorkerActivityResponse | null>(null);
   const growthStatusInFlightRef = useRef(false);
   const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('overview');
+  const [engineeringWorkerTab, setEngineeringWorkerTab] = useState<'developer' | 'choreo'>('developer');
   const [signalWorkerMode, setSignalWorkerMode] = useState<SignalWorkerMode>('radar');
   const [playbookWorkerMode, setPlaybookWorkerMode] = useState<PlaybookWorkerMode>('builder');
   const [contentTopic, setContentTopic] = useState('');
@@ -1526,20 +1527,34 @@ export function WorkerStatusPopover({
         >
           <div className="flex shrink-0 items-center justify-between border-b border-border bg-white px-4 py-3 dark:bg-card">
             <div className="flex items-center gap-2">
-              <div className={cn('h-2 w-2 rounded-full', runStateLabel === 'Running' ? 'bg-emerald-500 animate-pulse' : 'bg-indigo-500')} />
-              <span className="text-sm font-semibold text-foreground">Developer Worker</span>
+              <div className={cn(
+                'h-2 w-2 rounded-full',
+                engineeringWorkerTab === 'developer'
+                  ? (runStateLabel === 'Running' ? 'bg-emerald-500 animate-pulse' : 'bg-indigo-500')
+                  : 'bg-gray-400',
+              )} />
+              <span className="text-sm font-semibold text-foreground">Engineering Worker</span>
             </div>
             <div className="flex items-center gap-2">
               <div className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                Worker {runStateLabel}
+                {engineeringWorkerTab === 'developer' ? `Worker ${runStateLabel}` : 'Choreo'}
               </div>
               <button
-                onClick={() => void fetchEngineeringSnapshot(true)}
-                disabled={refreshing || Boolean(engineeringSnapshot)}
+                onClick={() => {
+                  if (engineeringWorkerTab === 'developer') {
+                    void fetchEngineeringSnapshot(true);
+                  }
+                  // Choreo lane self-polls; manual refresh is a no-op.
+                }}
+                disabled={
+                  engineeringWorkerTab === 'developer'
+                    ? (refreshing || Boolean(engineeringSnapshot))
+                    : false
+                }
                 className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50"
-                title={engineeringSnapshot ? 'Status follows the active engineering board' : 'Refresh developer worker'}
+                title={engineeringWorkerTab === 'developer' ? (engineeringSnapshot ? 'Status follows the active engineering board' : 'Refresh developer worker') : 'Choreo lane refreshes itself every 5s'}
               >
-                <RefreshCw className={cn('w-4 h-4 text-muted-foreground', refreshing && !engineeringSnapshot && 'animate-spin')} />
+                <RefreshCw className={cn('w-4 h-4 text-muted-foreground', refreshing && engineeringWorkerTab === 'developer' && !engineeringSnapshot && 'animate-spin')} />
               </button>
               {!isScreen ? (
                 <button
@@ -1554,7 +1569,37 @@ export function WorkerStatusPopover({
               )}
             </div>
           </div>
+          <div className="shrink-0 px-3 pt-3">
+            <div className="flex gap-1 rounded-xl border border-border bg-card p-1">
+              <button
+                onClick={() => setEngineeringWorkerTab('developer')}
+                className={cn(
+                  "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
+                  engineeringWorkerTab === 'developer'
+                    ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
+                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
+                )}
+              >
+                Developer
+              </button>
+              <button
+                onClick={() => setEngineeringWorkerTab('choreo')}
+                className={cn(
+                  "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
+                  engineeringWorkerTab === 'choreo'
+                    ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
+                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
+                )}
+              >
+                Choreo
+              </button>
+            </div>
+          </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-3 scrollbar-hide">
+            {engineeringWorkerTab === 'choreo' ? (
+              <ChoreoOrchestrateLane />
+            ) : (
+            <>
             <div className="mb-3 grid grid-cols-2 gap-2">
               <div className="rounded-lg border border-yellow-200 bg-yellow-100/40 p-2 text-center">
                 <div className="text-lg font-semibold text-yellow-700">{effectiveEngineeringSnapshot?.backlog ?? 0}</div>
@@ -1683,9 +1728,8 @@ export function WorkerStatusPopover({
                 {engineeringError}
               </div>
             ) : null}
-            <div className="mt-4 border-t border-border pt-4">
-              <ChoreoOrchestrateLane />
-            </div>
+            </>
+            )}
           </div>
         </div>
       </>
@@ -2024,6 +2068,7 @@ export function WorkerStatusPopover({
           right: '16px',
           width: '420px',
           maxWidth: 'calc(100vw - 32px)',
+          height: '640px',
           maxHeight: 'calc(100vh - 80px)',
           zIndex: 11000,
         };
