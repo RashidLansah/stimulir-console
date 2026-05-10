@@ -290,12 +290,12 @@ const CONTENT_CHAIN_PLATFORM_OPTIONS = [
   { id: 'facebook', label: 'Facebook' },
 ];
 
-type WorkerTab = 'ingestion' | 'research' | 'adapter' | 'bookkeeper';
+type WorkerTab = 'ingestion' | 'research' | 'adapter' | 'bookkeeper' | 'choreo';
 type GrowthWorkerTab = 'overview' | 'radar' | 'simulation' | 'leads' | 'playbook';
 type SignalWorkerMode = 'radar' | 'research';
 type PlaybookWorkerMode = 'builder' | 'content';
 type EngineeringWorkerSnapshot = NonNullable<WorkerStatusPopoverProps['engineeringSnapshot']>;
-const WORKER_TABS: WorkerTab[] = ['ingestion', 'research', 'adapter', 'bookkeeper'];
+const WORKER_TABS: WorkerTab[] = ['ingestion', 'research', 'adapter', 'bookkeeper', 'choreo'];
 const VIEW_MODES: ViewMode[] = ['overview', 'researched', 'failed', 'task-detail'];
 
 function renderWorkerOverlay(variant: 'popover' | 'screen', content: ReactNode): ReactNode {
@@ -2064,6 +2064,8 @@ export function WorkerStatusPopover({
 	                    ? (isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400")
                       : activeTab === 'adapter'
                         ? (adapterActive ? "bg-green-500 animate-pulse" : adapterBlocked ? "bg-red-500" : "bg-gray-400")
+                      : activeTab === 'choreo'
+                        ? "bg-gray-400"
 	                    : (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
 	              )} />
 		              <span className="text-sm font-semibold text-foreground">Finance Worker</span>
@@ -2079,6 +2081,9 @@ export function WorkerStatusPopover({
                       fetchStatus(true);
                     } else if (activeTab === 'adapter') {
                       fetchAdaptiveReflectionStatus();
+                    } else if (activeTab === 'choreo') {
+                      // Choreo lane self-polls every 5s; manual refresh is
+                      // a no-op here — the lane's own state handles it.
                     } else {
                       setBookkeeperLoading(true);
                       fetchBookkeeperStatus(true);
@@ -2145,6 +2150,17 @@ export function WorkerStatusPopover({
 	            >
 	              Bookkeeper
 	            </button>
+            <button
+              onClick={() => setActiveTab('choreo')}
+              className={cn(
+                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
+                activeTab === 'choreo'
+                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
+                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
+              )}
+            >
+              Choreo
+            </button>
 	          </div>
 	        </div>
 
@@ -2726,19 +2742,25 @@ export function WorkerStatusPopover({
 
         {/* Adapter Tab Content */}
         {activeTab === 'adapter' && (
-          <div className="max-h-[70vh] overflow-y-auto p-4 space-y-4">
+          <div className="max-h-[70vh] overflow-y-auto p-4">
             <AdaptiveReflectionPanel
               reflection={adaptiveReflection}
               loading={adaptiveReflectionLoading}
               error={adaptiveReflectionError}
               formatTimeAgo={formatTimeAgo}
             />
-            <div className="border-t border-border pt-4">
-              <ChoreoOrchestrateLane />
-            </div>
             <div className="mt-3 border-t border-border px-1 pt-3 text-center text-[11px] text-muted-foreground">
               Adapter turns live chat feedback, corrections, and failed skill outcomes into adapter generation work.
-              Choreo Orchestrator lane shows checkpoint-driven planner/worker/verifier plans across the workspace.
+            </div>
+          </div>
+        )}
+
+        {/* Choreo Tab Content */}
+        {activeTab === 'choreo' && (
+          <div className="max-h-[70vh] overflow-y-auto p-4">
+            <ChoreoOrchestrateLane />
+            <div className="mt-3 border-t border-border px-1 pt-3 text-center text-[11px] text-muted-foreground">
+              Choreo orchestrates planner / worker / verifier plans with checkpoint replay, failure classification, and verifier verdicts. Each row expands to show task progress streaming live.
             </div>
           </div>
         )}
@@ -2936,6 +2958,8 @@ export function WorkerStatusPopover({
               ? 'Research improves confidence | Human review required for approval'
               : activeTab === 'adapter'
               ? 'Adapter learns from skill feedback and generates local adapter work'
+              : activeTab === 'choreo'
+              ? 'Choreo orchestrates planner / worker / verifier plans across the workspace'
               : 'Bookkeeper syncs verified tasks to your systems automatically'}
           </span>
 	        </div>
