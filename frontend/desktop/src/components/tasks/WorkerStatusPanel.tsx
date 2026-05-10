@@ -12,6 +12,7 @@ import { GrowthOverview } from '@/components/growth/GrowthOverview';
 import { LeadDiscovery } from '@/components/growth/LeadDiscovery';
 import { PlaybookBuilder } from '@/components/growth/PlaybookBuilder';
 import { contentChainApi, growthOpsApi, growthResearchApi, workerApi, type GrowthOpsStatusResponse, type GrowthWorkerActivityResponse } from '@/lib/api/growth';
+import { ChoreoOrchestrateLane } from '@/components/tasks/ChoreoOrchestrateLane';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
@@ -2725,15 +2726,19 @@ export function WorkerStatusPopover({
 
         {/* Adapter Tab Content */}
         {activeTab === 'adapter' && (
-          <div className="max-h-[70vh] overflow-y-auto p-4">
+          <div className="max-h-[70vh] overflow-y-auto p-4 space-y-4">
             <AdaptiveReflectionPanel
               reflection={adaptiveReflection}
               loading={adaptiveReflectionLoading}
               error={adaptiveReflectionError}
               formatTimeAgo={formatTimeAgo}
             />
+            <div className="border-t border-border pt-4">
+              <ChoreoOrchestrateLane />
+            </div>
             <div className="mt-3 border-t border-border px-1 pt-3 text-center text-[11px] text-muted-foreground">
               Adapter turns live chat feedback, corrections, and failed skill outcomes into adapter generation work.
+              Choreo Orchestrator lane shows checkpoint-driven planner/worker/verifier plans across the workspace.
             </div>
           </div>
         )}

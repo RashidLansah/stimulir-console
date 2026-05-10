@@ -75,6 +75,25 @@ class PublishPlanResponse(BaseModel):
     )
 
 
+class PlanListItem(BaseModel):
+    plan_id: str
+    session_id: str
+    root_slug: str
+    summary: str
+    statuses: dict[str, str]
+    andon: bool
+    created_at: str
+    updated_at: str
+    is_active: bool = Field(
+        description="True when at least one task is still pending or running.",
+    )
+
+
+class PlanListResponse(BaseModel):
+    plans: list[PlanListItem]
+    active_count: int
+
+
 class HandoffOut(BaseModel):
     target: str
     attempt: int
@@ -265,6 +284,66 @@ async def publish_plan_endpoint(
 
     event_id = await _emit_published_event(plan_id)
     return PublishPlanResponse(plan_id=str(plan_id), event_id=event_id)
+
+
+@router.get("/plans", response_model=PlanListResponse)
+async def list_plans_endpoint(
+    business_profile_id: UUID,
+    active_only: bool = False,
+    limit: int = 25,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+) -> PlanListResponse:
+    """Recent plans scoped to a business profile. Used by the
+    workspace-level worker-status popover to surface choreo
+    orchestrator activity alongside the other worker lanes.
+
+    `active_only=true` returns only plans whose state_json has at
+    least one pending / running task.
+    """
+    user_id = _coerce_user_uuid(current_user)
+    await _assert_user_in_profile(
+        db,
+        business_profile_id=business_profile_id,
+        user_id=user_id,
+        not_found_status=status.HTTP_403_FORBIDDEN,
+    )
+    limit = max(1, min(int(limit or 25), 100))
+
+    from app.models.choreo_orchestrate import ChoreoPlanRow
+
+    stmt = (
+        select(ChoreoPlanRow)
+        .where(ChoreoPlanRow.business_profile_id == business_profile_id)
+        .order_by(ChoreoPlanRow.updated_at.desc())
+        .limit(limit)
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+
+    items: list[PlanListItem] = []
+    active_count = 0
+    in_flight = {TaskRunStatus.PENDING.value, TaskRunStatus.RUNNING.value}
+    for row in rows:
+        statuses = row.state_json if isinstance(row.state_json, dict) else {}
+        is_active = any(s in in_flight for s in statuses.values())
+        if active_only and not is_active:
+            continue
+        if is_active:
+            active_count += 1
+        items.append(
+            PlanListItem(
+                plan_id=str(row.id),
+                session_id=row.session_id,
+                root_slug=row.root_slug,
+                summary=row.summary or "",
+                statuses=statuses,
+                andon=bool(row.andon),
+                created_at=row.created_at.isoformat() if row.created_at else "",
+                updated_at=row.updated_at.isoformat() if row.updated_at else "",
+                is_active=is_active,
+            )
+        )
+    return PlanListResponse(plans=items, active_count=active_count)
 
 
 @router.get("/plans/{plan_id}", response_model=PlanOut)

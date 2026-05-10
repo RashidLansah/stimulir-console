@@ -120,7 +120,37 @@ export interface FailureEventPayload {
   error_text: string | null;
 }
 
+export interface PlanListItem {
+  plan_id: string;
+  session_id: string;
+  root_slug: string;
+  summary: string;
+  statuses: Record<string, TaskRunStatus>;
+  andon: boolean;
+  created_at: string;
+  updated_at: string;
+  is_active: boolean;
+}
+
+export interface PlanListResponse {
+  plans: PlanListItem[];
+  active_count: number;
+}
+
 const choreoApi = {
+  async list(
+    businessProfileId: string,
+    options?: { activeOnly?: boolean; limit?: number },
+  ): Promise<PlanListResponse> {
+    const params = new URLSearchParams({ business_profile_id: businessProfileId });
+    if (options?.activeOnly) params.set('active_only', 'true');
+    if (options?.limit) params.set('limit', String(options.limit));
+    const { data } = await apiClient.get<PlanListResponse>(
+      `/api/v1/choreo-orchestrate/plans?${params.toString()}`,
+    );
+    return data;
+  },
+
   async publish(plan: ChoreoPlanSpec): Promise<PublishPlanResponse> {
     const { data } = await apiClient.post<PublishPlanResponse>(
       '/api/v1/choreo-orchestrate/plans',
