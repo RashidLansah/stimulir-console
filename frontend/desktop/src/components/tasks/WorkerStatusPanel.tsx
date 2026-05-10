@@ -1570,29 +1570,29 @@ export function WorkerStatusPopover({
             </div>
           </div>
           <div className="shrink-0 px-3 pt-3">
-            <div className="flex gap-1 rounded-xl border border-border bg-card p-1">
-              <button
-                onClick={() => setEngineeringWorkerTab('developer')}
-                className={cn(
-                  "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
-                  engineeringWorkerTab === 'developer'
-                    ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
-                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-                )}
-              >
-                Developer
-              </button>
-              <button
-                onClick={() => setEngineeringWorkerTab('choreo')}
-                className={cn(
-                  "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
-                  engineeringWorkerTab === 'choreo'
-                    ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
-                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-                )}
-              >
-                Choreo
-              </button>
+            <div className="flex shrink-0 justify-center">
+              <div className="max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] [touch-action:pan-x]">
+                <div className="inline-flex min-w-max items-center gap-1 rounded-xl border border-border bg-white p-1 dark:bg-card">
+                  {([
+                    { id: 'developer', label: 'Developer' },
+                    { id: 'choreo', label: 'Choreo' },
+                  ] as const).map(({ id, label }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setEngineeringWorkerTab(id)}
+                      className={cn(
+                        'rounded-lg px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors',
+                        engineeringWorkerTab === id
+                          ? 'bg-white text-foreground shadow-sm border border-border dark:bg-card'
+                          : 'text-muted-foreground hover:text-foreground hover:bg-secondary/20',
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-3 scrollbar-hide">
@@ -2208,29 +2208,31 @@ export function WorkerStatusPopover({
 	              ) : null}
 	            </div>
 	          </div>
-          <div className="max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] [touch-action:pan-x]">
-            <div className="inline-flex min-w-max items-center gap-1 rounded-xl border border-border bg-card p-1">
-              {([
-                { id: 'ingestion', label: 'Ingestion' },
-                { id: 'research', label: 'Research' },
-                { id: 'adapter', label: 'Adapter' },
-                { id: 'bookkeeper', label: 'Bookkeeper' },
-                { id: 'choreo', label: 'Choreo' },
-              ] as const).map(({ id, label }) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setActiveTab(id)}
-                  className={cn(
-                    'rounded-lg px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors',
-                    activeTab === id
-                      ? 'bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]'
-                      : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50',
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
+          <div className="flex shrink-0 justify-center">
+            <div className="max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] [touch-action:pan-x]">
+              <div className="inline-flex min-w-max items-center gap-1 rounded-xl border border-border bg-white p-1 dark:bg-card">
+                {([
+                  { id: 'ingestion', label: 'Ingestion' },
+                  { id: 'research', label: 'Research' },
+                  { id: 'adapter', label: 'Adapter' },
+                  { id: 'bookkeeper', label: 'Bookkeeper' },
+                  { id: 'choreo', label: 'Choreo' },
+                ] as const).map(({ id, label }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setActiveTab(id)}
+                    className={cn(
+                      'rounded-lg px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors',
+                      activeTab === id
+                        ? 'bg-white text-foreground shadow-sm border border-border dark:bg-card'
+                        : 'text-muted-foreground hover:text-foreground hover:bg-secondary/20',
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 	        </div>
