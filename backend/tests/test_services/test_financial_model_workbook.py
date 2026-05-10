@@ -312,8 +312,32 @@ async def test_generate_financial_model_workbook_resolves_latest_user_message_re
 
 
 @pytest.mark.asyncio
-async def test_generate_financial_model_workbook_rejects_latest_user_message_without_assumptions():
-    with pytest.raises(CapabilityExecutionError, match="material user-provided assumptions"):
+async def test_generate_financial_model_workbook_rejects_thin_prompt(monkeypatch):
+    """A thin prompt (no real modeling intent) is rejected because the
+    LLM extractor returns nothing usable and the compiler then fails
+    its has_financial_model_generation_inputs gate. The error surfaces
+    as a CapabilityExecutionError; exact wording depends on whether
+    the extractor or the compiler raised."""
+    from app.services.financial_model_extraction import (
+        FinancialModelExtractionError,
+    )
+
+    async def thin_extractor(**_kwargs):
+        raise FinancialModelExtractionError("no meaningful assumptions in prompt")
+
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.extract_financial_model_assumptions",
+        thin_extractor,
+        raising=False,
+    )
+    # capabilities_gateway imports the extractor lazily inside the handler,
+    # so patch the source module too.
+    monkeypatch.setattr(
+        "app.services.financial_model_extraction.extract_financial_model_assumptions",
+        thin_extractor,
+    )
+
+    with pytest.raises(CapabilityExecutionError, match="extraction failed"):
         await _handle_generate_financial_model_workbook(
             scope={
                 "monthKey": "2026-04",
@@ -330,7 +354,30 @@ async def test_generate_financial_model_workbook_rejects_latest_user_message_wit
 
 
 @pytest.mark.asyncio
-async def test_generate_financial_model_workbook_accepts_rich_latest_user_message_ref():
+async def test_generate_financial_model_workbook_accepts_llm_extracted_assumptions(monkeypatch):
+    """The handler runs the LLM extractor on a sourcePrompt, merges the
+    structured output into args.assumptions, and the deterministic
+    compiler builds the workbook from those structured assumptions
+    only (sourcePrompt is blanked before reaching the compiler)."""
+
+    async def fake_extractor(*, source_prompt, currency=None, timeline_months=None, **_kwargs):
+        # Return a structured assumptions dict using the exact nested
+        # keys the compiler reads from args (postRaiseNonPayrollOpEx,
+        # not postRaiseNonPayroll). With the regex fallback removed,
+        # the LLM extractor MUST emit the compiler's canonical shape
+        # — there's no longer a regex path to reconcile alternate
+        # naming behind the scenes.
+        fixed = dict(FULL_STRUCTURED_ASSUMPTIONS)
+        # Rename key the compiler actually reads via _amount_from_args
+        if "postRaiseNonPayroll" in fixed:
+            fixed["postRaiseNonPayrollOpEx"] = fixed.pop("postRaiseNonPayroll")
+        return fixed
+
+    monkeypatch.setattr(
+        "app.services.financial_model_extraction.extract_financial_model_assumptions",
+        fake_extractor,
+    )
+
     result = await _handle_generate_financial_model_workbook(
         scope={
             "monthKey": "2026-04",
@@ -347,6 +394,49 @@ async def test_generate_financial_model_workbook_accepts_rich_latest_user_messag
     dashboard = next(sheet for sheet in payload["model"]["sheets"] if sheet["id"] == "dashboard")
     assert dashboard["rows"][0]["m12"] == 31_000
     assert dashboard["rows"][0]["m24"] == 63_000
+
+
+@pytest.mark.asyncio
+async def test_generate_financial_model_workbook_blanks_source_prompt_after_extraction(monkeypatch):
+    """Once the LLM has extracted structured assumptions, sourcePrompt
+    must be empty before the compiler runs — otherwise the compiler's
+    legacy regex code would silently re-extract from the prompt and
+    contradict the LLM. This test pins the no-fallback contract."""
+    captured: dict = {}
+
+    async def fake_extractor(*, source_prompt, **_kwargs):
+        return dict(FULL_STRUCTURED_ASSUMPTIONS)
+
+    def fake_build(args, **_kwargs):
+        captured["sourcePrompt"] = args.get("sourcePrompt")
+        captured["assumptions"] = args.get("assumptions")
+        # Return a minimal valid artifact so the handler completes.
+        return {
+            "title": "x",
+            "type": WORKBOOK_ARTIFACT_TYPE,
+            "content": json.dumps({"model": {"sheets": []}}),
+        }
+
+    monkeypatch.setattr(
+        "app.services.financial_model_extraction.extract_financial_model_assumptions",
+        fake_extractor,
+    )
+    monkeypatch.setattr(
+        "app.services.financial_model_workbook.build_financial_model_workbook_artifact",
+        fake_build,
+    )
+
+    await _handle_generate_financial_model_workbook(
+        scope={"latestUserMessage": MIX_ONLY_SCENARIO_PROMPT},
+        args={"sourcePromptRef": "latest_user_message", "currency": "GBP", "timelineMonths": 24},
+        authorized_scope=SimpleNamespace(profile=SimpleNamespace(name="Stimulir")),
+    )
+
+    assert captured["sourcePrompt"] == "", (
+        "sourcePrompt must be blanked before the compiler runs so it "
+        "can't silently re-extract via regex behind the LLM's back"
+    )
+    assert captured["assumptions"] == FULL_STRUCTURED_ASSUMPTIONS
 
 
 @pytest.mark.asyncio

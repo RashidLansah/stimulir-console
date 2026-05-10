@@ -9569,22 +9569,21 @@ async def _handle_generate_financial_model_workbook(
         ):
             return _financial_model_workbook_queued_result(inv_id)
 
-    # LLM-driven extraction: when the caller supplied sourcePrompt but
-    # no structured assumptions, ask an LLM to convert the brief into
-    # the structured shape the deterministic compiler expects. Skip
-    # this when callers already passed structured assumptions (e.g.
-    # programmatic dispatch from a saved template). The compiler's
-    # legacy regex extraction still runs as fallback if the LLM step
-    # fails, so this layering doesn't break the existing direct path.
+    # LLM-driven extraction is the ONLY extraction path.
+    # No silent regex fallback: a failed extraction surfaces as a
+    # capability error so the chat / progress page sees a real
+    # postmortem instead of a quietly-different workbook.
+    # Programmatic callers passing structured assumptions skip
+    # extraction; their behavior is unchanged.
     from app.services.financial_model_workbook import has_structured_financial_model_assumptions
 
     if not has_structured_financial_model_assumptions(resolved_args):
-        try:
-            from app.services.financial_model_extraction import (
-                FinancialModelExtractionError,
-                extract_financial_model_assumptions,
-            )
+        from app.services.financial_model_extraction import (
+            FinancialModelExtractionError,
+            extract_financial_model_assumptions,
+        )
 
+        try:
             extracted = await extract_financial_model_assumptions(
                 source_prompt=source_prompt,
                 currency=str(resolved_args.get("currency") or "").strip() or None,
@@ -9596,31 +9595,31 @@ async def _handle_generate_financial_model_workbook(
                 title=str(resolved_args.get("title") or "").strip() or None,
             )
         except FinancialModelExtractionError as exc:
-            logger.warning(
-                "financial_model_workbook: LLM extraction failed (%s); "
-                "falling back to compiler regex path",
-                exc,
-            )
-        except Exception as exc:  # noqa: BLE001 - surface unexpected failures
-            logger.warning(
-                "financial_model_workbook: LLM extraction crashed (%s); "
-                "falling back to compiler regex path",
-                exc,
-            )
+            raise CapabilityExecutionError(
+                f"financial model assumption extraction failed: {exc}",
+                status_code=422,
+            ) from exc
+
+        existing = resolved_args.get("assumptions")
+        if isinstance(existing, dict):
+            merged = {**existing, **(extracted.get("assumptions") or extracted)}
         else:
-            existing = resolved_args.get("assumptions")
-            if isinstance(existing, dict):
-                merged = {**existing, **(extracted.get("assumptions") or extracted)}
-            else:
-                # Extractor's response IS the assumptions block
-                merged = dict(extracted)
-            # Pull non-assumption top-level fields that the extractor
-            # may surface (currency / timelineMonths) up to args so the
-            # compiler picks them up.
-            for promoted in ("currency", "timelineMonths"):
-                if promoted in merged and resolved_args.get(promoted) in (None, ""):
-                    resolved_args[promoted] = merged.pop(promoted)
-            resolved_args["assumptions"] = merged
+            # Extractor's response IS the assumptions block
+            merged = dict(extracted)
+        # Pull non-assumption top-level fields that the extractor
+        # may surface (currency / timelineMonths) up to args so the
+        # compiler picks them up.
+        for promoted in ("currency", "timelineMonths"):
+            if promoted in merged and resolved_args.get(promoted) in (None, ""):
+                resolved_args[promoted] = merged.pop(promoted)
+        resolved_args["assumptions"] = merged
+
+        # Blank sourcePrompt before handing off to the compiler. The
+        # compiler's legacy regex code reads sourcePrompt for any field
+        # absent from structured args; with an empty string it can
+        # only read the structured assumptions the LLM produced. This
+        # is what makes the LLM the SOLE extractor on the chat path.
+        resolved_args["sourcePrompt"] = ""
 
     try:
         artifact = build_financial_model_workbook_artifact(

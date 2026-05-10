@@ -30,7 +30,7 @@ from app.services.inference.router import InferenceRequest, get_inference_router
 logger = logging.getLogger(__name__)
 
 
-_EXTRACTION_SYSTEM_PROMPT = """You are a financial-modeling assumption extractor. Your job is to read a user's modeling brief and produce a JSON object that follows the schema below. Do not invent values. Do not interpolate. Do not guess.
+_EXTRACTION_SYSTEM_PROMPT = """You are a financial-modeling assumption extractor. Your job is to read a user's modeling brief and produce a JSON object that follows the EXACT schema below — these key names are what the deterministic compiler reads. Do not rename, group, or paraphrase. Do not invent values. Do not interpolate. Do not guess.
 
 Output rules:
 - Output EXACTLY ONE raw JSON object. No prose, no code fences, no markdown.
@@ -39,46 +39,71 @@ Output rules:
 - Percentages stay as fractions: 75% → 0.75, 18% → 0.18.
 - Currency: prefer the user's stated currency. If unspecified, leave currency as null.
 
-Schema:
+Schema (use these exact keys; the compiler reads them as-is):
 
 {
   "currency": "GBP" | "USD" | "EUR" | null,
   "timelineMonths": <integer 1..60> | null,
+  "baseline": "start_fresh" | "use_finance_data" | null,
   "fiscalYearStart": "January" | "April" | ... | null,
-  "scenarios": ["Base", "Bull", "Bear"] | null,
+
+  "startingRevenue": { "consulting": <number>, "saas": <number> } | null,
+  "revenueTargets": { "m12": <number>, "m18": <number>, "m24": <number> } | null,
+  "scenarios": {
+    "bull": { "revenueTargets": { "m12": <number>, "m18": <number>, "m24": <number> } } | null,
+    "bear": { "revenueTargets": { "m12": <number>, "m18": <number>, "m24": <number> } } | null
+  } | null,
+
   "startingCash": <number> | null,
-  "revenue": {
-    "startingMRR": <number> | null,
-    "startingARR": <number> | null,
-    "startingConsultingRevenue": <number> | null,
-    "startingSaaSRevenue": <number> | null,
-    "monthlyGrowthRate": <fraction> | null,
-    "m12Target": <number> | null,
-    "m18Target": <number> | null,
-    "m24Target": <number> | null,
-    "consultingSaaSMix": null
-  },
   "grossMargin": <fraction 0..1> | null,
   "saasInfrastructureCOGS": <fraction 0..1> | null,
+
   "fundraise": {
     "amount": <number> | null,
-    "timingMonth": <integer 1..60> | null,
-    "postRaiseStartMonth": <integer 1..60> | null,
-    "cases": [<number>, ...] | null
-  },
-  "payroll": {
-    "founders": [{ "title": <string>, "monthly": <number> }, ...] | null,
-    "preRaiseHires": [{ "role": <string>, "monthly": <number>, "count": <integer> }, ...] | null,
-    "postRaiseHires": [{ "role": <string>, "monthly": <number>, "startMonth": <integer> }, ...] | null
-  },
-  "opex": {
-    "marketingMonthly": <number> | null,
-    "softwareMonthly": <number> | null,
-    "legalMonthly": <number> | null,
-    "officeMonthly": <number> | null,
-    "otherMonthly": <number> | null
-  }
+    "timingMonth": <integer 1..60> | null
+  } | null,
+
+  "preRaiseOpex": {
+    "payroll": <number> | null,
+    "nonPayroll": <number> | null,
+    "total": <number> | null
+  } | null,
+  "preRaisePayroll": {
+    "founder1": <number> | null,
+    "founder2": <number> | null,
+    "ghanaFTE": <number> | null
+  } | null,
+  "preRaiseNonPayrollOpEx": {
+    "other": <number> | null
+  } | null,
+
+  "postRaisePayroll": {
+    "founder1": <number> | null,
+    "founder2": <number> | null,
+    "fte": <number> | null,
+    "additionalM7_12": <number> | null,
+    "additionalM13_18": <number> | null,
+    "additionalM19_24": <number> | null
+  } | null,
+  "postRaiseNonPayrollOpEx": {
+    "marketing": <number> | null,
+    "software": <number> | null,
+    "legal": <number> | null,
+    "office": <number> | null,
+    "total": <number> | null
+  } | null,
+
+  "monthlyCapex": <number> | null,
+  "capex": <number> | null
 }
+
+Mapping hints when the user uses different language:
+- "MRR" or "ARR" or "monthly recurring revenue" → revenueTargets.m12 (extrapolate ARR to monthly only if user gives a clear monthly figure; otherwise prefer the literal target month).
+- "engineers / contractors / hires" → if the user names them Founder 1 / Founder 2 / FTE, use those slots; otherwise put them in postRaisePayroll.fte (sum) and leave founder1/founder2 null.
+- "marketing", "software", "tooling", "AWS", "legal", "office" → postRaiseNonPayrollOpEx.{marketing,software,legal,office}.
+- A single "total opex" with no breakdown → postRaiseNonPayrollOpEx.total.
+- "Bull / Bear / scenarios" without per-scenario numbers → leave scenarios null. Do not invent the bull/bear deltas.
+- "Pre-raise" cost structure goes to preRaise* keys; everything default-post if the user doesn't say.
 
 That is the entire response. Just the JSON object."""
 
