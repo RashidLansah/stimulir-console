@@ -175,3 +175,13 @@ from app.models.tutor import UserFeatureProficiency
 
 # choreo_orchestrate planner / worker / verifier persistence
 from app.models.choreo_orchestrate import ChoreoHandoffRow, ChoreoPlanRow
+
+# hybrie license-mint (license issuance, audit trail)
+from app.models.license import (
+    License,
+    LicenseEvent,
+    LicenseEventType,
+    LicenseInferenceMode,
+    LicenseStatus,
+    LicenseTier,
+)

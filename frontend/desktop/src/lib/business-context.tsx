@@ -6,6 +6,7 @@ import { setRuntimeBusinessProfileId } from '@/lib/api/client';
 import { useAuth } from './auth/auth-context';
 import { traceLoad } from '@/lib/debug/load-trace';
 import { monthScopeKeyFromStorage, writeOpsBootstrapCaches } from '@/lib/ops/bootstrap-cache';
+import { applyIntegrateHybriePromptOverride } from '@/lib/hybrie/integrate-prompt';
 
 interface BusinessContextType {
   activeProfile: BusinessProfile | null;
@@ -223,7 +224,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       const fetchedProfiles = response.data?.profiles || [];
       const fetchedEmptyStatePrompts = response.data?.empty_state_prompts || [];
       setProfiles(fetchedProfiles);
-      setEmptyStatePrompts(fetchedEmptyStatePrompts);
+      setEmptyStatePrompts(applyIntegrateHybriePromptOverride(fetchedEmptyStatePrompts, currentOpsWorkspace));
       traceLoad('business.refresh.loaded', { profileCount: Array.isArray(fetchedProfiles) ? fetchedProfiles.length : 0 });
 
       // Restore active profile from localStorage or pick the first one
@@ -265,7 +266,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       setLoading(false);
       traceLoad('business.refresh.end', {});
     }
-  }, [applyResolvedActiveProfile, bootstrapQuery, requestedProfileId, session?.access_token, user]);
+  }, [applyResolvedActiveProfile, bootstrapQuery, currentOpsWorkspace, requestedProfileId, session?.access_token, user]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -334,7 +335,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     const fetchedProfiles = bootstrapQuery.data.profiles || [];
     const fetchedEmptyStatePrompts = bootstrapQuery.data.empty_state_prompts || [];
     setProfiles(fetchedProfiles);
-    setEmptyStatePrompts(fetchedEmptyStatePrompts);
+    setEmptyStatePrompts(applyIntegrateHybriePromptOverride(fetchedEmptyStatePrompts, currentOpsWorkspace));
     traceLoad('business.refresh.loaded', { profileCount: fetchedProfiles.length });
     writeOpsBootstrapCaches(bootstrapQuery.data);
 
@@ -372,7 +373,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
 
     setLoading(Boolean(bootstrapQuery.isFetching && fetchedProfiles.length === 0));
     traceLoad('business.refresh.end', {});
-  }, [applyResolvedActiveProfile, bootstrapQuery.data, bootstrapQuery.isFetching, bootstrapQuery.isPending, requestedProfileId, session?.access_token, user, userId]);
+  }, [applyResolvedActiveProfile, bootstrapQuery.data, bootstrapQuery.isFetching, bootstrapQuery.isPending, currentOpsWorkspace, requestedProfileId, session?.access_token, user, userId]);
 
   useEffect(() => {
     if (!bootstrapQuery.error) return;

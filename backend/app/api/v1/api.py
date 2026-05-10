@@ -27,6 +27,7 @@ from app.api.v1 import (
     growth_bulk_upload,
     google_workspace,
     integrations,
+    licenses,
     ops,
     notion_tools,
     notification_endpoints,
@@ -99,6 +100,7 @@ api_router.include_router(ledger.router, tags=["ledger"])
 api_router.include_router(tutor.router, prefix="/tutor", tags=["tutor"])
 api_router.include_router(voice_sessions.router, tags=["voice-sessions"])
 api_router.include_router(devices.router, prefix="/devices", tags=["devices"])
+api_router.include_router(licenses.router, tags=["licenses"])
 api_router.include_router(
     choreo_orchestrate_api.router,
     prefix="/choreo-orchestrate",

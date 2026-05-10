@@ -14,6 +14,7 @@ import {
 import { normalizeApiBaseUrl } from '@/lib/api/base-url'
 import { storeLastRoute, toPathWithSearchAndHash } from '@/lib/navigation/continuity'
 import { traceLoad } from '@/lib/debug/load-trace'
+import { EngineeringLicensesPill } from '@/pages/engineering/licenses/EngineeringLicensesPill'
 
 function App() {
   const { user } = useAuth();
@@ -120,6 +121,7 @@ function App() {
         </div>
       ) : null}
       <Outlet />
+      <EngineeringLicensesPill />
       {!location.pathname.startsWith('/admin') && (
         <ComputeStatusDot placement={isMobileWebviewRoute ? 'mobile-top-center' : 'desktop-bottom-left'} />
       )}

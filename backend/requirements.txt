@@ -25,6 +25,8 @@ posthog>=3.0.0
 websockets>=15.0
 openpyxl>=3.1.2
 pytest-timeout>=2.3.1
+# License-mint: blake3 for api-key hashing (matches hybrie-server verifier)
+blake3>=0.4.1
 
 # OASIS - Multi-agent social simulation (optional)
 # Optional dependency: keep it out of the default (Docker/CI) install to avoid

@@ -81,6 +81,18 @@ const IntegrationsCallbackPage = lazy(async () => {
   const module = await import('./pages/IntegrationsCallback');
   return { default: module.IntegrationsCallback };
 });
+const LicensesListPage = lazy(async () => {
+  const module = await import('./pages/engineering/licenses/LicensesListPage');
+  return { default: module.LicensesListPage };
+});
+const LicenseDetailPage = lazy(async () => {
+  const module = await import('./pages/engineering/licenses/LicenseDetailPage');
+  return { default: module.LicenseDetailPage };
+});
+const NewLicenseWizardPage = lazy(async () => {
+  const module = await import('./pages/engineering/licenses/NewLicenseWizardPage');
+  return { default: module.NewLicenseWizardPage };
+});
 
 function RouteFallback() {
   return (
@@ -291,6 +303,36 @@ const routes = [
           <RequireAuth>
             <ErrorBoundary name="Context Studio">
               <ContextStudioPage opsWorkspace="finance" />
+            </ErrorBoundary>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/engineering/licenses",
+        element: withSuspense(
+          <RequireAuth>
+            <ErrorBoundary name="Hybrie Licenses">
+              <LicensesListPage />
+            </ErrorBoundary>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/engineering/licenses/new",
+        element: withSuspense(
+          <RequireAuth>
+            <ErrorBoundary name="Hybrie License Wizard">
+              <NewLicenseWizardPage />
+            </ErrorBoundary>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/engineering/licenses/:id",
+        element: withSuspense(
+          <RequireAuth>
+            <ErrorBoundary name="Hybrie License Detail">
+              <LicenseDetailPage />
             </ErrorBoundary>
           </RequireAuth>
         ),
