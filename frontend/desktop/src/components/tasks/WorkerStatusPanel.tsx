@@ -8,7 +8,6 @@ import { useBusiness } from '@/lib/business-context';
 import { useLocation } from 'react-router-dom';
 import { DemandRadar } from '@/components/growth/DemandRadar';
 import { ExperimentLab } from '@/components/growth/ExperimentLab';
-import { GrowthOverview } from '@/components/growth/GrowthOverview';
 import { LeadDiscovery } from '@/components/growth/LeadDiscovery';
 import { PlaybookBuilder } from '@/components/growth/PlaybookBuilder';
 import { contentChainApi, growthOpsApi, growthResearchApi, workerApi, type GrowthOpsStatusResponse, type GrowthWorkerActivityResponse } from '@/lib/api/growth';
@@ -723,7 +722,8 @@ export function WorkerStatusPopover({
   const growthTabs = useMemo(
     () =>
       ([
-        { id: 'overview', label: 'Overview' },
+        // Overview tab hidden — growth scorecard is now an ext-app
+        // card rendered in chat via the run_growth_overview capability.
         { id: 'radar', label: 'Signal' },
         { id: 'simulation', label: 'Market Sim', workerKey: 'market_simulation' },
         { id: 'leads', label: 'Leads' },
@@ -1800,7 +1800,7 @@ export function WorkerStatusPopover({
                     }}
                     disabled={!tabActionable}
                     className={cn(
-                      'rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors inline-flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-55',
+                      'rounded-lg px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors inline-flex items-center gap-1 disabled:cursor-not-allowed disabled:opacity-55',
                       growthWorkerTab === tabId
                         ? 'bg-white text-foreground shadow-sm border border-border dark:bg-card'
                         : 'text-muted-foreground hover:text-foreground hover:bg-secondary/20'
@@ -1826,27 +1826,8 @@ export function WorkerStatusPopover({
                     : 'Growth Worker is disabled by platform controls.'}
                 </div>
               ) : null}
-              {growthWorkerEnabled && growthWorkerTab === 'overview' ? (
-                <div
-                  data-testid="growth-worker-scroll-area"
-                  className="h-full min-h-0 overflow-y-auto overflow-x-hidden bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card"
-                >
-                  <GrowthOverview compact />
-                  <details className="mt-3 rounded-lg border border-border bg-white dark:bg-card">
-                    <summary className="cursor-pointer list-none px-3 py-2 text-xs font-semibold text-foreground">
-                      Diagnostics (raw queue states)
-                    </summary>
-                    <div className="grid grid-cols-2 gap-2 px-3 pb-3 text-[11px] text-muted-foreground sm:grid-cols-3">
-                      <div>pending: {queueByStatus.pending || 0}</div>
-                      <div>leased: {queueByStatus.leased || 0}</div>
-                      <div>running: {queueByStatus.running || 0}</div>
-                      <div>completed: {queueByStatus.completed || 0}</div>
-                      <div>failed: {queueByStatus.failed || 0}</div>
-                      <div>cancelled: {(queueByStatus.cancelled || queueByStatus.canceled || 0)}</div>
-                    </div>
-                  </details>
-                </div>
-              ) : null}
+              {/* 'overview' tab removed — growth scorecard now lives in
+                  chat as the run_growth_overview ext-app card. */}
 
               {growthWorkerEnabled && growthWorkerTab === 'radar' ? (
                 <div
@@ -2241,7 +2222,7 @@ export function WorkerStatusPopover({
                   type="button"
                   onClick={() => setActiveTab(id)}
                   className={cn(
-                    'rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors',
+                    'rounded-lg px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors',
                     activeTab === id
                       ? 'bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]'
                       : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50',
