@@ -34,7 +34,6 @@ import {
 } from '@/lib/api/capabilities';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { useChoreoPlan } from '@/lib/hooks/useChoreoPlan';
-import { GrowthOverview } from '@/components/growth/GrowthOverview';
 import { storeReturnTo } from '@/lib/navigation/continuity';
 import { useToast } from '@/components/ui/toaster';
 import { cn } from '@/lib/utils';
@@ -556,20 +555,131 @@ function SyncStatusBody({ card }: { card: RuntimeExtAppCard }) {
   );
 }
 
+interface GrowthScorecardPayload {
+  headline?: {
+    pipelineValue?: number;
+    totalLeads?: number;
+    conversionRate?: number;
+    activeExperiments?: number;
+  };
+  activity?: {
+    signalsCaptured7d?: number;
+    signalsCaptured30d?: number;
+    signalsCapturedToday?: number;
+    qualifiedSignals?: number;
+    leadsQualified7d?: number;
+    leadsQualified30d?: number;
+    leadsContacted7d?: number;
+  };
+  leadsByStage?: Record<string, number>;
+  bottlenecks?: Array<{ id: string; stage: string; severity: string; title: string; description: string }>;
+  generatedAt?: string;
+}
+
+function _formatGrowthCurrency(value: number): string {
+  if (!Number.isFinite(value)) return '—';
+  if (Math.abs(value) >= 1_000_000) return `£${(value / 1_000_000).toFixed(1)}M`;
+  if (Math.abs(value) >= 1_000) return `£${(value / 1_000).toFixed(1)}k`;
+  return `£${value.toFixed(0)}`;
+}
+
+function _formatGrowthPercent(value: number): string {
+  if (!Number.isFinite(value)) return '—';
+  return `${(value * 100).toFixed(1)}%`;
+}
+
 function GrowthOverviewBody({ card }: { card: RuntimeExtAppCard }) {
-  // Mounts the live growth scorecard inline. The card is a thin
-  // handle (just carries businessProfileId + requestedAt timestamp);
-  // GrowthOverview fetches its own data from the existing growth
-  // APIs so we don't duplicate the aggregation logic on the backend.
-  const requestedAt = String(card.payload?.requestedAt || '').trim();
+  // Renders the scorecard from card.payload.scorecard — same pattern
+  // as GrowthRadarResultsBody / GrowthResearchBody (data in payload,
+  // no live component mount). Backend handler aggregates from the
+  // growth metrics + pipeline + bottlenecks + experiments tables.
+  const scorecard = (card.payload?.scorecard as GrowthScorecardPayload | undefined) || {};
+  const headline = scorecard.headline || {};
+  const activity = scorecard.activity || {};
+  const leadsByStage = scorecard.leadsByStage || {};
+  const bottlenecks = Array.isArray(scorecard.bottlenecks) ? scorecard.bottlenecks : [];
+  const generatedAt = scorecard.generatedAt;
+
+  const tile = (label: string, value: string, hint?: string) => (
+    <div className="rounded-lg border border-border bg-background p-2">
+      <div className="text-[10px] uppercase tracking-wide text-muted-foreground">{label}</div>
+      <div className="mt-0.5 text-base font-semibold text-foreground">{value}</div>
+      {hint ? <div className="text-[10px] text-muted-foreground">{hint}</div> : null}
+    </div>
+  );
+
   return (
-    <div className="space-y-2">
-      {requestedAt ? (
+    <div className="space-y-3">
+      {generatedAt ? (
         <p className="text-[11px] text-muted-foreground">
-          Snapshot fetched {new Date(requestedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+          Snapshot {new Date(generatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
         </p>
       ) : null}
-      <GrowthOverview compact />
+
+      <div className="grid grid-cols-2 gap-2">
+        {tile('Pipeline value', _formatGrowthCurrency(Number(headline.pipelineValue || 0)))}
+        {tile('Total leads', String(headline.totalLeads ?? 0))}
+        {tile('Conversion rate', _formatGrowthPercent(Number(headline.conversionRate || 0)), 'Qualified ÷ signals (30d)')}
+        {tile('Active experiments', String(headline.activeExperiments ?? 0))}
+      </div>
+
+      <div className="rounded-xl border border-border bg-background p-3">
+        <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Activity (7d / 30d)</div>
+        <div className="grid grid-cols-3 gap-2 text-xs">
+          <div>
+            <div className="text-muted-foreground">Signals</div>
+            <div className="font-semibold text-foreground">{activity.signalsCaptured7d ?? 0} / {activity.signalsCaptured30d ?? 0}</div>
+          </div>
+          <div>
+            <div className="text-muted-foreground">Qualified leads</div>
+            <div className="font-semibold text-foreground">{activity.leadsQualified7d ?? 0} / {activity.leadsQualified30d ?? 0}</div>
+          </div>
+          <div>
+            <div className="text-muted-foreground">Today</div>
+            <div className="font-semibold text-foreground">{activity.signalsCapturedToday ?? 0}</div>
+          </div>
+        </div>
+      </div>
+
+      {Object.keys(leadsByStage).length > 0 ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Pipeline by stage</div>
+          <div className="grid grid-cols-2 gap-1.5 text-xs">
+            {Object.entries(leadsByStage).map(([stage, count]) => (
+              <div key={stage} className="flex items-center justify-between rounded-md bg-secondary/40 px-2 py-1">
+                <span className="text-muted-foreground">{stage.replace(/_/g, ' ')}</span>
+                <span className="font-semibold text-foreground">{count}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {bottlenecks.length > 0 ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Open bottlenecks</div>
+          <ul className="space-y-1.5">
+            {bottlenecks.map((b) => (
+              <li key={b.id} className="rounded-md border border-border/60 bg-card px-2.5 py-1.5">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className={cn(
+                    'rounded-full px-1.5 py-0.5 text-[10px] font-medium',
+                    b.severity === 'critical' || b.severity === 'high'
+                      ? 'bg-rose-100 text-rose-700'
+                      : b.severity === 'medium'
+                        ? 'bg-amber-100 text-amber-700'
+                        : 'bg-secondary text-muted-foreground',
+                  )}>{b.severity || 'low'}</span>
+                  <span className="font-medium text-foreground">{b.title || b.stage || 'Bottleneck'}</span>
+                </div>
+                {b.description ? (
+                  <p className="mt-1 text-[11px] text-muted-foreground">{b.description}</p>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </div>
   );
 }

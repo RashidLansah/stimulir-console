@@ -7096,6 +7096,7 @@ async def _handle_generate_growth_content_chain(
 
 async def _handle_run_growth_overview(
     *,
+    db: AsyncSession,
     args: dict[str, Any],
     authorized_scope: BusinessScope | None,
     invocation: "CapabilityInvocation | None" = None,
@@ -7103,31 +7104,167 @@ async def _handle_run_growth_overview(
 ) -> dict[str, Any]:
     """Render the growth scorecard as an ext-app card.
 
-    The card is a thin handle: payload carries `requestedAt` and
-    `businessProfileId` so the frontend can mount the live
-    GrowthOverview component (which fetches its own metrics /
-    bottlenecks / recommendations from the existing growth APIs).
-    Keeping the data-fetch on the frontend avoids duplicating the
-    aggregation logic and keeps the card payload small.
+    Card payload carries the aggregated scorecard data inline (this
+    matches every other working growth ext-app — growth_research,
+    growth_radar_results, growth_signal_grid all embed data in the
+    payload, never mount a live React component to fetch). The
+    frontend GrowthOverviewBody renders directly from the payload.
     """
+    from datetime import date, timedelta
+    from sqlalchemy import and_, desc, func, select as _select
+
+    from app.models.growth import (
+        DemandSignal,
+        GrowthBottleneck,
+        GrowthExperiment,
+        GrowthLead,
+        GrowthMetric,
+        PipelineStage,
+    )
+
     tenant_scope = _require_authorized_scope(authorized_scope, "run_growth_overview")
+    bp_id = tenant_scope.business_profile_id
     invocation_id = str(invocation.id) if invocation else ""
-    business_profile_id = str(tenant_scope.business_profile_id)
+
+    today = date.today()
+    week_ago = today - timedelta(days=7)
+    month_ago = today - timedelta(days=30)
+
+    # 7d + 30d rolled metrics from GrowthMetric records.
+    metrics_7d_rows = (await db.execute(
+        _select(GrowthMetric).where(
+            and_(
+                GrowthMetric.business_profile_id == bp_id,
+                GrowthMetric.date >= week_ago,
+            )
+        )
+    )).scalars().all()
+    metrics_30d_rows = (await db.execute(
+        _select(GrowthMetric).where(
+            and_(
+                GrowthMetric.business_profile_id == bp_id,
+                GrowthMetric.date >= month_ago,
+            )
+        )
+    )).scalars().all()
+    signals_7d = sum(int(getattr(m, "signals_captured", 0) or 0) for m in metrics_7d_rows)
+    signals_30d = sum(int(getattr(m, "signals_captured", 0) or 0) for m in metrics_30d_rows)
+    leads_qualified_7d = sum(int(getattr(m, "leads_qualified", 0) or 0) for m in metrics_7d_rows)
+    leads_qualified_30d = sum(int(getattr(m, "leads_qualified", 0) or 0) for m in metrics_30d_rows)
+    leads_contacted_7d = sum(int(getattr(m, "leads_contacted", 0) or 0) for m in metrics_7d_rows)
+
+    # Pipeline counts by stage + total leads.
+    leads_by_stage_rows = (await db.execute(
+        _select(GrowthLead.stage, func.count(GrowthLead.id))
+        .where(GrowthLead.business_profile_id == bp_id)
+        .group_by(GrowthLead.stage)
+    )).all()
+    leads_by_stage: dict[str, int] = {}
+    for stage, count in leads_by_stage_rows:
+        stage_key = stage.value if hasattr(stage, "value") else str(stage)
+        leads_by_stage[stage_key] = int(count or 0)
+    total_leads = sum(leads_by_stage.values())
+
+    # Conversion: qualified-stage / signals captured (rolling 30d).
+    qualified_count = leads_by_stage.get(PipelineStage.QUALIFIED.value, 0) if hasattr(PipelineStage, "QUALIFIED") else 0
+    conversion_rate = (qualified_count / signals_30d) if signals_30d > 0 else 0.0
+
+    # Active experiments — running status.
+    experiments_running_count = (await db.execute(
+        _select(func.count())
+        .select_from(GrowthExperiment)
+        .where(
+            and_(
+                GrowthExperiment.business_profile_id == bp_id,
+                GrowthExperiment.status == "running",
+            )
+        )
+    )).scalar() or 0
+
+    # Open bottlenecks (top 5 by severity).
+    bottleneck_rows = (await db.execute(
+        _select(GrowthBottleneck)
+        .where(
+            and_(
+                GrowthBottleneck.business_profile_id == bp_id,
+                GrowthBottleneck.status == "open",
+            )
+        )
+        .order_by(desc(GrowthBottleneck.severity), desc(GrowthBottleneck.detected_at))
+        .limit(5)
+    )).scalars().all()
+    bottlenecks = [
+        {
+            "id": str(b.id),
+            "stage": str(getattr(b, "stage", "") or ""),
+            "severity": str(getattr(b, "severity", "") or ""),
+            "title": str(getattr(b, "title", "") or ""),
+            "description": str(getattr(b, "description", "") or "")[:240],
+        }
+        for b in bottleneck_rows
+    ]
+
+    # Pipeline value: sum of estimated_value across leads (best-effort).
+    try:
+        pipeline_value_row = await db.execute(
+            _select(func.coalesce(func.sum(GrowthLead.estimated_value), 0))
+            .where(GrowthLead.business_profile_id == bp_id)
+        )
+        pipeline_value = float(pipeline_value_row.scalar() or 0)
+    except Exception:
+        pipeline_value = 0.0
+
+    # Recent signals captured (today's GrowthMetric or live count fallback).
+    signals_today_row = await db.execute(
+        _select(func.count())
+        .select_from(DemandSignal)
+        .where(
+            and_(
+                DemandSignal.business_profile_id == bp_id,
+                func.date(DemandSignal.created_at) == today,
+                DemandSignal.dismissed.is_(False),
+            )
+        )
+    )
+    signals_today = int(signals_today_row.scalar() or 0)
+
+    scorecard = {
+        "headline": {
+            "pipelineValue": pipeline_value,
+            "totalLeads": total_leads,
+            "conversionRate": conversion_rate,
+            "activeExperiments": int(experiments_running_count),
+        },
+        "activity": {
+            "signalsCaptured7d": signals_7d,
+            "signalsCaptured30d": signals_30d,
+            "signalsCapturedToday": signals_today,
+            "qualifiedSignals": qualified_count,
+            "leadsQualified7d": leads_qualified_7d,
+            "leadsQualified30d": leads_qualified_30d,
+            "leadsContacted7d": leads_contacted_7d,
+        },
+        "leadsByStage": leads_by_stage,
+        "bottlenecks": bottlenecks,
+        "businessProfileId": str(bp_id),
+        "generatedAt": datetime.utcnow().isoformat() + "Z",
+    }
+
     return {
         "success": True,
         "summary": "Growth scorecard rendered.",
         "cards": [
             {
-                "cardId": f"growth-overview:{invocation_id or business_profile_id}",
+                "cardId": f"growth-overview:{invocation_id or str(bp_id)}",
                 "type": "growth_overview",
                 "status": "complete",
                 "title": "Growth scorecard",
-                "subtitle": "Live snapshot of pipeline, signals, and bottlenecks",
+                "subtitle": "Snapshot of pipeline, signals, leads, bottlenecks",
                 "payload": {
                     "invocationId": invocation_id,
-                    "businessProfileId": business_profile_id,
-                    "requestedAt": datetime.utcnow().isoformat() + "Z",
+                    "businessProfileId": str(bp_id),
                     "appId": "growth-overview",
+                    "scorecard": scorecard,
                 },
             }
         ],
