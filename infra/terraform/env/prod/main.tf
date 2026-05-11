@@ -116,6 +116,7 @@ locals {
     "stimulir-sandbox-agent",
     "stimulir-choreo",
     # Keep repository while historical images remain; can delete after explicit purge.
+    "stimulir-code-runtime",
     "stimulir-agent-ping",
     "stimulir-growth-browser-service",
     "stimulir-agent-browser-service",

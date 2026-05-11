@@ -93,6 +93,7 @@ from app.services.tool_runtime import (
 )
 from app.services.tool_runtime.base import ToolIntent, normalize_tool_intent
 from app.services.runtime_policy import RuntimePolicy, get_runtime_policy
+from app.services.workspace_runtime_identity import build_engineering_advisory_skill_runtime_contract
 
 logger = logging.getLogger(__name__)
 
@@ -3430,6 +3431,19 @@ class WorkspaceToolRuntimeOrchestrator:
                 "fullName": repo_context.full_name,
                 "clonePath": repo_context.clone_path,
             }
+        active_skill_meta = (context or {}).get("_active_skill")
+        active_skill_contract = (
+            build_engineering_advisory_skill_runtime_contract(active_skill_meta)
+            if isinstance(active_skill_meta, dict)
+            else ""
+        )
+        if active_skill_contract:
+            runtime_context_metadata["activeSkill"] = {
+                "id": str(active_skill_meta.get("skill_id") or active_skill_meta.get("id") or ""),
+                "name": str(active_skill_meta.get("skill_name") or active_skill_meta.get("name") or ""),
+                "outputFormat": str(active_skill_meta.get("output_format") or ""),
+                "runtimeMode": "advisory_skill_response",
+            }
         session_request = CodingRuntimeSessionRequest(
             session_id=session_id,
             chat_mode=chat_mode,
@@ -3446,6 +3460,12 @@ class WorkspaceToolRuntimeOrchestrator:
             workspace_path=workspace_path,
             repo_clone_path=repo_context.clone_path if repo_context is not None else (resumed_repo_root or None),
         )
+        if active_skill_contract:
+            effective_system_prompt = (
+                f"{effective_system_prompt}\n\n{active_skill_contract}"
+                if str(effective_system_prompt or "").strip()
+                else active_skill_contract
+            )
         message_request = CodingRuntimeMessageRequest(
             message=prompt,
             system_prompt=effective_system_prompt,
@@ -3457,6 +3477,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 "repoRoot": repo_root,
                 "workspaceMode": workspace_context_mode,
                 "linearIdentifiers": linear_identifiers,
+                "activeSkill": runtime_context_metadata.get("activeSkill"),
             },
         )
 
@@ -3572,12 +3593,102 @@ class WorkspaceToolRuntimeOrchestrator:
                     }
                 },
             }
+            def _event_visible_text(event: dict[str, Any]) -> str:
+                event_type = str((event or {}).get("type") or "").strip()
+                data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                if event_type == "item.delta":
+                    content_type = str(
+                        data.get("content_type")
+                        or data.get("contentType")
+                        or event.get("content_type")
+                        or event.get("contentType")
+                        or ""
+                    ).strip().lower()
+                    if content_type == "reasoning":
+                        return ""
+                    return str(data.get("delta") or event.get("delta") or "")
+                if event_type == "item.completed":
+                    item = data.get("item") if isinstance(data.get("item"), dict) else event.get("item")
+                    if not isinstance(item, dict):
+                        return ""
+                    content = item.get("content")
+                    if not isinstance(content, list):
+                        return ""
+                    return "".join(
+                        str(part.get("text") or "")
+                        for part in content
+                        if isinstance(part, dict) and str(part.get("type") or "") == "text"
+                    )
+                return ""
+
+            def _advisory_retry_reason(event: dict[str, Any]) -> str:
+                if not active_skill_contract:
+                    return ""
+                if str((event or {}).get("type") or "").strip() != "error":
+                    return ""
+                data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                sample = " ".join(
+                    str(value or "")
+                    for value in (
+                        data.get("message"),
+                        data.get("code"),
+                        event.get("error"),
+                        event.get("error_code"),
+                    )
+                ).lower()
+                if "no visible output" in sample or "without visible output" in sample:
+                    return "Pi returned no visible skill output."
+                return ""
+
             event_offset = int(session_metadata.get("eventCount") or 0)
-            await self.coding_runtime.send_message(session_id, message_request)
-            async for event in self.coding_runtime.stream_events(session_id, offset=event_offset):
-                yield event
-                if str((event or {}).get("type") or "").strip() == "turn.ended":
+            max_attempts = 2 if active_skill_contract else 1
+            attempt = 0
+            while attempt < max_attempts:
+                request_for_attempt = message_request
+                if attempt:
+                    request_for_attempt = CodingRuntimeMessageRequest(
+                        message=(
+                            f"{prompt}\n\n"
+                            "<advisory_skill_retry_instruction>\n"
+                            "Retry the active Engineering skill response now. Produce visible prose only. "
+                            "Do not run bash, list files, inspect git, or use hidden-only reasoning. "
+                            "If assumptions are missing, state them and answer the skill deliverable directly.\n"
+                            "</advisory_skill_retry_instruction>"
+                        ),
+                        system_prompt=effective_system_prompt,
+                        metadata={
+                            **message_request.metadata,
+                            "retryAttempt": attempt + 1,
+                            "retryReason": "advisory_skill_no_visible_output",
+                        },
+                    )
+                await self.coding_runtime.send_message(session_id, request_for_attempt)
+                visible_text_seen = False
+                retry_reason = ""
+                async for event in self.coding_runtime.stream_events(session_id, offset=event_offset):
+                    if _event_visible_text(event).strip():
+                        visible_text_seen = True
+                    if not visible_text_seen:
+                        retry_reason = _advisory_retry_reason(event)
+                        if retry_reason and attempt + 1 < max_attempts:
+                            yield {
+                                "type": "status_update",
+                                "data": {
+                                    "label": "Choreo Supervisor",
+                                    "detail": "Retrying active skill response through code-runtime",
+                                    "status_family": "warning",
+                                },
+                            }
+                            break
+                    yield event
+                    if str((event or {}).get("type") or "").strip() == "turn.ended":
+                        return
+                if not retry_reason or attempt + 1 >= max_attempts:
                     return
+                attempt += 1
+                with contextlib.suppress(Exception):
+                    session_metadata = await self.coding_runtime.get_session(session_id)
+                    event_offset = int(session_metadata.get("eventCount") or event_offset)
         except CodingRuntimeClientError as exc:
             yield {
                 "type": "error",

@@ -436,7 +436,12 @@ async def test_handle_generate_financial_model_workbook_sets_complete_worker_pro
             "title": artifact["title"],
             "currency": "GBP",
             "sourcePrompt": "User supplied complete financial model assumptions.",
-            "assumptions": {"baseline": "start_fresh", "revenueTargets": {"m12": 1}, "startingCash": 1, "grossMargin": 1},
+            "assumptions": {
+                "baseline": "start_fresh",
+                "revenueTargets": {"m12": 1, "m18": 1},
+                "startingCash": 1,
+                "grossMargin": 1,
+            },
         },
         authorized_scope=SimpleNamespace(
             business_profile_id=business_profile_id,

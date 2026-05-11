@@ -55,9 +55,11 @@ from app.services.code_runtime_service import code_runtime_service
 from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
 from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
 from app.services.workspace_runtime_identity import (
+    build_engineering_advisory_skill_runtime_contract,
     build_workspace_coding_prompt_pack,
     build_workspace_runtime_identity_block,
     infer_engineering_coding_intent,
+    is_engineering_advisory_skill,
     resolve_engineering_chat_mode,
 )
 from app.services.context_studio_run_store import persist_context_studio_stream
@@ -2003,12 +2005,22 @@ async def engineering_chat_stream(
         _forced_workspace_tool_intent = bool(
             _build_forced_engineering_tool_intent_instruction(last_user_message)
         )
+        _workspace_advisory_skill = is_engineering_advisory_skill(_active_skill_meta)
+        _advisory_skill_contract = build_engineering_advisory_skill_runtime_contract(_active_skill_meta)
         _workspace_extra_rules = (
             (
                 "A Stimulir capability-gateway skill matched this request; emit the required tool_intents and let the gateway render cards/widgets.",
                 "Do not use bash/shell/repo tools for live provider state, do not answer from stale runtime context, and do not create substitute HTML widgets.",
             )
             if _workspace_tool_intent_skill or _forced_workspace_tool_intent
+            else (
+                "A prose Engineering skill matched this request; answer the active skill contract through code-runtime.",
+                "Treat this as a skill-response, planning, or calculation task; do not recast it as a repository implementation task.",
+                "Do not use bash/shell/git/file inspection unless the user explicitly asks for repo, file, command, or diff evidence.",
+                "End with visible prose that follows the active skill output structure; do not finish with hidden reasoning only.",
+                _advisory_skill_contract,
+            )
+            if _workspace_advisory_skill
             else (
                 "Treat this as a repository, filesystem, debugging, or implementation request; do NOT answer as an engineering overview bot.",
                 "Do not pivot to GitHub/Linear ops summaries unless the user explicitly asks for them.",
@@ -2018,7 +2030,11 @@ async def engineering_chat_stream(
             f"{assembled_system}\n\n"
             + build_workspace_runtime_identity_block(
                 context=_stream_context,
-                task_descriptor="engineering repo/code task",
+                task_descriptor=(
+                    "engineering skill response task"
+                    if _workspace_advisory_skill
+                    else "engineering repo/code task"
+                ),
                 extra_rules=_workspace_extra_rules,
             )
         )

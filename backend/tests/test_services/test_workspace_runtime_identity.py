@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from app.services.workspace_runtime_identity import (
+    build_engineering_advisory_skill_runtime_contract,
     build_workspace_coding_prompt_pack,
     build_workspace_runtime_identity_block,
     infer_engineering_coding_intent,
+    is_engineering_advisory_skill,
     looks_like_engineering_workspace_prompt,
     resolve_engineering_chat_mode,
 )
@@ -105,3 +107,33 @@ def test_workspace_prompt_pack_selection_matches_coding_intent():
     assert "name=\"review_and_diff\"" in build_workspace_coding_prompt_pack("review_and_diff")
     assert "name=\"git_delivery\"" in build_workspace_coding_prompt_pack("git_delivery")
     assert "name=\"connector_use\"" in build_workspace_coding_prompt_pack("connector_use")
+
+
+def test_hybrie_prose_skills_are_advisory_runtime_tasks():
+    skill_meta = {
+        "skill_id": "hybrie_usage_economics_calculator",
+        "skill_name": "Hybrie Usage Economics Calculator",
+        "output_format": "prose",
+    }
+
+    assert is_engineering_advisory_skill(skill_meta)
+    contract = build_engineering_advisory_skill_runtime_contract(skill_meta)
+    assert "workspace_advisory_skill_contract" in contract
+    assert "not a repository implementation task" in contract
+    assert "Do NOT run bash/shell commands" in contract
+    assert "visible assistant prose" in contract
+
+    assert not is_engineering_advisory_skill(
+        {
+            "skill_id": "implementation",
+            "skill_name": "Implementation",
+            "output_format": "prose",
+        }
+    )
+    assert not build_engineering_advisory_skill_runtime_contract(
+        {
+            "skill_id": "engineering_integrations",
+            "skill_name": "Engineering Integrations",
+            "output_format": "tool_intents",
+        }
+    )

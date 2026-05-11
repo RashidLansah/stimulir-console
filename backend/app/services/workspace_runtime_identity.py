@@ -103,6 +103,12 @@ _REPO_ORIENTATION_PATTERNS = (
 
 _WORKSPACE_SKILLS_DIR = Path(__file__).resolve().parent.parent.parent / "skills"
 _DEVELOPER_WORKER_RUNTIME_SKILL_ID = "developer_worker_runtime"
+_ENGINEERING_ADVISORY_SKILL_IDS = frozenset(
+    {
+        "hybrie_multimodal_integration",
+        "hybrie_usage_economics_calculator",
+    }
+)
 
 _DEFAULT_WORKSPACE_CODING_PROMPT_PACKS: dict[CodingIntent, str] = {
     "repo_orientation": (
@@ -303,6 +309,37 @@ def build_workspace_coding_prompt_pack(coding_intent: CodingIntent | None) -> st
         f"{runtime_body}\n"
         "</workspace_prompt_pack>\n\n"
         f"<workspace_prompt_pack name=\"{resolved_intent}\">\n{body}\n</workspace_prompt_pack>"
+    )
+
+
+def is_engineering_advisory_skill(skill_meta: Dict[str, Any] | None) -> bool:
+    if not isinstance(skill_meta, dict):
+        return False
+    skill_id = str(skill_meta.get("skill_id") or skill_meta.get("id") or "").strip()
+    output_format = str(skill_meta.get("output_format") or "").strip().lower()
+    return skill_id in _ENGINEERING_ADVISORY_SKILL_IDS and output_format == "prose"
+
+
+def build_engineering_advisory_skill_runtime_contract(skill_meta: Dict[str, Any] | None) -> str:
+    if not is_engineering_advisory_skill(skill_meta):
+        return ""
+    skill_id = str((skill_meta or {}).get("skill_id") or (skill_meta or {}).get("id") or "").strip()
+    skill_name = str(
+        (skill_meta or {}).get("skill_name")
+        or (skill_meta or {}).get("name")
+        or skill_id
+        or "Engineering skill"
+    ).strip()
+    return (
+        "<workspace_advisory_skill_contract>\n"
+        f"Active Engineering skill: `{skill_name}` (`{skill_id}`).\n"
+        "- This is a skill-response task running through code-runtime, not a repository implementation task.\n"
+        "- Use the active SKILL.md instructions injected in the system prompt as the source of truth for structure and content.\n"
+        "- Do NOT run bash/shell commands, list/read/write workspace files, inspect git, or probe `/workspace` unless the user explicitly asks for repo/file/command evidence.\n"
+        "- For HybrIE planning and economics requests, use the user's supplied assumptions, label any missing assumptions, and provide the requested prose deliverable directly.\n"
+        "- If an external Stimulir capability is required for live provider state, emit the capability intent; otherwise answer without tool calls.\n"
+        "- End with visible assistant prose. Do not finish with only hidden reasoning, tool calls, or an empty Agent OS turn.\n"
+        "</workspace_advisory_skill_contract>"
     )
 
 

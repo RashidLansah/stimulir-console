@@ -2084,6 +2084,146 @@ async def test_workspace_coding_runtime_uses_scratch_when_no_repo_is_resolved(mo
 
 
 @pytest.mark.asyncio
+async def test_workspace_coding_runtime_injects_advisory_skill_contract(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    create_session = AsyncMock(return_value={"sessionId": "engineering:workspace"})
+    get_session = AsyncMock(side_effect=[_runtime_not_found(), {"eventCount": 0}])
+    send_message = AsyncMock(return_value={"accepted": True})
+    ensure_workspace_exists = AsyncMock(return_value=None)
+    mcp_bootstrap = AsyncMock(return_value=None)
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        yield {"type": "item.delta", "data": {"delta": "HybrIE usage plan ready."}}
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", create_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", send_message)
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        ensure_workspace_exists,
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", mcp_bootstrap)
+
+    events: list[dict] = []
+    async for event in orchestrator._iter_coding_runtime_events(
+        domain="engineering",
+        context={
+            "business_profile_id": str(uuid4()),
+            "chat_mode": "workspace",
+            "chat_session_id": "engineering:workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+            "coding_intent": "implementation",
+            "_active_skill": {
+                "skill_id": "hybrie_usage_economics_calculator",
+                "skill_name": "Hybrie Usage Economics Calculator",
+                "output_format": "prose",
+            },
+        },
+        prompt=(
+            "Use the Hybrie usage economics calculator skill. Build a monthly pricing projection "
+            "for 50 users."
+        ),
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+    ):
+        events.append(event)
+
+    session_request = create_session.await_args.args[0]
+    message_request = send_message.await_args.args[1]
+    assert session_request.metadata["activeSkill"]["id"] == "hybrie_usage_economics_calculator"
+    assert session_request.metadata["activeSkill"]["runtimeMode"] == "advisory_skill_response"
+    assert message_request.metadata["activeSkill"]["id"] == "hybrie_usage_economics_calculator"
+    assert "workspace_advisory_skill_contract" in str(message_request.system_prompt)
+    assert "not a repository implementation task" in str(message_request.system_prompt)
+    assert "Do NOT run bash/shell commands" in str(message_request.system_prompt)
+    assert any(
+        event.get("type") == "item.delta"
+        and (event.get("data") or {}).get("delta") == "HybrIE usage plan ready."
+        for event in events
+    )
+
+
+@pytest.mark.asyncio
+async def test_workspace_coding_runtime_retries_advisory_skill_no_visible_output(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    create_session = AsyncMock(return_value={"sessionId": "engineering:workspace"})
+    get_session = AsyncMock(side_effect=[_runtime_not_found(), {"eventCount": 0}, {"eventCount": 3}])
+    send_message = AsyncMock(return_value={"accepted": True})
+    ensure_workspace_exists = AsyncMock(return_value=None)
+    mcp_bootstrap = AsyncMock(return_value=None)
+    stream_attempt = 0
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        nonlocal stream_attempt
+        stream_attempt += 1
+        if stream_attempt == 1:
+            yield {
+                "type": "error",
+                "data": {
+                    "message": "Pi completed the Agent OS turn without visible output. Direct HybrIE fallback is disabled.",
+                    "code": "agent_os_pi_no_visible_output",
+                },
+            }
+            return
+        yield {"type": "item.delta", "data": {"delta": "HybrIE integration plan delivered."}}
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", create_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", send_message)
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        ensure_workspace_exists,
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", mcp_bootstrap)
+
+    events: list[dict] = []
+    async for event in orchestrator._iter_coding_runtime_events(
+        domain="engineering",
+        context={
+            "business_profile_id": str(uuid4()),
+            "chat_mode": "workspace",
+            "chat_session_id": "engineering:workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+            "_active_skill": {
+                "skill_id": "hybrie_multimodal_integration",
+                "skill_name": "Hybrie Multimodal Integration",
+                "output_format": "prose",
+            },
+        },
+        prompt="Use the Hybrie multimodal integration skill. Plan a Hybrie integration for Acme.",
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+    ):
+        events.append(event)
+
+    assert send_message.await_count == 2
+    retry_request = send_message.await_args_list[1].args[1]
+    assert "advisory_skill_retry_instruction" in retry_request.message
+    assert retry_request.metadata["retryReason"] == "advisory_skill_no_visible_output"
+    assert any(
+        event.get("type") == "status_update"
+        and (event.get("data") or {}).get("detail") == "Retrying active skill response through code-runtime"
+        for event in events
+    )
+    assert not any(event.get("type") == "error" for event in events)
+    assert any(
+        event.get("type") == "item.delta"
+        and (event.get("data") or {}).get("delta") == "HybrIE integration plan delivered."
+        for event in events
+    )
+
+
+@pytest.mark.asyncio
 async def test_engineering_workspace_choreo_supervisor_reports_unconfigured_runtime(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
     business_profile_id = uuid4()
