@@ -11,6 +11,7 @@ from app.api.v1.engineering_chat import (
     _build_workspace_forced_tool_intent_bridge_instruction,
     _build_workspace_tool_intent_bridge_instruction,
     _resolve_engineering_chat_mode_for_request,
+    _workspace_mode_allows_skill,
     _workspace_mode_allows_tool_intent_skill,
 )
 from app.services.persona_router import PersonaSelection
@@ -524,6 +525,17 @@ def test_engineering_workspace_allows_capability_gateway_tool_intent_skills():
     bridge = _build_workspace_tool_intent_bridge_instruction(meta)
     assert "Stimulir capability gateway tools still own live" in bridge
     assert "emit the required JSON tool_intents block" in bridge
+
+
+def test_engineering_workspace_allows_advisory_skills_inside_code_runtime():
+    assert _workspace_mode_allows_skill(
+        {
+            "skill_id": "hybrie_usage_economics_calculator",
+            "skill_name": "HybrIE Usage Economics Calculator",
+            "output_format": "prose",
+        },
+        "Use the Hybrie usage economics calculator skill.",
+    )
 
 
 def test_engineering_workspace_does_not_enable_non_tool_intent_skill_bridge():

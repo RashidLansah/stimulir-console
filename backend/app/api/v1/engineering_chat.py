@@ -461,6 +461,17 @@ def _workspace_mode_allows_tool_intent_skill(
     )
 
 
+def _workspace_mode_allows_skill(
+    active_skill_meta: Optional[Dict[str, Any]],
+    user_message: str,
+) -> bool:
+    if not active_skill_meta:
+        return False
+    if is_engineering_advisory_skill(active_skill_meta):
+        return True
+    return _workspace_mode_allows_tool_intent_skill(active_skill_meta, user_message)
+
+
 def _context_value_markers(context: Optional[Dict[str, Any]]) -> List[str]:
     ctx = context or {}
     values: List[str] = []
@@ -1902,7 +1913,7 @@ async def engineering_chat_stream(
             )
             if _matched_skill_block and (
                 not workspace_mode
-                or _workspace_mode_allows_tool_intent_skill(_matched_skill_meta, last_user_message)
+                or _workspace_mode_allows_skill(_matched_skill_meta, last_user_message)
             ):
                 _skill_block = _matched_skill_block
                 _active_skill_meta = _matched_skill_meta
@@ -2047,23 +2058,17 @@ async def engineering_chat_stream(
     if _active_skill_meta:
         _stream_context["_active_skill"] = _active_skill_meta
 
-    _stream_context = await _prepare_adaptive_execution_context(
-        db,
-        _stream_context,
-        business_profile_id=scope.business_profile_id,
-        ops_domain="engineering_ops",
-        active_skill_meta=_active_skill_meta,
-        selection_query=last_user_message,
-    )
-    _adaptive_required = _adaptive_execution_requested(_stream_context, _active_skill_meta)
-
-    if _adaptive_required and workspace_mode:
-        async def _adaptive_runtime_error_stream():
-            yield f"data: {json.dumps(_build_adaptive_execution_sse_error_payload(error='Adaptive execution requires the local_gpu runtime and cannot run in workspace mode.', error_code='adaptive_execution_runtime_unavailable', model=model_name, trace_id=None, failure_code='runtime_unavailable', failure_detail='Adaptive execution requests are fail-closed and do not fall back to workspace mode.', selection={'scope_type': _stream_context.get('adaptive_scope_type'), 'scope_key': _stream_context.get('adaptive_scope_key'), 'skill_id': (_active_skill_meta or {}).get('skill_id'), 'skill_version': (_active_skill_meta or {}).get('skill_version'), 'base_model_id': _stream_context.get('base_model_id') or getattr(settings, 'ADAPTIVE_EXECUTION_BASE_MODEL_ID', None)}))}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-            yield "data: [DONE]\n\n"
-
-        return StreamingResponse(_adaptive_runtime_error_stream(), media_type="text/event-stream", headers=sse_headers)
+    _adaptive_required = False
+    if not workspace_mode:
+        _stream_context = await _prepare_adaptive_execution_context(
+            db,
+            _stream_context,
+            business_profile_id=scope.business_profile_id,
+            ops_domain="engineering_ops",
+            active_skill_meta=_active_skill_meta,
+            selection_query=last_user_message,
+        )
+        _adaptive_required = _adaptive_execution_requested(_stream_context, _active_skill_meta)
 
     _adaptive_skill_execution_id: UUID | None = None
     raw_skill_execution_id = str(_stream_context.get("_skill_execution_id") or "").strip()
@@ -2074,14 +2079,16 @@ async def engineering_chat_stream(
             _adaptive_skill_execution_id = None
 
     try:
-        _adaptive_selection = await maybe_select_adaptive_execution(
-            db,
-            business_profile_id=scope.business_profile_id,
-            ops_domain="engineering_ops",
-            context=_stream_context,
-            active_skill_meta=_active_skill_meta,
-            skill_execution_id=_adaptive_skill_execution_id,
-        )
+        _adaptive_selection = None
+        if not workspace_mode:
+            _adaptive_selection = await maybe_select_adaptive_execution(
+                db,
+                business_profile_id=scope.business_profile_id,
+                ops_domain="engineering_ops",
+                context=_stream_context,
+                active_skill_meta=_active_skill_meta,
+                skill_execution_id=_adaptive_skill_execution_id,
+            )
         if _adaptive_selection is None and _adaptive_required:
             _adaptive_failure_detail = (
                 "Adaptive execution is required but no strict local_gpu selection could be resolved."
@@ -2268,7 +2275,7 @@ async def _engineering_chat_stream_impl(
         )
         if _matched_skill_block and (
             not workspace_mode
-            or _workspace_mode_allows_tool_intent_skill(_matched_skill_meta, last_user_message)
+            or _workspace_mode_allows_skill(_matched_skill_meta, last_user_message)
         ):
             _skill_block = _matched_skill_block
             _active_skill_meta = _matched_skill_meta
@@ -2329,12 +2336,22 @@ async def _engineering_chat_stream_impl(
         _forced_workspace_tool_intent = bool(
             _build_forced_engineering_tool_intent_instruction(last_user_message)
         )
+        _workspace_advisory_skill = is_engineering_advisory_skill(_active_skill_meta)
+        _advisory_skill_contract = build_engineering_advisory_skill_runtime_contract(_active_skill_meta)
         _workspace_extra_rules = (
             (
                 "A Stimulir capability-gateway skill matched this request; emit the required tool_intents and let the gateway render cards/widgets.",
                 "Do not use bash/shell/repo tools for live provider state, do not answer from stale runtime context, and do not create substitute HTML widgets.",
             )
             if _workspace_tool_intent_skill or _forced_workspace_tool_intent
+            else (
+                "A prose Engineering skill matched this request; answer the active skill contract through code-runtime.",
+                "Treat this as a skill-response, planning, or calculation task; do not recast it as a repository implementation task.",
+                "Do not use bash/shell/git/file inspection unless the user explicitly asks for repo, file, command, or diff evidence.",
+                "End with visible prose that follows the active skill output structure; do not finish with hidden reasoning only.",
+                _advisory_skill_contract,
+            )
+            if _workspace_advisory_skill
             else (
                 "Treat this as a repository, filesystem, debugging, or implementation request; do NOT answer as an engineering overview bot.",
                 "Do not pivot to GitHub/Linear ops summaries unless the user explicitly asks for them.",
@@ -2344,7 +2361,11 @@ async def _engineering_chat_stream_impl(
             f"{assembled_system}\n\n"
             + build_workspace_runtime_identity_block(
                 context=ctx,
-                task_descriptor="engineering repo/code task",
+                task_descriptor=(
+                    "engineering skill response task"
+                    if _workspace_advisory_skill
+                    else "engineering repo/code task"
+                ),
                 extra_rules=_workspace_extra_rules,
             )
         )

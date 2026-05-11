@@ -4415,10 +4415,20 @@ class WorkspaceToolRuntimeOrchestrator:
             with contextlib.suppress(Exception):
                 _skill_execution_id = UUID(raw_skill_execution_id)
 
-        adaptive_requested = self._is_adaptive_execution_context(context)
-        adaptive_selection_candidate = selection_from_context(context)
-        platform_model_mode = resolve_platform_model_mode(context, adaptive_selection_candidate)
-        adaptive_selection = None if platform_model_mode == PLATFORM_MODEL_MODE_LLM_DIRECT else adaptive_selection_candidate
+        if use_workspace_coding_runtime:
+            adaptive_requested = False
+            adaptive_selection_candidate = None
+            platform_model_mode = PLATFORM_MODEL_MODE_LLM_DIRECT
+            adaptive_selection = None
+        else:
+            adaptive_requested = self._is_adaptive_execution_context(context)
+            adaptive_selection_candidate = selection_from_context(context)
+            platform_model_mode = resolve_platform_model_mode(context, adaptive_selection_candidate)
+            adaptive_selection = (
+                None
+                if platform_model_mode == PLATFORM_MODEL_MODE_LLM_DIRECT
+                else adaptive_selection_candidate
+            )
         if adaptive_requested and not adaptive_selection:
             business_profile_id = self._resolve_business_profile_id(context)
             if business_profile_id is None:
@@ -4510,7 +4520,9 @@ class WorkspaceToolRuntimeOrchestrator:
             context["sandbox_enabled"] = False
             context["sandbox_mode"] = "off"
 
-        adaptive_direct_lane = adaptive_requested or adaptive_selection is not None
+        adaptive_direct_lane = (
+            adaptive_requested or adaptive_selection is not None
+        ) and not use_workspace_coding_runtime
         if adaptive_direct_lane:
             use_workspace_coding_runtime = False
 

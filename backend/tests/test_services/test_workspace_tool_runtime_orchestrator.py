@@ -1020,6 +1020,90 @@ async def test_stream_chat_turn_streams_engineering_workspace_with_choreo_superv
 
 
 @pytest.mark.asyncio
+async def test_engineering_workspace_active_skill_ignores_adaptive_direct_lane(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    user_id = uuid4()
+    create_foreground_plan = AsyncMock(
+        return_value={
+            "planId": "11111111-1111-1111-1111-111111111112",
+            "summary": "Engineering Choreo supervisor",
+            "sessionId": "chat-engineering-skill",
+        }
+    )
+    persist_handoff = AsyncMock(return_value=None)
+    select_adapter = AsyncMock(side_effect=AssertionError("workspace mode must not select adaptive adapters"))
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        yield {"type": "item.delta", "data": {"delta": "HybrIE usage economics projection"}}
+        yield {"type": "turn.ended", "data": {"stopReason": "end_turn"}}
+
+    monkeypatch.setattr(orchestrator, "_create_engineering_foreground_choreo_plan", create_foreground_plan)
+    monkeypatch.setattr(orchestrator, "_persist_engineering_foreground_handoff", persist_handoff)
+    monkeypatch.setattr(orchestrator_module, "select_adapter", select_adapter)
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": "engineering:workspace"}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", AsyncMock(return_value={"eventCount": 2}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", AsyncMock(return_value={"accepted": True}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", AsyncMock(return_value=None))
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context={
+            "business_profile_id": str(business_profile_id),
+            "chat_mode": "workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+            "chat_session_id": "chat-engineering-skill",
+            "adaptive_execution": True,
+            "_adaptive_execution": {"scope_type": "skill", "scope_key": "hybrie_usage_economics_calculator"},
+            "platform_model_mode": PLATFORM_MODEL_MODE_D2L_ONLY,
+            "_active_skill": {
+                "skill_id": "hybrie_usage_economics_calculator",
+                "skill_name": "HybrIE Usage Economics Calculator",
+                "output_format": "prose",
+            },
+        },
+        messages=[
+            {
+                "role": "user",
+                "content": "Use the Hybrie usage economics calculator skill. Build a monthly pricing projection.",
+            }
+        ],
+        system_prompt="workspace skill prompt",
+        db=AsyncMock(),
+        current_user={"id": str(user_id)},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    select_adapter.assert_not_awaited()
+    assert any(
+        p.get("type") == "runtime_selected"
+        and p.get("runtime_lane") == "code-runtime"
+        and p.get("runtime_label") == "code-runtime"
+        for p in payloads
+    )
+    assert not any(
+        p.get("type") == "runtime_selected"
+        and p.get("runtime_lane") == "skill"
+        for p in payloads
+    )
+    assert any(
+        p.get("type") == "skill_matched"
+        and p.get("skill_id") == "hybrie_usage_economics_calculator"
+        for p in payloads
+    )
+    assert "HybrIE usage economics projection" in _collect_final_text(payloads)
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
 async def test_engineering_workspace_finalizes_exact_readback_from_write_tool_and_stops_after_turn_end(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
     business_profile_id = uuid4()
