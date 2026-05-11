@@ -764,7 +764,7 @@ async def test_engineering_slack_mention_streams_runtime_progress_and_final(monk
     async def fake_stream_chat_turn(**kwargs):
         captured.update(kwargs)
         events = [
-            {"type": "runtime_selected", "runtime_label": "Code Runtime"},
+            {"type": "runtime_selected", "runtime_label": "code-runtime"},
             {"type": "runtime_checkpoint", "checkpoint": {"cwd": "/workspace/site"}},
             {"type": "tool_call_start", "tool_name": "read_file"},
             {"type": "item.delta", "data": {"delta": "STATUS: completed\n"}},
@@ -836,7 +836,7 @@ async def test_engineering_slack_mention_streams_runtime_progress_and_final(monk
 
     sent_texts = [str(message["text"]) for message in fake_client.sent]
     assert sent_texts[0].startswith("Starting an EngineeringOps code-runtime session")
-    assert "Selected Code Runtime" in sent_texts[1]
+    assert "Selected code-runtime" in sent_texts[1]
     assert "Code-runtime session is ready" in sent_texts[2]
     assert "Running `read_file`" in sent_texts[3]
     assert "CHANGED_FILES" in sent_texts[-1]

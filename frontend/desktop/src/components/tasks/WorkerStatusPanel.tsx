@@ -14,6 +14,7 @@ import { contentChainApi, growthOpsApi, growthResearchApi, workerApi, type Growt
 import { ChoreoOrchestrateLane } from '@/components/tasks/ChoreoOrchestrateLane';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { useChoreoPlans } from '@/lib/hooks/useChoreoPlans';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 
@@ -300,6 +301,27 @@ const VIEW_MODES: ViewMode[] = ['overview', 'researched', 'failed', 'task-detail
 function renderWorkerOverlay(variant: 'popover' | 'screen', content: ReactNode): ReactNode {
   if (variant === 'screen' || typeof document === 'undefined') return content;
   return createPortal(content, document.body);
+}
+
+function WorkerActivePill({ active, label }: { active: boolean; label: string }) {
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold',
+        active
+          ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-700/70 dark:bg-emerald-950/30 dark:text-emerald-300'
+          : 'border-border bg-secondary/40 text-muted-foreground',
+      )}
+    >
+      <span className={cn('h-1.5 w-1.5 rounded-full', active ? 'bg-emerald-500' : 'bg-muted-foreground/50')} />
+      {label}
+    </span>
+  );
+}
+
+function WorkerTabActivityDot({ active }: { active: boolean }) {
+  if (!active) return null;
+  return <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />;
 }
 
 function parseMonthKey(monthKey: string | null): { year: number; month: number } | null {
@@ -719,6 +741,16 @@ export function WorkerStatusPopover({
   const growthWorkerRow = getWorker('growth_worker');
   const growthWorkerEnabled = isWorkerActionable('growth_worker');
   const growthWorkerPreview = Boolean(growthWorkerRow?.is_preview);
+  const {
+    activeCount: choreoActiveCount,
+    hasActivePlans: hasActiveChoreoPlans,
+    refresh: refreshChoreoPlans,
+  } = useChoreoPlans({
+    enabled: isOpen,
+    activeOnly: true,
+    limit: 3,
+    pollMs: 1_000,
+  });
   const growthTabs = useMemo(
     () =>
       ([
@@ -1104,6 +1136,19 @@ export function WorkerStatusPopover({
     } finally {
       growthStatusInFlightRef.current = false;
       if (isManualRefresh) setRefreshing(false);
+    }
+  };
+
+  const refreshGrowthWorkerPanel = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await Promise.all([
+        fetchGrowthStatus(false),
+        refreshChoreoPlans(),
+      ]);
+    } finally {
+      setRefreshing(false);
     }
   };
 
@@ -1495,13 +1540,10 @@ export function WorkerStatusPopover({
     const effectiveEngineeringSnapshot = engineeringSnapshot ?? engineeringRuntimeSnapshot;
     const backlogCount = effectiveEngineeringSnapshot?.backlog ?? 0;
     const reviewCount = (effectiveEngineeringSnapshot?.blocked ?? 0) + (effectiveEngineeringSnapshot?.completed ?? 0);
-    const runStateLabel =
-      effectiveEngineeringSnapshot?.executing && effectiveEngineeringSnapshot.executing > 0
-        ? 'Running'
-        : engineeringLoading
-          ? 'Syncing'
-        : 'Idle';
     const currentTask = effectiveEngineeringSnapshot?.currentTask ?? null;
+    const engineeringExecutingCount = Math.max(effectiveEngineeringSnapshot?.executing ?? 0, currentTask ? 1 : 0);
+    const engineeringDeveloperActive = engineeringExecutingCount > 0;
+    const engineeringHeaderHasActivity = engineeringDeveloperActive || hasActiveChoreoPlans;
     const leaseRemaining = formatTimeRemaining(currentTask?.leaseExpiresAt);
     const workerDiagnosticLabel = currentTask
       ? 'Developer run active'
@@ -1526,25 +1568,28 @@ export function WorkerStatusPopover({
           style={developerPanelStyle}
         >
           <div className="flex shrink-0 items-center justify-between border-b border-border bg-white px-4 py-3 dark:bg-card">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               <div className={cn(
                 'h-2 w-2 rounded-full',
-                engineeringWorkerTab === 'developer'
-                  ? (runStateLabel === 'Running' ? 'bg-emerald-500 animate-pulse' : 'bg-indigo-500')
-                  : 'bg-gray-400',
+                engineeringHeaderHasActivity ? 'bg-emerald-500 animate-pulse' : 'bg-gray-400',
               )} />
               <span className="text-sm font-semibold text-foreground">Engineering Worker</span>
+              {engineeringDeveloperActive ? (
+                <WorkerActivePill active label={`${engineeringExecutingCount} Developer active`} />
+              ) : null}
+              {hasActiveChoreoPlans ? (
+                <WorkerActivePill active label={`${choreoActiveCount} Choreo active`} />
+              ) : null}
             </div>
-            <div className="flex items-center gap-2">
-              <div className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                {engineeringWorkerTab === 'developer' ? `Worker ${runStateLabel}` : 'Choreo'}
-              </div>
+            <div className="flex shrink-0 items-center gap-2">
               <button
                 onClick={() => {
                   if (engineeringWorkerTab === 'developer') {
                     void fetchEngineeringSnapshot(true);
                   }
-                  // Choreo lane self-polls; manual refresh is a no-op.
+                  if (engineeringWorkerTab === 'choreo') {
+                    void refreshChoreoPlans();
+                  }
                 }}
                 disabled={
                   engineeringWorkerTab === 'developer'
@@ -1552,7 +1597,7 @@ export function WorkerStatusPopover({
                     : false
                 }
                 className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50"
-                title={engineeringWorkerTab === 'developer' ? (engineeringSnapshot ? 'Status follows the active engineering board' : 'Refresh developer worker') : 'Choreo lane refreshes itself every 5s'}
+                title={engineeringWorkerTab === 'developer' ? (engineeringSnapshot ? 'Status follows the active engineering board' : 'Refresh developer worker') : 'Choreo lane refreshes itself every 1s'}
               >
                 <RefreshCw className={cn('w-4 h-4 text-muted-foreground', refreshing && engineeringWorkerTab === 'developer' && !engineeringSnapshot && 'animate-spin')} />
               </button>
@@ -1582,13 +1627,14 @@ export function WorkerStatusPopover({
                       type="button"
                       onClick={() => setEngineeringWorkerTab(id)}
                       className={cn(
-                        'rounded-lg px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors',
+                        'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors',
                         engineeringWorkerTab === id
                           ? 'bg-white text-foreground shadow-sm border border-border dark:bg-card'
                           : 'text-muted-foreground hover:text-foreground hover:bg-secondary/20',
                       )}
                     >
                       {label}
+                      <WorkerTabActivityDot active={id === 'developer' ? engineeringDeveloperActive : hasActiveChoreoPlans} />
                     </button>
                   ))}
                 </div>
@@ -1737,8 +1783,13 @@ export function WorkerStatusPopover({
   }
 
   if (isGrowthOps) {
-    const runStateLabel = !growthWorkerEnabled ? 'Disabled' : growthActivity?.has_activity ? 'Running' : 'Idle';
-    const queueByStatus = growthActivity?.queue?.by_status || {};
+    const growthWorkerActive = Boolean(growthActivity?.has_activity);
+    const growthWorkerActivityCount = Math.max(
+      growthActivity?.tasks_running ?? 0,
+      growthActivity?.currently_executing ? 1 : 0,
+      growthActivity?.tasks_pending ?? 0,
+    );
+    const growthHeaderHasActivity = growthWorkerActive || hasActiveChoreoPlans;
 
     return renderWorkerOverlay(
       variant,
@@ -1750,23 +1801,19 @@ export function WorkerStatusPopover({
           style={growthPanelStyle}
         >
           <div className="flex shrink-0 items-center justify-between border-b border-border bg-card px-4 py-3">
-            <div className="flex items-center gap-2">
-              <div className={cn('h-2 w-2 rounded-full', growthActivity?.has_activity ? 'bg-emerald-500 animate-pulse' : 'bg-indigo-500')} />
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <div className={cn('h-2 w-2 rounded-full', growthHeaderHasActivity ? 'bg-emerald-500 animate-pulse' : 'bg-gray-400')} />
               <span className="text-sm font-semibold text-foreground">Growth Worker</span>
+              {growthWorkerActive ? (
+                <WorkerActivePill active label={`${growthWorkerActivityCount || 1} Growth active`} />
+              ) : null}
+              {hasActiveChoreoPlans ? (
+                <WorkerActivePill active label={`${choreoActiveCount} Choreo active`} />
+              ) : null}
             </div>
-            <div
-              className={cn(
-                'rounded-full border px-2 py-0.5 text-[11px] font-medium',
-                growthActivity?.has_activity
-                  ? 'border-emerald-300 bg-white text-emerald-700 dark:border-emerald-700 dark:bg-card dark:text-emerald-300'
-                  : 'border-border bg-white text-muted-foreground dark:bg-card'
-              )}
-            >
-              Worker {runStateLabel}
-            </div>
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               <button
-                onClick={() => fetchGrowthStatus(true)}
+                onClick={() => void refreshGrowthWorkerPanel()}
                 disabled={refreshing}
                 className="p-1.5 rounded-xl border border-border bg-white hover:bg-secondary/30 transition-colors disabled:opacity-50 dark:bg-card"
                 title="Refresh growth worker"
@@ -1789,7 +1836,11 @@ export function WorkerStatusPopover({
               <div className="max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] [touch-action:pan-x]">
                 <div className="inline-flex min-w-max items-center rounded-xl border border-border bg-white p-1 dark:bg-card">
                 {growthTabs.map(({ id: tabId, label, workerKey }) => {
-                  const tabActionable = workerKey ? isWorkerActionable(workerKey) : growthWorkerEnabled;
+                  const tabActionable = tabId === 'choreo'
+                    ? true
+                    : workerKey
+                      ? isWorkerActionable(workerKey)
+                      : growthWorkerEnabled;
                   return (
                   <button
                     key={tabId}
@@ -1807,6 +1858,7 @@ export function WorkerStatusPopover({
                     )}
                   >
                     {label}
+                    <WorkerTabActivityDot active={tabId === 'choreo' && hasActiveChoreoPlans} />
                     {workerKey && getWorker(workerKey)?.is_preview ? (
                       <span className="rounded-full border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700">
                         Preview
@@ -1819,7 +1871,7 @@ export function WorkerStatusPopover({
             </div>
 
             <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-white dark:bg-card">
-              {!growthWorkerEnabled ? (
+              {!growthWorkerEnabled && growthWorkerTab !== 'choreo' ? (
                 <div className="flex h-full items-center justify-center px-4 text-center text-sm text-muted-foreground">
                   {growthWorkerPreview
                     ? 'Growth Worker is in preview mode for this workspace.'
@@ -2056,6 +2108,7 @@ export function WorkerStatusPopover({
     const legalPanelClassName = isScreen
       ? 'relative z-10 flex h-full w-full min-h-0 flex-col overflow-hidden bg-white dark:bg-card'
       : 'flex flex-col overflow-hidden rounded-2xl border border-border bg-white shadow-2xl dark:bg-card';
+    const legalHeaderHasActivity = hasActiveChoreoPlans;
     return renderWorkerOverlay(
       variant,
       <>
@@ -2066,14 +2119,25 @@ export function WorkerStatusPopover({
           style={legalPanelStyle}
         >
           <div className="flex shrink-0 items-center justify-between border-b border-border bg-card px-4 py-3">
-            <div className="flex items-center gap-2">
-              <div className="h-2 w-2 rounded-full bg-indigo-500" />
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <div className={cn('h-2 w-2 rounded-full', legalHeaderHasActivity ? 'bg-emerald-500 animate-pulse' : 'bg-gray-400')} />
               <span className="text-sm font-semibold text-foreground">Legal Worker</span>
+              {hasActiveChoreoPlans ? (
+                <WorkerActivePill active label={`${choreoActiveCount} Choreo active`} />
+              ) : (
+                <WorkerActivePill active={false} label="Choreo only" />
+              )}
             </div>
-            <div className="flex items-center gap-2">
-              <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                Choreo only
-              </span>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                onClick={() => {
+                  void refreshChoreoPlans();
+                }}
+                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+                title="Refresh Choreo worker"
+              >
+                <RefreshCw className="w-4 h-4 text-muted-foreground" />
+              </button>
               {!isScreen ? (
                 <button
                   onClick={onClose}
@@ -2125,6 +2189,23 @@ export function WorkerStatusPopover({
   const adapterRunState = String(adaptiveReflection?.status || '').toLowerCase();
   const adapterActive = adapterRunState === 'running' || adapterRunState === 'queued' || adapterRunState === 'reflecting';
   const adapterBlocked = adapterRunState === 'blocked' || adapterRunState === 'error';
+  const ingestionActive = Boolean(
+    effectiveIngestionStatus.tasks_executing > 0 ||
+    effectiveIngestionStatus.currently_executing
+  );
+  const researchActive = isExecuting;
+  const bookkeeperActive = Boolean(
+    (bookkeeperStatus?.tasks_executing ?? 0) > 0 ||
+    bookkeeperStatus?.currently_executing
+  );
+  const financeTabActivity: Record<WorkerTab, boolean> = {
+    ingestion: ingestionActive,
+    research: researchActive,
+    adapter: adapterActive,
+    bookkeeper: bookkeeperActive,
+    choreo: hasActiveChoreoPlans,
+  };
+  const financeHeaderHasActivity = Object.values(financeTabActivity).some(Boolean);
   const hasLiveView = Boolean(
     status?.live_view_enabled &&
     status?.novnc_url &&
@@ -2152,10 +2233,12 @@ export function WorkerStatusPopover({
 	        {/* Header with Tabs */}
 	        <div className="px-4 py-3 border-b border-border bg-card">
 	          <div className="flex items-center justify-between mb-2">
-	            <div className="flex items-center gap-2">
+	            <div className="flex min-w-0 flex-wrap items-center gap-2">
 	              <div className={cn(
 	                "w-2 h-2 rounded-full",
-	                activeTab === 'ingestion'
+                  financeHeaderHasActivity
+                    ? "bg-green-500 animate-pulse"
+                    : activeTab === 'ingestion'
                     ? (
                       effectiveIngestionStatus.tasks_executing
                         ? "bg-green-500 animate-pulse"
@@ -2168,12 +2251,27 @@ export function WorkerStatusPopover({
                       : activeTab === 'adapter'
                         ? (adapterActive ? "bg-green-500 animate-pulse" : adapterBlocked ? "bg-red-500" : "bg-gray-400")
                       : activeTab === 'choreo'
-                        ? "bg-gray-400"
+                        ? (hasActiveChoreoPlans ? "bg-green-500 animate-pulse" : "bg-gray-400")
 	                    : (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
 	              )} />
 		              <span className="text-sm font-semibold text-foreground">Finance Worker</span>
+                  {ingestionActive ? (
+                    <WorkerActivePill active label="Ingestion active" />
+                  ) : null}
+                  {researchActive ? (
+                    <WorkerActivePill active label="Research active" />
+                  ) : null}
+                  {adapterActive ? (
+                    <WorkerActivePill active label="Adapter active" />
+                  ) : null}
+                  {bookkeeperActive ? (
+                    <WorkerActivePill active label="Bookkeeper active" />
+                  ) : null}
+                  {hasActiveChoreoPlans ? (
+                    <WorkerActivePill active label={`${choreoActiveCount} Choreo active`} />
+                  ) : null}
 	            </div>
-	            <div className="flex items-center gap-1">
+	            <div className="flex shrink-0 items-center gap-1">
 	              <button
 	                onClick={() => {
                     if (activeTab === 'ingestion') {
@@ -2185,8 +2283,7 @@ export function WorkerStatusPopover({
                     } else if (activeTab === 'adapter') {
                       fetchAdaptiveReflectionStatus();
                     } else if (activeTab === 'choreo') {
-                      // Choreo lane self-polls every 5s; manual refresh is
-                      // a no-op here — the lane's own state handles it.
+                      void refreshChoreoPlans();
                     } else {
                       setBookkeeperLoading(true);
                       fetchBookkeeperStatus(true);
@@ -2223,13 +2320,14 @@ export function WorkerStatusPopover({
                     type="button"
                     onClick={() => setActiveTab(id)}
                     className={cn(
-                      'rounded-lg px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors',
+                      'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors',
                       activeTab === id
                         ? 'bg-white text-foreground shadow-sm border border-border dark:bg-card'
                         : 'text-muted-foreground hover:text-foreground hover:bg-secondary/20',
                     )}
                   >
                     {label}
+                    <WorkerTabActivityDot active={financeTabActivity[id]} />
                   </button>
                 ))}
               </div>
@@ -3077,10 +3175,17 @@ export function LiveButton({
 }) {
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
-  const [hasActivity, setHasActivity] = useState(false);
+  const [hasWorkerActivity, setHasWorkerActivity] = useState(false);
   const lastVisibleCheckAtRef = useRef(0);
   const checkInFlightRef = useRef(false);
   const styles = LIVE_BUTTON_DENSITY_STYLES[density];
+  const { hasActivePlans: hasActiveChoreoPlans } = useChoreoPlans({
+    enabled: Boolean(session?.access_token && activeProfile?.id),
+    activeOnly: true,
+    limit: 1,
+    pollMs: 1_000,
+  });
+  const hasActivity = hasWorkerActivity || hasActiveChoreoPlans;
 
   useEffect(() => {
     if (!session?.access_token || !activeProfile?.id) return;
@@ -3092,6 +3197,9 @@ export function LiveButton({
         const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
         const pathname = String(window.location?.pathname || '');
         const isGrowthRoute = pathname.includes('/growth');
+        const isEngineeringRoute = pathname.includes('/engineering');
+        const searchParams = new URLSearchParams(String(window.location?.search || ''));
+        const monthKey = searchParams.get('month');
         const headers = {
           'Authorization': `Bearer ${session.access_token}`,
           'Content-Type': 'application/json',
@@ -3114,21 +3222,21 @@ export function LiveButton({
           );
         }
 
-	        let researchActive = false;
+        let researchActive = false;
         let adapterActive = false;
-	        if (researchRes.status === 'fulfilled' && researchRes.value.ok) {
-	          const data = await researchRes.value.json();
-	          // Be conservative: counts are primary, but fall back to presence signals so
-	          // the Live indicator stays correct even if backend counters drift.
-	          researchActive = Boolean(
+        if (researchRes.status === 'fulfilled' && researchRes.value.ok) {
+          const data = await researchRes.value.json();
+          // Be conservative: counts are primary, but fall back to presence signals so
+          // the Live indicator stays correct even if backend counters drift.
+          researchActive = Boolean(
             (data?.tasks_executing ?? 0) > 0 ||
             (data?.tasks_queued ?? 0) > 0 ||
-	            Boolean(data?.currently_executing) ||
-	            (data?.queued_tasks?.length ?? 0) > 0
-	          );
+            Boolean(data?.currently_executing) ||
+            (data?.queued_tasks?.length ?? 0) > 0
+          );
           const adapterStatus = String(data?.adaptive_reflection?.status || '').toLowerCase();
           adapterActive = adapterStatus === 'running' || adapterStatus === 'queued' || adapterStatus === 'reflecting';
-	        }
+        }
 
         let bookkeeperActive = false;
         if (bookkeeperRes.status === 'fulfilled' && bookkeeperRes.value.ok) {
@@ -3151,7 +3259,19 @@ export function LiveButton({
           }
         }
 
-	        setHasActivity(ingestionActive || researchActive || adapterActive || bookkeeperActive || growthActive);
+        let engineeringActive = false;
+        if (isEngineeringRoute) {
+          const tasksRes = await fetch(`${API_URL}/api/v1/tasks/?skip=0&limit=200&business_profile_id=${activeProfile.id}`, { headers });
+          if (tasksRes.ok) {
+            const rows = await tasksRes.json();
+            if (Array.isArray(rows)) {
+              const snapshot = buildEngineeringSnapshotFromRows(rows, monthKey);
+              engineeringActive = Boolean((snapshot.executing ?? 0) > 0 || snapshot.currentTask);
+            }
+          }
+        }
+
+        setHasWorkerActivity(ingestionActive || researchActive || adapterActive || bookkeeperActive || growthActive || engineeringActive);
       } catch (e) {
         // Ignore errors
       } finally {

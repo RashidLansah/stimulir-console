@@ -1,5 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, ChevronDown, ChevronRight, DollarSign, ExternalLink, Loader2, RefreshCw, Search } from 'lucide-react';
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  DollarSign,
+  ExternalLink,
+  Loader2,
+  RefreshCw,
+  Search,
+  ServerCog,
+  ShieldCheck,
+} from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 
 import { UserProfile } from '@/components/auth/UserProfile';
@@ -16,6 +28,14 @@ import {
   type BillingAdminUsageTelemetry,
   type BillingUsageMetric,
 } from '@/lib/api/billing';
+import {
+  approveLicense,
+  createLicense,
+  listLicenses,
+  rotateLicenseKey,
+  type License,
+  type LicenseSecretResponse,
+} from '@/lib/api/licenses';
 import { cn } from '@/lib/utils';
 
 type AdminBusinessRow = {
@@ -36,6 +56,39 @@ const DEFAULT_MANUAL_PLAN_IDS = [
   'starter-pack',
   'plus-pack',
   'power-pack',
+];
+
+type BillingView = 'subscription' | 'hybrie';
+
+const HYBRIE_RELEASE_TAG = '0.1.49';
+
+const HYBRIE_RUNTIME_ROLES = [
+  {
+    label: 'Planner',
+    image: `ghcr.io/tosi-n/hybrie-planner:${HYBRIE_RELEASE_TAG}`,
+    detail: 'Routes cost, modality, tenant policy and adaptive local/cloud decisions.',
+  },
+  {
+    label: 'Server',
+    image: `ghcr.io/tosi-n/hybrie-server:${HYBRIE_RELEASE_TAG}`,
+    detail: 'Runs the tenant runtime edge for OpenAI-compatible, gRPC and P2P inference paths.',
+  },
+];
+
+const HYBRIE_MODALITY_LABELS = [
+  'text/code/tool calls',
+  'vision/images',
+  'audio/TTS/STT',
+  'embeddings',
+  'artifacts/widgets',
+  'files/video where supported',
+];
+
+const HYBRIE_OPERATOR_CHECKLIST = [
+  'Copy the agent prompt into an owned Engineering workspace or Hybrie ops runbook to produce the integration plan.',
+  'Confirm BYOK, BYOC, Hybrie native cloud and adaptive local/cloud routing assumptions.',
+  'Manually issue the license/API key from Hybrie ops/admin; do not expose signing or control-plane internals.',
+  'Hand the client only tenant credentials, runtime images, provider keys/cloud endpoints they own, and deployment notes.',
 ];
 
 interface AdminBillingPageProps {
@@ -156,6 +209,7 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [selectedBusinessId, setSelectedBusinessId] = useState<string | null>(null);
+  const [billingView, setBillingView] = useState<BillingView>('subscription');
 
   const [snapshot, setSnapshot] = useState<BillingAdminCustomerSnapshot | null>(null);
   const [eventsData, setEventsData] = useState<BillingAdminCustomerEvents | null>(null);
@@ -171,6 +225,10 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
   const [manualCancelMode, setManualCancelMode] = useState<'end_of_cycle' | 'immediately'>('end_of_cycle');
   const [featuresInput, setFeaturesInput] = useState(DEFAULT_FEATURES.join(','));
   const [membersExpanded, setMembersExpanded] = useState(false);
+  const [hybrieLicenses, setHybrieLicenses] = useState<License[]>([]);
+  const [loadingHybrieLicenses, setLoadingHybrieLicenses] = useState(false);
+  const [hybrieActionLoading, setHybrieActionLoading] = useState(false);
+  const [issuedHybrieSecret, setIssuedHybrieSecret] = useState<LicenseSecretResponse | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -220,6 +278,21 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
   const businessCustomerId = selectedBusiness?.id?.trim() || '';
   const selectedCustomerId = customerIdOverride.trim() || businessCustomerId;
   const usingOverride = Boolean(customerIdOverride.trim());
+  const hybrieAgentPrompt = useMemo(() => {
+    const name = selectedBusiness?.name || 'this client';
+    const owner = selectedBusiness?.owner_email || 'unknown owner';
+    const customerId = businessCustomerId || selectedBusiness?.id || 'unknown';
+
+    return [
+      `Plan a Hybrie integration for ${name}.`,
+      `Business/customer id: ${customerId}. Owner email: ${owner}.`,
+      'Use the Hybrie multimodal integration and Hybrie usage economics skills.',
+      'Cover text, code/tool calls, vision/images, audio/TTS/STT, embeddings, artifacts/widgets, files/video where supported, gRPC and P2P routing.',
+      'Compare BYOK, BYOC, Hybrie native cloud and adaptive local/cloud compute.',
+      'Estimate users, requests, input/output tokens, seconds/runtime, concurrency, monthly spend and margin/risk assumptions.',
+      'Do not issue a license in chat. Produce an operator-ready manual license request and deployment checklist.',
+    ].join('\n');
+  }, [businessCustomerId, selectedBusiness?.id, selectedBusiness?.name, selectedBusiness?.owner_email]);
   const manualPlanOptions = useMemo(() => {
     const merged = new Set<string>(DEFAULT_MANUAL_PLAN_IDS);
     for (const product of snapshot?.products || []) {
@@ -264,6 +337,12 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     }
     return map;
   }, [currentProducts]);
+  const currentHybrieLicense = useMemo(() => {
+    return hybrieLicenses.find((license) => license.status === 'active')
+      || hybrieLicenses.find((license) => license.status === 'pending')
+      || hybrieLicenses[0]
+      || null;
+  }, [hybrieLicenses]);
   const businessTelemetry = usageTelemetry?.business ?? null;
   const memberTelemetry = usageTelemetry?.members ?? [];
   const telemetryFeatureIds = useMemo(
@@ -280,6 +359,7 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     setEventsData(null);
     setUsageTelemetry(null);
     setMembersExpanded(false);
+    setIssuedHybrieSecret(null);
   }, [selectedBusinessId]);
 
   const loadCustomerSnapshot = async () => {
@@ -343,6 +423,24 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     }
   };
 
+  const loadHybrieLicenses = async () => {
+    if (!selectedBusinessId) {
+      setHybrieLicenses([]);
+      return;
+    }
+    try {
+      setLoadingHybrieLicenses(true);
+      const rows = await listLicenses({ business_profile_id: selectedBusinessId });
+      setHybrieLicenses(rows);
+    } catch (error: any) {
+      console.error('Failed to load Hybrie licenses:', error);
+      setHybrieLicenses([]);
+      addToast(error?.response?.data?.detail || 'Failed to load Hybrie licenses', 'error');
+    } finally {
+      setLoadingHybrieLicenses(false);
+    }
+  };
+
   useEffect(() => {
     if (!selectedCustomerId) {
       setSnapshot(null);
@@ -360,11 +458,12 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
       return;
     }
     void loadUsageTelemetry();
+    void loadHybrieLicenses();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedBusinessId]);
 
   const refreshSelected = async () => {
-    await Promise.all([loadCustomerSnapshot(), loadCustomerEvents(), loadUsageTelemetry()]);
+    await Promise.all([loadCustomerSnapshot(), loadCustomerEvents(), loadUsageTelemetry(), loadHybrieLicenses()]);
   };
 
   const openPortal = async () => {
@@ -527,6 +626,96 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     }
   };
 
+  const copyHybrieAgentPrompt = async () => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard) {
+      addToast('Clipboard is not available in this environment', 'warning');
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(hybrieAgentPrompt);
+      addToast('Hybrie agent prompt copied', 'success');
+    } catch (error) {
+      console.error('Failed to copy Hybrie agent prompt:', error);
+      addToast('Failed to copy Hybrie prompt', 'error');
+    }
+  };
+
+  const copyIssuedHybrieSecret = async (value: string, label: string) => {
+    if (!value) return;
+    if (typeof navigator === 'undefined' || !navigator.clipboard) {
+      addToast('Clipboard is not available in this environment', 'warning');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(value);
+      addToast(`${label} copied`, 'success');
+    } catch (error) {
+      console.error(`Failed to copy ${label}:`, error);
+      addToast(`Failed to copy ${label}`, 'error');
+    }
+  };
+
+  const createDefaultHybrieLicense = async (): Promise<License> => {
+    if (!selectedBusinessId) throw new Error('No business selected');
+    const license = await createLicense({
+      business_profile_id: selectedBusinessId,
+      tier: 'pro',
+      inference_mode: 'byo_keys',
+      duration_days: 365,
+      allowed_providers: ['openai', 'anthropic', 'gemini'],
+      features: ['llm', 'vision', 'tts', 'p2p', 'embeddings', 'artifacts'],
+      max_qps: 20,
+      monthly_request_quota: null,
+      billing_id: selectedCustomerId || null,
+    });
+    await loadHybrieLicenses();
+    return license;
+  };
+
+  const issueHybrieApiKey = async () => {
+    try {
+      setHybrieActionLoading(true);
+      setIssuedHybrieSecret(null);
+      const license = currentHybrieLicense || await createDefaultHybrieLicense();
+      const secret = license.status === 'pending'
+        ? await approveLicense(license.id)
+        : await rotateLicenseKey(license.id);
+      setIssuedHybrieSecret(secret);
+      await loadHybrieLicenses();
+      addToast('Hybrie API key issued. Copy it now; it will not be shown again.', 'success');
+    } catch (error: any) {
+      console.error('Failed to issue Hybrie API key:', error);
+      const detail = error?.response?.data?.detail || error?.message || 'Failed to issue Hybrie API key';
+      await alert({ title: 'Hybrie Key Error', message: String(detail), confirmText: 'Close' });
+    } finally {
+      setHybrieActionLoading(false);
+    }
+  };
+
+  const renderBillingViewSwitcher = (className?: string) => (
+    <div className={cn('rounded-full border border-border bg-secondary/30 p-1 text-xs', className)}>
+      {[
+        { key: 'subscription' as BillingView, label: 'Stimulir subscription' },
+        { key: 'hybrie' as BillingView, label: 'Hybrie' },
+      ].map((view) => (
+        <button
+          key={view.key}
+          type="button"
+          onClick={() => setBillingView(view.key)}
+          className={cn(
+            'rounded-full px-3 py-1.5 transition-colors',
+            billingView === view.key
+              ? 'bg-background text-foreground shadow-sm'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+        >
+          {view.label}
+        </button>
+      ))}
+    </div>
+  );
+
   const billingContent = (
     <main
       className={cn(
@@ -597,12 +786,13 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
             </Card>
           ) : (
             <>
-              <Card className="border-border">
+              <Card className="relative border-border">
                 <CardHeader className="pb-3">
                   <CardTitle className="text-base">{selectedBusiness.name}</CardTitle>
                 </CardHeader>
-                <CardContent className="space-y-3">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <CardContent className="relative space-y-3">
+                  {renderBillingViewSwitcher('absolute right-6 top-0 hidden sm:inline-flex')}
+                  <div className="flex min-h-0 flex-wrap items-center gap-2 pr-0 text-xs text-muted-foreground sm:min-h-9 sm:pr-[240px]">
                     <Badge variant="outline">Owner: {selectedBusiness.owner_email || '—'}</Badge>
                     <Badge variant="outline" className="font-mono">
                       business_customer_id: {businessCustomerId || '—'}
@@ -618,110 +808,267 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
                       </Badge>
                     ) : null}
                   </div>
-                  <div className="space-y-2">
-                    <label className="text-xs font-medium text-muted-foreground">Customer ID override (superadmin)</label>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        value={customerIdOverride}
-                        onChange={(event) => setCustomerIdOverride(event.target.value)}
-                        placeholder="Optional override customer ID"
-                        className="min-w-[260px] flex-1 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setCustomerIdOverride('')}
-                        className="rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary"
-                      >
-                        Clear
-                      </button>
+                  {renderBillingViewSwitcher('inline-flex sm:hidden')}
+                  {billingView === 'subscription' ? (
+                    <>
+                      <div className="space-y-2">
+                        <label className="text-xs font-medium text-muted-foreground">Customer ID override (superadmin)</label>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            value={customerIdOverride}
+                            onChange={(event) => setCustomerIdOverride(event.target.value)}
+                            placeholder="Optional override customer ID"
+                            className="min-w-[260px] flex-1 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setCustomerIdOverride('')}
+                            className="rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void refreshSelected()}
+                          disabled={loadingSnapshot || loadingEvents}
+                          className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          <RefreshCw className={cn('h-4 w-4', (loadingSnapshot || loadingEvents) && 'animate-spin')} />
+                          Refresh
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void createCustomer()}
+                          disabled={!selectedCustomerId || creatingCustomer}
+                          className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {creatingCustomer ? <Loader2 className="h-4 w-4 animate-spin" /> : <DollarSign className="h-4 w-4" />}
+                          Create Customer
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void openPortal()}
+                          disabled={openingPortal}
+                          className="inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {openingPortal ? <Loader2 className="h-4 w-4 animate-spin" /> : <ExternalLink className="h-4 w-4" />}
+                          Open Billing Portal
+                        </button>
+                      </div>
+                      <div className="rounded-lg border border-border/70 bg-secondary/20 p-3">
+                        <div className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Manual Plan Control</div>
+                        <div className="mb-2 text-xs text-muted-foreground">
+                          Attach applies the selected plan immediately. Checkout opens hosted payment flow when card/charge confirmation is needed. Cancel uses the timing selector (free always cancels immediately).
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            value={manualPlanId}
+                            onChange={(event) => setManualPlanId(event.target.value)}
+                            className="min-w-[220px] flex-1 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none"
+                          >
+                            {manualPlanOptions.map((planId) => (
+                              <option key={planId} value={planId}>
+                                {planId}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            value={manualCancelMode}
+                            onChange={(event) =>
+                              setManualCancelMode(event.target.value === 'immediately' ? 'immediately' : 'end_of_cycle')
+                            }
+                            className="min-w-[180px] rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none"
+                            aria-label="Cancel timing"
+                          >
+                            <option value="end_of_cycle">Cancel: end of cycle</option>
+                            <option value="immediately">Cancel: immediately</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => void runManualPlanAction('attach')}
+                            disabled={!selectedCustomerId || manualActionLoading}
+                            className="rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            Attach Now
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void runManualPlanAction('checkout')}
+                            disabled={!selectedCustomerId || manualActionLoading}
+                            className="rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            Checkout
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void runManualPlanAction('cancel')}
+                            disabled={!selectedCustomerId || manualActionLoading}
+                            className="rounded-lg border border-destructive/40 bg-background px-3 py-2 text-sm text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="rounded-xl border border-primary/20 bg-primary/5 p-4">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="max-w-2xl">
+                            <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                              <ShieldCheck className="h-4 w-4 text-primary" />
+                              Manual Hybrie license workflow
+                            </div>
+                            <p className="mt-1 text-xs text-muted-foreground">
+                              This client view prepares the agent prompt and ops checklist. Copy the prompt into an owned workspace or Hybrie ops runbook before manual license/API key issuance.
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void copyHybrieAgentPrompt()}
+                              className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary"
+                            >
+                              <Copy className="h-4 w-4" />
+                              Copy agent prompt
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-border bg-card p-3">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div>
+                            <div className="text-sm font-semibold text-foreground">Hybrie API Key</div>
+                            <p className="mt-1 text-xs text-muted-foreground">
+                              Issue or rotate the runtime orchestration key after a license exists. Plaintext is shown once.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void issueHybrieApiKey()}
+                            disabled={hybrieActionLoading || loadingHybrieLicenses}
+                            className="inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            {hybrieActionLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
+                            {currentHybrieLicense ? 'Issue / rotate key' : 'Create license + issue key'}
+                          </button>
+                        </div>
+                        <div className="mt-3 grid gap-2 text-xs sm:grid-cols-3">
+                          <div className="rounded-md border border-border bg-secondary/20 p-2">
+                            <div className="text-muted-foreground">License</div>
+                            <div className="mt-1 font-mono text-foreground">
+                              {loadingHybrieLicenses ? 'Loading...' : currentHybrieLicense?.id || 'None'}
+                            </div>
+                          </div>
+                          <div className="rounded-md border border-border bg-secondary/20 p-2">
+                            <div className="text-muted-foreground">Status</div>
+                            <div className="mt-1 font-medium text-foreground">{currentHybrieLicense?.status || 'Not issued'}</div>
+                          </div>
+                          <div className="rounded-md border border-border bg-secondary/20 p-2">
+                            <div className="text-muted-foreground">Mode</div>
+                            <div className="mt-1 font-medium text-foreground">{currentHybrieLicense?.inference_mode || 'byo_keys default'}</div>
+                          </div>
+                        </div>
+                        {issuedHybrieSecret ? (
+                          <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+                            <div className="font-semibold">Copy now. This Hybrie key/JWT will not be shown again.</div>
+                            <div className="mt-2 grid gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void copyIssuedHybrieSecret(issuedHybrieSecret.api_key, 'Hybrie API key')}
+                                className="rounded-md border border-amber-300 bg-white px-2 py-1.5 text-left font-mono text-[11px] text-amber-950 hover:bg-amber-100"
+                              >
+                                API key: {issuedHybrieSecret.api_key}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void copyIssuedHybrieSecret(issuedHybrieSecret.jwt, 'Hybrie license JWT')}
+                                className="rounded-md border border-amber-300 bg-white px-2 py-1.5 text-left font-mono text-[11px] text-amber-950 hover:bg-amber-100"
+                              >
+                                JWT: {issuedHybrieSecret.jwt.slice(0, 96)}...
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <div className="grid gap-3 xl:grid-cols-2">
+                        <div className="rounded-lg border border-border bg-secondary/20 p-3">
+                          <div className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Client Context</div>
+                          <div className="space-y-2 text-sm">
+                            <div className="flex justify-between gap-3">
+                              <span className="text-muted-foreground">Business</span>
+                              <span className="font-medium text-foreground">{selectedBusiness.name}</span>
+                            </div>
+                            <div className="flex justify-between gap-3">
+                              <span className="text-muted-foreground">Owner</span>
+                              <span className="text-foreground">{selectedBusiness.owner_email || '—'}</span>
+                            </div>
+                            <div className="flex justify-between gap-3">
+                              <span className="text-muted-foreground">Customer ID</span>
+                              <span className="font-mono text-xs text-foreground">{businessCustomerId || '—'}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-border bg-secondary/20 p-3">
+                          <div className="mb-2 flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                            <ServerCog className="h-3.5 w-3.5" />
+                            Runtime Edges
+                          </div>
+                          <div className="space-y-2">
+                            {HYBRIE_RUNTIME_ROLES.map((role) => (
+                              <div key={role.label} className="rounded-md border border-border bg-background p-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-sm font-medium text-foreground">{role.label}</span>
+                                  <code className="rounded bg-secondary px-1.5 py-0.5 text-[11px] text-muted-foreground">{role.image}</code>
+                                </div>
+                                <p className="mt-1 text-xs text-muted-foreground">{role.detail}</p>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid gap-3 xl:grid-cols-2">
+                        <div className="rounded-lg border border-border bg-card p-3">
+                          <div className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Multi-Modality Scope</div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {HYBRIE_MODALITY_LABELS.map((label) => (
+                              <Badge key={label} variant="outline" className="text-[11px]">
+                                {label}
+                              </Badge>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-border bg-card p-3">
+                          <div className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Operator Checklist</div>
+                          <ul className="space-y-1.5 text-xs text-muted-foreground">
+                            {HYBRIE_OPERATOR_CHECKLIST.map((item) => (
+                              <li key={item} className="flex gap-2">
+                                <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-primary/70" />
+                                <span>{item}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      </div>
+
+                      <pre className="max-h-[180px] overflow-auto rounded-lg border border-border bg-secondary/20 p-3 text-[11px] text-foreground">
+                        {hybrieAgentPrompt}
+                      </pre>
                     </div>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void refreshSelected()}
-                      disabled={loadingSnapshot || loadingEvents}
-                      className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      <RefreshCw className={cn('h-4 w-4', (loadingSnapshot || loadingEvents) && 'animate-spin')} />
-                      Refresh
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void createCustomer()}
-                      disabled={!selectedCustomerId || creatingCustomer}
-                      className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {creatingCustomer ? <Loader2 className="h-4 w-4 animate-spin" /> : <DollarSign className="h-4 w-4" />}
-                      Create Customer
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void openPortal()}
-                      disabled={openingPortal}
-                      className="inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {openingPortal ? <Loader2 className="h-4 w-4 animate-spin" /> : <ExternalLink className="h-4 w-4" />}
-                      Open Billing Portal
-                    </button>
-                  </div>
-                  <div className="rounded-lg border border-border/70 bg-secondary/20 p-3">
-                    <div className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Manual Plan Control</div>
-                    <div className="mb-2 text-xs text-muted-foreground">
-                      Attach applies the selected plan immediately. Checkout opens hosted payment flow when card/charge confirmation is needed. Cancel uses the timing selector (free always cancels immediately).
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        value={manualPlanId}
-                        onChange={(event) => setManualPlanId(event.target.value)}
-                        className="min-w-[220px] flex-1 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none"
-                      >
-                        {manualPlanOptions.map((planId) => (
-                          <option key={planId} value={planId}>
-                            {planId}
-                          </option>
-                        ))}
-                      </select>
-                      <select
-                        value={manualCancelMode}
-                        onChange={(event) =>
-                          setManualCancelMode(event.target.value === 'immediately' ? 'immediately' : 'end_of_cycle')
-                        }
-                        className="min-w-[180px] rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none"
-                        aria-label="Cancel timing"
-                      >
-                        <option value="end_of_cycle">Cancel: end of cycle</option>
-                        <option value="immediately">Cancel: immediately</option>
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() => void runManualPlanAction('attach')}
-                        disabled={!selectedCustomerId || manualActionLoading}
-                        className="rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
-                      >
-                        Attach Now
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void runManualPlanAction('checkout')}
-                        disabled={!selectedCustomerId || manualActionLoading}
-                        className="rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
-                      >
-                        Checkout
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void runManualPlanAction('cancel')}
-                        disabled={!selectedCustomerId || manualActionLoading}
-                        className="rounded-lg border border-destructive/40 bg-background px-3 py-2 text-sm text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-60"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
+                  )}
                 </CardContent>
               </Card>
 
+              {billingView === 'subscription' ? (
+                <>
               <Card className="border-border">
                 <CardHeader className="pb-3">
                   <CardTitle className="text-base">Current Plan</CardTitle>
@@ -955,6 +1302,8 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
                   </pre>
                 </CardContent>
               </Card>
+                </>
+              ) : null}
             </>
           )}
         </section>

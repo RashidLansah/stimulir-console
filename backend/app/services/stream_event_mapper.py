@@ -1,10 +1,10 @@
 """
 Universal Event → Frontend Stream Event Mapper
 
-Converts code-runtime REST API universal events into the typed event
+Converts Agent OS runtime REST API universal events into the typed event
 schema that the frontend's useAgentChat hook expects.
 
-Universal events (from code-runtime):
+Universal events (from Agent OS runtime):
   session.started, turn.started, item.started, item.delta,
   item.completed, turn.ended, permission.requested,
   question.requested, error, session.ended

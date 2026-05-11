@@ -9,7 +9,11 @@ import pytest
 from app.services import capabilities_gateway
 from app.services.capabilities_gateway import CapabilityExecutionError, _handle_generate_financial_model_workbook
 from app.services.context_studio_artifacts import WORKBOOK_ARTIFACT_TYPE, artifact_is_valid
-from app.services.financial_model_workbook import build_financial_model_workbook_artifact
+from app.services.financial_model_workbook import (
+    build_financial_model_workbook_artifact,
+    financial_model_assumption_groups,
+    has_structured_financial_model_assumptions,
+)
 from app.models.capability_invocation import CapabilityInvocation
 
 
@@ -80,6 +84,27 @@ MIX_ONLY_STRUCTURED_ASSUMPTIONS = {
     for key, value in FULL_STRUCTURED_ASSUMPTIONS.items()
     if key not in {"scenarios", "capex"}
 }
+
+
+def test_canonical_llm_assumption_keys_count_as_material_groups():
+    assumptions = {
+        "baseline": "start_fresh",
+        "revenueTargets": {"m12": 31_000, "m18": 47_000, "m24": 63_000},
+        "startingCash": 45_000,
+        "grossMargin": 0.75,
+        "fundraise": {"amount": 250_000, "timingMonth": 7},
+        "preRaiseOpex": {"total": 18_000},
+        "postRaiseNonPayrollOpEx": {"total": 38_000},
+        "capexSchedule": [
+            {"month": 1, "amount": 5_000, "label": "equipment"},
+            {"month": 6, "amount": 10_000, "label": "office setup"},
+        ],
+    }
+
+    groups = financial_model_assumption_groups({"assumptions": assumptions}, "")
+
+    assert {"revenue", "cash", "margin", "raise", "opex", "capex"} <= groups
+    assert has_structured_financial_model_assumptions({"assumptions": assumptions}) is True
 
 
 def test_build_financial_model_workbook_artifact_from_skill_args_is_valid():
@@ -205,6 +230,133 @@ def test_build_financial_model_prefers_user_prompt_over_bad_compact_extraction_f
     assert setting_value("Starting cash") == 36_000
     assert setting_value("COGS rate") == 0.25
     assert setting_value("Gross margin") == 0.75
+
+
+def test_build_financial_model_prefers_start_fresh_prompt_targets_when_baseline_missing():
+    compact_assumptions = {
+        "currency": "GBP",
+        "m12_revenue_target": 310,
+        "m18_revenue_target": 470,
+        "m24_revenue_target": 630,
+        "recommended_raise": 3_500,
+        "current_cash": 360,
+        "gross_margin": 0.75,
+        "starting_consulting_revenue": 14_400,
+        "starting_saas_revenue": 0,
+    }
+
+    artifact = build_financial_model_workbook_artifact(
+        {
+            "title": "Stimulir 24-Month Financial Model (GBP)",
+            "currency": "GBP",
+            "timelineMonths": 24,
+            "sourcePrompt": MIX_ONLY_SCENARIO_PROMPT,
+            "assumptions": compact_assumptions,
+        },
+        business_name="Stimulir",
+        month_key="2026-04",
+    )
+
+    payload = json.loads(artifact["content"])
+    dashboard = next(sheet for sheet in payload["model"]["sheets"] if sheet["id"] == "dashboard")
+    settings = next(sheet for sheet in payload["model"]["sheets"] if sheet["id"] == "settings")
+
+    def setting_value(label: str):
+        row = next(row for row in settings["rows"] if row["setting"] == label)
+        value = row["value"]
+        return value["value"] if isinstance(value, dict) else value
+
+    assert dashboard["rows"][0]["m12"] == 31_000
+    assert dashboard["rows"][0]["m18"] == 47_000
+    assert dashboard["rows"][0]["m24"] == 63_000
+    assert setting_value("Recommended raise") == 3_500_000
+    assert setting_value("Starting cash") == 36_000
+
+
+def test_build_financial_model_ignores_model_structure_numbers_for_margin_and_cogs():
+    source_prompt = (
+        "Start fresh. Build an editable Stimulir financial model workbook artifact for a "
+        "24-month projection in GBP.\n"
+        "Model structure:\n"
+        "1. Intro / Executive Summary\n"
+        "2. Settings\n"
+        "3. Assumptions\n"
+        "4. Dashboard\n"
+        "5. Revenue by scenario\n"
+        "6. COGS / Gross Margin\n"
+        "7. Payroll\n"
+        "Core assumptions:\n"
+        "- M12 revenue target: ~£31,000/month\n"
+        "- M18 revenue target: ~£47,000/month\n"
+        "- M24 revenue target: ~£63,000/month\n"
+        "- Current cash: treat as £36,000 unless model checks show otherwise\n"
+        "- Recommended raise case: £3.5M\n"
+        "- Fundraise timing: Month 6 / post-raise from Month 7\n"
+        "- Gross margin: 75%\n"
+        "- SaaS infrastructure COGS: 25% of SaaS revenue\n"
+        "Pre-raise cost structure:\n"
+        "- Founder 1 salary: £3,000/month\n"
+        "- Founder 2: £0/month pre-raise\n"
+        "- Ghana FTE: £1,600/month\n"
+        "- Other OpEx: £2,000/month\n"
+        "- Total pre-raise OpEx: £6,600/month\n"
+        "Post-raise payroll:\n"
+        "- Founder 1: £3,000/month\n"
+        "- Founder 2: £1,500/month\n"
+        "- Ghana FTE: £2,500/month\n"
+        "- Additional hires M7-M12: £5,000/month\n"
+        "- Additional hires M13-M18: £8,000/month\n"
+        "- Additional hires M19-M24: £12,000/month\n"
+        "Post-raise non-payroll OpEx:\n"
+        "- Marketing: £1,000/month initially\n"
+        "- Software/tools: £500/month\n"
+        "- Legal/compliance: £500/month\n"
+        "- Office/admin: £500/month\n"
+        "CAPEX:\n"
+        "- Month 1 development equipment: £5,000\n"
+        "- Month 6 office setup: £10,000\n"
+        "- Quarterly marketing assets: £2,500/quarter\n"
+        "Revenue scenario logic:\n"
+        "- Base: 80/20 consulting/SaaS mix\n"
+        "- Bull: 70/30 consulting/SaaS mix\n"
+        "- Bear: 60/40 consulting/SaaS mix\n"
+        "- All scenarios should converge near £63K/month total revenue by Month 24\n"
+    )
+    compact_assumptions = {
+        "currency": "GBP",
+        "m12_revenue_target": 310,
+        "m18_revenue_target": 470,
+        "m24_revenue_target": 630,
+        "recommended_raise": 3_500,
+        "current_cash": 360,
+        "gross_margin": 0.07,
+        "sas_infrastructure_cogs_pct": 0.07,
+        "starting_consulting_revenue": 14_400,
+        "starting_saas_revenue": 0,
+    }
+
+    artifact = build_financial_model_workbook_artifact(
+        {
+            "title": "Stimulir 24-Month Financial Model (GBP)",
+            "currency": "GBP",
+            "timelineMonths": 24,
+            "sourcePrompt": source_prompt,
+            "assumptions": compact_assumptions,
+        },
+        business_name="Stimulir",
+        month_key="2026-04",
+    )
+
+    payload = json.loads(artifact["content"])
+    settings = next(sheet for sheet in payload["model"]["sheets"] if sheet["id"] == "settings")
+
+    def setting_value(label: str):
+        row = next(row for row in settings["rows"] if row["setting"] == label)
+        value = row["value"]
+        return value["value"] if isinstance(value, dict) else value
+
+    assert setting_value("Gross margin") == 0.75
+    assert setting_value("COGS rate") == 0.25
 
 
 def test_build_financial_model_accepts_prod_top_level_tool_args_with_prompt_source():
@@ -437,6 +589,45 @@ async def test_generate_financial_model_workbook_blanks_source_prompt_after_extr
         "can't silently re-extract via regex behind the LLM's back"
     )
     assert captured["assumptions"] == FULL_STRUCTURED_ASSUMPTIONS
+
+
+@pytest.mark.asyncio
+async def test_generate_financial_model_workbook_passes_configured_model_to_extractor(monkeypatch):
+    captured: dict[str, object] = {}
+
+    async def fake_extractor(*, model_hint=None, **_kwargs):
+        captured["model_hint"] = model_hint
+        return dict(FULL_STRUCTURED_ASSUMPTIONS)
+
+    def fake_build(args, **_kwargs):
+        return {
+            "title": "x",
+            "type": WORKBOOK_ARTIFACT_TYPE,
+            "content": json.dumps({"model": {"sheets": []}}),
+        }
+
+    monkeypatch.setattr(
+        capabilities_gateway.settings,
+        "DEFAULT_AGENT_MODEL",
+        "MiniMaxAI/MiniMax-M2.5",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "app.services.financial_model_extraction.extract_financial_model_assumptions",
+        fake_extractor,
+    )
+    monkeypatch.setattr(
+        "app.services.financial_model_workbook.build_financial_model_workbook_artifact",
+        fake_build,
+    )
+
+    await _handle_generate_financial_model_workbook(
+        scope={"latestUserMessage": MIX_ONLY_SCENARIO_PROMPT},
+        args={"sourcePromptRef": "latest_user_message", "currency": "GBP", "timelineMonths": 24},
+        authorized_scope=SimpleNamespace(profile=SimpleNamespace(name="Stimulir")),
+    )
+
+    assert captured["model_hint"] == "MiniMaxAI/MiniMax-M2.5"
 
 
 @pytest.mark.asyncio

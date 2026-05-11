@@ -81,23 +81,172 @@ def _extract_artifacts(result: dict[str, Any]) -> list[dict[str, Any]]:
     - `cards[].payload` (ext-app cards carry artifact-shaped payloads)
     """
     arts: list[dict[str, Any]] = []
+
+    def _append(candidate: Any, *, require_content: bool = False) -> None:
+        if not isinstance(candidate, dict):
+            return
+        has_content = bool(str(candidate.get("content") or "").strip())
+        has_artifact_shape = any(
+            key in candidate
+            for key in ("artifactContent", "content", "id", "identifier", "title", "type")
+        )
+        if require_content and not has_content:
+            return
+        if not has_artifact_shape:
+            return
+        arts.append(candidate)
+
     direct = result.get("artifact")
-    if isinstance(direct, dict):
-        arts.append(direct)
+    _append(direct)
     artifact_payload = result.get("artifactPayload")
-    if isinstance(artifact_payload, dict):
-        arts.append(artifact_payload)
+    _append(artifact_payload)
     artifacts = result.get("artifacts")
     if isinstance(artifacts, list):
         for a in artifacts:
-            if isinstance(a, dict):
-                arts.append(a)
+            _append(a)
     cards = result.get("cards")
     if isinstance(cards, list):
         for c in cards:
-            if isinstance(c, dict) and c.get("payload") and c.get("type"):
-                arts.append({"type": c.get("type"), "payload": c.get("payload")})
-    return arts
+            if not isinstance(c, dict):
+                continue
+            payload = c.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            for key in ("artifactPayload", "markdownArtifact", "gridArtifact"):
+                _append(payload.get(key), require_content=True)
+            _append(payload, require_content=True)
+
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str, str]] = set()
+    for artifact in arts:
+        key = (
+            str(artifact.get("id") or ""),
+            str(artifact.get("identifier") or ""),
+            str(artifact.get("title") or ""),
+            str(artifact.get("type") or ""),
+            str(artifact.get("content") or ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(artifact)
+    return deduped
+
+
+def _extract_evidence(result: dict[str, Any], *, capability: str) -> dict[str, Any]:
+    """Extract compact machine-readable evidence from gateway results.
+
+    Choreo verifier/waiter tasks need the child worker identity produced by
+    dispatch capabilities. Many gateway handlers wrap that identity under
+    `data.result` and/or a `worker_dispatch_progress` card payload, so carry
+    those stable fields through instead of only preserving top-level keys.
+    """
+    evidence: dict[str, Any] = {"capability": capability}
+
+    def _copy_value(source: dict[str, Any], source_key: str, target_key: str) -> None:
+        value = source.get(source_key)
+        if value is None or value == "":
+            return
+        evidence.setdefault(target_key, value)
+
+    for source_key, target_key in (
+        ("chainId", "chainId"),
+        ("invocationId", "invocationId"),
+        ("taskId", "taskId"),
+        ("task_id", "taskId"),
+        ("taskIds", "taskIds"),
+        ("task_ids", "taskIds"),
+        ("artifactId", "artifactId"),
+        ("artifact_id", "artifactId"),
+        ("artifactType", "artifactType"),
+        ("artifact_type", "artifactType"),
+        ("skillId", "skillId"),
+        ("skill_id", "skillId"),
+        ("workerKey", "workerKey"),
+        ("worker_key", "workerKey"),
+        ("topic", "topic"),
+        ("query", "query"),
+        ("platform", "platform"),
+        ("message", "message"),
+        ("developerSessionId", "developerSessionId"),
+        ("developer_session_id", "developerSessionId"),
+        ("actionId", "actionId"),
+        ("action_id", "actionId"),
+        ("assistantText", "assistantText"),
+        ("assistant_text", "assistantText"),
+        ("terminal", "terminal"),
+        ("toolCalls", "toolCalls"),
+        ("tool_calls", "toolCalls"),
+        ("reasoningChars", "reasoningChars"),
+        ("reasoning_chars", "reasoningChars"),
+        ("statusUpdates", "statusUpdates"),
+        ("status_updates", "statusUpdates"),
+        ("repo", "repo"),
+        ("cwd", "cwd"),
+        ("workspaceMode", "workspaceMode"),
+        ("workspace_mode", "workspaceMode"),
+    ):
+        _copy_value(result, source_key, target_key)
+
+    nested_result = result.get("data")
+    if isinstance(nested_result, dict):
+        nested_result = nested_result.get("result")
+    if isinstance(nested_result, dict):
+        for source_key, target_key in (
+            ("task_id", "taskId"),
+            ("task_ids", "taskIds"),
+            ("taskId", "taskId"),
+            ("taskIds", "taskIds"),
+            ("artifact_id", "artifactId"),
+            ("artifact_type", "artifactType"),
+            ("skill_id", "skillId"),
+            ("worker_key", "workerKey"),
+            ("topic", "topic"),
+            ("query", "query"),
+            ("platform", "platform"),
+            ("platforms", "platforms"),
+            ("message", "message"),
+            ("developerSessionId", "developerSessionId"),
+            ("developer_session_id", "developerSessionId"),
+            ("actionId", "actionId"),
+            ("action_id", "actionId"),
+            ("assistantText", "assistantText"),
+            ("assistant_text", "assistantText"),
+            ("terminal", "terminal"),
+            ("toolCalls", "toolCalls"),
+            ("tool_calls", "toolCalls"),
+            ("reasoningChars", "reasoningChars"),
+            ("reasoning_chars", "reasoningChars"),
+            ("statusUpdates", "statusUpdates"),
+            ("status_updates", "statusUpdates"),
+            ("repo", "repo"),
+            ("cwd", "cwd"),
+            ("workspaceMode", "workspaceMode"),
+            ("workspace_mode", "workspaceMode"),
+        ):
+            _copy_value(nested_result, source_key, target_key)
+
+    cards = result.get("cards")
+    if isinstance(cards, list):
+        safe_cards: list[dict[str, Any]] = []
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            card_type = str(card.get("type") or "").strip()
+            payload = card.get("payload") if isinstance(card.get("payload"), dict) else {}
+            if card_type == "worker_dispatch_progress":
+                task_id = str(payload.get("taskId") or payload.get("task_id") or "").strip()
+                if task_id:
+                    evidence.setdefault("taskId", task_id)
+                worker_type = str(payload.get("workerType") or payload.get("worker_type") or "").strip()
+                if worker_type:
+                    evidence.setdefault("workerType", worker_type)
+            if card_type:
+                safe_cards.append(card)
+        if safe_cards:
+            evidence["cards"] = safe_cards
+
+    return evidence
 
 
 def _extract_error_text(result: dict[str, Any]) -> str:
@@ -202,13 +351,5 @@ class CapabilitiesGatewaySpawner:
             status=HandoffStatus.SUCCESS,
             summary=_extract_summary(result),
             artifacts=_extract_artifacts(result),
-            evidence={
-                "capability": task.capability,
-                **{
-                    k: v
-                    for k, v in result.items()
-                    if k in {"chainId", "invocationId", "taskId", "artifactId"}
-                    and v is not None
-                },
-            },
+            evidence=_extract_evidence(result, capability=task.capability),
         )

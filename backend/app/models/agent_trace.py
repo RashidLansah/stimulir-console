@@ -89,12 +89,20 @@ class AgentChat(Base):
     # Communication adapter session linkage
     communication_session_key = Column(String(512), nullable=True, index=True)
     communication_provider = Column(String(32), nullable=True)  # slack, whatsapp, telegram
+    active_branch_id = Column(UUID(as_uuid=True), ForeignKey("agent_chat_branches.id", ondelete="SET NULL"), nullable=True, index=True)
 
     # Audit
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     # Relationships
     messages = relationship("AgentMessage", back_populates="chat", cascade="all, delete-orphan")
+    branches = relationship(
+        "AgentChatBranch",
+        back_populates="chat",
+        cascade="all, delete-orphan",
+        foreign_keys="AgentChatBranch.chat_id",
+    )
+    active_branch = relationship("AgentChatBranch", foreign_keys=[active_branch_id], post_update=True)
     debug_logs = relationship("AgentDebugLog", back_populates="chat", cascade="all, delete-orphan")
     business_operation = relationship("BusinessOperation", back_populates="agent_chats")
 
@@ -110,6 +118,33 @@ class AgentChat(Base):
             self.duration_ms = int((self.completed_at - self.started_at).total_seconds() * 1000)
 
 
+class AgentChatBranch(Base):
+    """
+    Immutable transcript branch for edited/regenerated chat turns.
+
+    Branches select a materialized path through AgentMessage.parent_message_id.
+    Old messages remain immutable; edits and regenerations create siblings.
+    """
+    __tablename__ = "agent_chat_branches"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    chat_id = Column(UUID(as_uuid=True), ForeignKey("agent_chats.id", ondelete="CASCADE"), nullable=False, index=True)
+    parent_branch_id = Column(UUID(as_uuid=True), ForeignKey("agent_chat_branches.id", ondelete="SET NULL"), nullable=True, index=True)
+    forked_from_message_id = Column(UUID(as_uuid=True), ForeignKey("agent_messages.id", ondelete="SET NULL"), nullable=True, index=True)
+    active_leaf_message_id = Column(UUID(as_uuid=True), ForeignKey("agent_messages.id", ondelete="SET NULL"), nullable=True, index=True)
+    title = Column(String(500), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    chat = relationship("AgentChat", back_populates="branches", foreign_keys=[chat_id])
+    parent_branch = relationship("AgentChatBranch", remote_side=[id])
+    forked_from_message = relationship("AgentMessage", foreign_keys=[forked_from_message_id])
+    active_leaf_message = relationship("AgentMessage", foreign_keys=[active_leaf_message_id], post_update=True)
+
+    def __repr__(self):
+        return f"<AgentChatBranch id={self.id} chat={self.chat_id}>"
+
+
 class AgentMessage(Base):
     """
     Individual message in an agent conversation.
@@ -121,6 +156,9 @@ class AgentMessage(Base):
     # Parent chat
     chat_id = Column(UUID(as_uuid=True), ForeignKey("agent_chats.id"), nullable=False, index=True)
     chat = relationship("AgentChat", back_populates="messages")
+    branch_id = Column(UUID(as_uuid=True), ForeignKey("agent_chat_branches.id", ondelete="SET NULL"), nullable=True, index=True)
+    parent_message_id = Column(UUID(as_uuid=True), ForeignKey("agent_messages.id", ondelete="SET NULL"), nullable=True, index=True)
+    source_message_id = Column(UUID(as_uuid=True), ForeignKey("agent_messages.id", ondelete="SET NULL"), nullable=True, index=True)
 
     # Message content
     role = Column(
@@ -140,12 +178,17 @@ class AgentMessage(Base):
 
     # Sequence
     sequence_number = Column(Integer, nullable=False, default=0)
+    version_index = Column(Integer, nullable=True)
+    turn_index = Column(Integer, nullable=True)
 
     # Timing
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     # Relationships
     tool_calls = relationship("AgentToolCall", back_populates="message", cascade="all, delete-orphan")
+    branch = relationship("AgentChatBranch", foreign_keys=[branch_id])
+    parent_message = relationship("AgentMessage", remote_side=[id], foreign_keys=[parent_message_id])
+    source_message = relationship("AgentMessage", remote_side=[id], foreign_keys=[source_message_id])
 
     def __repr__(self):
         return f"<AgentMessage role={self.role} seq={self.sequence_number}>"

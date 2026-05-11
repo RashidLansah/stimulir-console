@@ -20,6 +20,7 @@
     "score companies"
   ],
   "output_format": "tool_intents",
+  "primary_capability": "run_choreo_growth_research",
   "requires_data": ["serper", "browser_use", "growth_artifacts"],
   "inline": false
 }

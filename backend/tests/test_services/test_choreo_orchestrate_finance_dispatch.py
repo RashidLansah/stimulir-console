@@ -1,10 +1,4 @@
-"""Tests for the finance_ops dispatch helpers.
-
-The migration target is the financial_modeling 5-minute build that dies
-in chat today. Plan shape: build-workbook (worker, calls existing
-generate_financial_model_workbook capability) -> verify-workbook
-(verifier).
-"""
+"""Tests for the finance_ops Choreo dispatch helpers."""
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -53,6 +47,8 @@ def test_build_plan_emits_worker_routing_to_existing_capability():
     assert verifier.type is TaskType.VERIFIER
     assert verifier.verifies == "build-workbook"
     assert "build-workbook" in verifier.depends_on
+    assert "Verdict: live-ui-verified" in verifier.scoped_goal
+    assert "live-doc-verified" not in verifier.scoped_goal
 
 
 def test_build_plan_clamps_timeline_months_into_valid_range():
@@ -71,13 +67,17 @@ def test_build_plan_clamps_timeline_months_into_valid_range():
     assert "60 months" in plan_high.task("build-workbook").scoped_goal
 
 
-def test_build_plan_defaults_to_gbp_when_currency_missing():
+def test_build_plan_does_not_invent_currency_or_timeline_when_missing():
     plan = build_financial_modeling_plan(
         business_profile_id=_BP_ID,
         session_id="s",
         args={"title": "X"},
     )
-    assert "GBP" in plan.task("build-workbook").scoped_goal
+    worker = plan.task("build-workbook")
+    assert "GBP" not in worker.scoped_goal
+    assert "12 months" not in worker.scoped_goal
+    assert "Currency matches the explicit user/source assumptions" in worker.acceptance
+    assert "Timeline matches the explicit user/source assumptions" in worker.acceptance
 
 
 @pytest.mark.asyncio
@@ -126,11 +126,12 @@ async def test_handle_run_choreo_financial_model_workbook_publishes_and_emits():
 
     fake_choreo = MagicMock()
 
-    async def fake_send_event(name, data, idempotency_key=None):
+    async def fake_send(name, data, idempotency_key=None):
         captured["name"] = name
+        captured["data"] = data
         captured["idempotency_key"] = idempotency_key
 
-    fake_choreo.send_event = fake_send_event
+    fake_choreo.send = fake_send
 
     fake_dispatch = AsyncMock(
         return_value={
@@ -162,7 +163,16 @@ async def test_handle_run_choreo_financial_model_workbook_publishes_and_emits():
     assert result["planId"] == str(expected)
     fake_dispatch.assert_awaited_once()
     assert captured["name"] == "choreo_orchestrate.plan_published"
+    assert captured["data"] == {"plan_id": str(expected)}
     assert captured["idempotency_key"] == f"choreo_orchestrate:{expected}"
+    card = result["cards"][0]
+    assert card["type"] == "choreo_orchestrate_plan"
+    assert card["payload"]["expectedArtifact"] == {
+        "identifier": f"choreo-plan-{expected}:workbook",
+        "title": "X",
+        "type": "application/vnd.stimulir.workbook+json",
+        "content": "",
+    }
 
 
 @pytest.mark.asyncio
@@ -184,10 +194,10 @@ async def test_choreo_finance_handler_resolves_source_prompt_from_scope():
 
     fake_choreo = MagicMock()
 
-    async def fake_send_event(name, data, idempotency_key=None):
+    async def fake_send(name, data, idempotency_key=None):
         return None
 
-    fake_choreo.send_event = fake_send_event
+    fake_choreo.send = fake_send
 
     fake_authorized_scope = MagicMock()
     fake_authorized_scope.business_profile_id = _BP_ID

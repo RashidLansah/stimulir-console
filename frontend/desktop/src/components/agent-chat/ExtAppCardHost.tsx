@@ -130,9 +130,10 @@ function artifactPayloadFromRecord(raw: unknown): ParsedArtifactPayload | null {
   const record = raw as Record<string, unknown>;
   const content = String(record.content || '').trim();
   const identifier = String(record.identifier || record.id || '').trim();
-  const title = String(record.title || identifier || 'Generated artifact').trim();
+  const rawTitle = String(record.title || '').trim();
+  const title = String(rawTitle || identifier || 'Generated artifact').trim();
   const type = String(record.type || 'text/markdown').trim();
-  if (!content && !identifier && !title) return null;
+  if (!content && !identifier && !rawTitle) return null;
   return {
     id: String(record.id || identifier || '').trim() || undefined,
     identifier: identifier || undefined,
@@ -188,6 +189,63 @@ function queuedArtifactPayloadFromCard(card: RuntimeExtAppCard): ParsedArtifactP
     type: 'text/markdown',
     content: '',
   };
+}
+
+function growthWorkerTaskIdFromCard(card: RuntimeExtAppCard): string {
+  return String(card.payload?.taskId || card.payload?.task_id || '').trim();
+}
+
+function removeSupersededGrowthWorkerDispatchCards(cards: RuntimeExtAppCard[]): RuntimeExtAppCard[] {
+  const completedWorkerTaskIds = new Set<string>();
+  for (const card of cards) {
+    const taskId = growthWorkerTaskIdFromCard(card);
+    if (taskId && card.type !== 'worker_dispatch_progress' && isTerminalStatus(card.status)) {
+      completedWorkerTaskIds.add(taskId);
+    }
+  }
+  if (completedWorkerTaskIds.size === 0) return cards;
+  return cards.filter((card) => {
+    if (card.type !== 'worker_dispatch_progress') return true;
+    const taskId = growthWorkerTaskIdFromCard(card);
+    return !taskId || !completedWorkerTaskIds.has(taskId);
+  });
+}
+
+function growthWorkerCardsFromChoreoHandoffs(
+  handoffsByTask: Record<string, Array<{ evidence?: Record<string, unknown> }>>,
+  parentCard: RuntimeExtAppCard,
+): RuntimeExtAppCard[] {
+  const cards: RuntimeExtAppCard[] = [];
+  for (const handoffs of Object.values(handoffsByTask)) {
+    for (const handoff of handoffs || []) {
+      const evidence = handoff?.evidence;
+      if (!evidence || typeof evidence !== 'object') continue;
+      const rawCards = Array.isArray(evidence.cards) ? evidence.cards : [];
+      for (const rawCard of rawCards) {
+        const invocationId = String(parentCard.invocationId || '').trim();
+        const runtimeCards = toRuntimeExtAppCards({
+          invocationId,
+          chainId: parentCard.chainId ?? null,
+          result: { success: true, cards: [rawCard as any] },
+        } as CapabilityExecuteResponse, parentCard.scope);
+        for (const runtimeCard of runtimeCards) {
+          if (runtimeCard.scope?.opsDomain !== 'growth_ops') {
+            runtimeCard.scope = {
+              ...(runtimeCard.scope || parentCard.scope),
+              opsDomain: 'growth_ops',
+              opsWorkspace: 'growth_ops',
+            };
+          }
+          cards.push({
+            ...runtimeCard,
+            invocationId: runtimeCard.invocationId || parentCard.invocationId,
+            scope: runtimeCard.scope || parentCard.scope,
+          });
+        }
+      }
+    }
+  }
+  return mergeLocalCardsWithIncoming([], cards);
 }
 
 function fallbackActions(card: RuntimeExtAppCard): ExtAppAction[] {
@@ -423,7 +481,13 @@ function renderFieldControl(
       </select>
     );
   }
-  return <input {...common} type={field.type === 'number' ? 'number' : 'text'} />;
+  return (
+    <input
+      {...common}
+      type={field.type === 'number' ? 'number' : field.type === 'password' ? 'password' : 'text'}
+      autoComplete={field.type === 'password' ? 'off' : undefined}
+    />
+  );
 }
 
 function FormSection({
@@ -572,7 +636,8 @@ interface GrowthScorecardPayload {
     leadsContacted7d?: number;
   };
   leadsByStage?: Record<string, number>;
-  bottlenecks?: Array<{ id: string; stage: string; severity: string; title: string; description: string }>;
+  bottlenecks?: Array<{ id: string; stage: string; severity: string; title: string; description: string; recommendation?: string; funnelStage?: string }>;
+  recommendations?: Array<{ priority: string; action: string; impact: string }>;
   generatedAt?: string;
 }
 
@@ -598,6 +663,7 @@ function GrowthOverviewBody({ card }: { card: RuntimeExtAppCard }) {
   const activity = scorecard.activity || {};
   const leadsByStage = scorecard.leadsByStage || {};
   const bottlenecks = Array.isArray(scorecard.bottlenecks) ? scorecard.bottlenecks : [];
+  const recommendations = Array.isArray(scorecard.recommendations) ? scorecard.recommendations : [];
   const generatedAt = scorecard.generatedAt;
 
   const tile = (label: string, value: string, hint?: string) => (
@@ -680,6 +746,26 @@ function GrowthOverviewBody({ card }: { card: RuntimeExtAppCard }) {
           </ul>
         </div>
       ) : null}
+
+      {recommendations.length > 0 ? (
+        <div className="rounded-xl border border-border bg-background p-3">
+          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Next recommended moves</div>
+          <ul className="space-y-2">
+            {recommendations.map((r, i) => (
+              <li key={i} className="flex items-start gap-2 text-xs">
+                <span className={cn(
+                  'mt-0.5 shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium',
+                  r.priority === 'high' ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-700',
+                )}>{r.priority}</span>
+                <div>
+                  <p className="font-medium text-foreground">{r.action}</p>
+                  {r.impact ? <p className="text-[11px] text-muted-foreground">{r.impact}</p> : null}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -688,12 +774,96 @@ function GrowthOverviewBody({ card }: { card: RuntimeExtAppCard }) {
 function ChoreoOrchestratePlanBody({
   card,
   onOpenArtifact,
+  onEffectiveStatusChange,
 }: {
   card: RuntimeExtAppCard;
   onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+  onEffectiveStatusChange?: (status: RuntimeExtAppCard['status']) => void;
 }) {
   const planId = String(card.payload?.planId || '').trim();
   const { plan, handoffsByTask, statuses, quiescent, andon, error } = useChoreoPlan(planId || null);
+  const tasks = plan?.plan.tasks || [];
+  const total = tasks.length;
+  const terminalCount = tasks.filter((t) => {
+    const s = statuses[t.name];
+    return s && s !== 'pending' && s !== 'running';
+  }).length;
+  const isErrorStatus = (status: string | null | undefined) =>
+    status === 'error' || status === 'failure' || status === 'failed' || status === 'blocked';
+  const errorCount = tasks.filter((t) => isErrorStatus(statuses[t.name])).length;
+  const progressPct = total > 0 ? Math.round((terminalCount / total) * 100) : 0;
+  const effectiveCardStatus: RuntimeExtAppCard['status'] =
+    plan && quiescent
+      ? errorCount > 0 ? 'failed' : 'complete'
+      : card.status;
+  const handoffWorkerCards = useMemo(
+    () => growthWorkerCardsFromChoreoHandoffs(handoffsByTask, card),
+    [card, handoffsByTask],
+  );
+  const [polledWorkerCards, setPolledWorkerCards] = useState<RuntimeExtAppCard[]>([]);
+  const visibleWorkerCards = useMemo(
+    () => removeSupersededGrowthWorkerDispatchCards(
+      mergeLocalCardsWithIncoming(handoffWorkerCards, polledWorkerCards),
+    ),
+    [handoffWorkerCards, polledWorkerCards],
+  );
+
+  useEffect(() => {
+    if (effectiveCardStatus !== card.status) {
+      onEffectiveStatusChange?.(effectiveCardStatus);
+    }
+  }, [card.status, effectiveCardStatus, onEffectiveStatusChange]);
+
+  useEffect(() => {
+    const pollableCards = removeSupersededGrowthWorkerDispatchCards(handoffWorkerCards).filter((workerCard) => {
+      const taskId = growthWorkerTaskIdFromCard(workerCard);
+      return workerCard.scope?.opsDomain === 'growth_ops'
+        && Boolean(taskId)
+        && !isTerminalStatus(workerCard.status);
+    });
+    if (pollableCards.length === 0) return;
+
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const poll = async () => {
+      try {
+        const updates = (
+          await Promise.all(
+            pollableCards.map(async (workerCard) => {
+              const taskId = growthWorkerTaskIdFromCard(workerCard);
+              if (!taskId) return null;
+              const response = await capabilitiesApi.getGrowthWorkerTaskCard(taskId);
+              if (!response?.success || !response.card) return null;
+              return {
+                ...response.card,
+                invocationId: workerCard.invocationId,
+                scope: workerCard.scope,
+                chainId: workerCard.chainId ?? null,
+              } as RuntimeExtAppCard;
+            }),
+          )
+        ).filter((workerCard): workerCard is RuntimeExtAppCard => Boolean(workerCard));
+
+        if (!cancelled && updates.length > 0) {
+          setPolledWorkerCards((current) => mergeLocalCardsWithIncoming(current, updates));
+        }
+      } catch {
+        // Best-effort nested worker polling. The Choreo plan remains authoritative.
+      } finally {
+        if (!cancelled) {
+          timerId = window.setTimeout(poll, 4000);
+        }
+      }
+    };
+
+    void poll();
+
+    return () => {
+      cancelled = true;
+      if (timerId != null) window.clearTimeout(timerId);
+    };
+  }, [handoffWorkerCards]);
 
   if (!planId) {
     return <p className="text-xs text-rose-700">Choreo card missing planId.</p>;
@@ -710,16 +880,6 @@ function ChoreoOrchestratePlanBody({
     );
   }
 
-  const tasks = plan.plan.tasks;
-  const total = tasks.length;
-  const terminalCount = tasks.filter((t) => {
-    const s = statuses[t.name];
-    return s && s !== 'pending' && s !== 'running';
-  }).length;
-  const successCount = tasks.filter((t) => statuses[t.name] === 'success').length;
-  const errorCount = tasks.filter((t) => statuses[t.name] === 'error' || statuses[t.name] === 'blocked').length;
-  const progressPct = total > 0 ? Math.round((terminalCount / total) * 100) : 0;
-
   // Pull artifact-shaped evidence from any handoff (esp. build-workbook).
   const handoffArtifacts: ParsedArtifactPayload[] = [];
   for (const taskName of Object.keys(handoffsByTask)) {
@@ -730,6 +890,10 @@ function ChoreoOrchestratePlanBody({
       }
     }
   }
+  const expectedArtifact =
+    handoffArtifacts.length === 0
+      ? artifactPayloadFromRecord(card.payload?.expectedArtifact)
+      : null;
 
   const phaseLabel = quiescent
     ? errorCount > 0 ? 'Completed with errors' : 'Complete'
@@ -774,7 +938,7 @@ function ChoreoOrchestratePlanBody({
           const failureMode = lastHandoff?.failure_mode;
           const statusClass =
             taskStatus === 'success' ? 'bg-emerald-100 text-emerald-700'
-              : taskStatus === 'error' || taskStatus === 'blocked' ? 'bg-rose-100 text-rose-700'
+              : isErrorStatus(taskStatus) ? 'bg-rose-100 text-rose-700'
               : taskStatus === 'partial' ? 'bg-yellow-100 text-yellow-800'
               : taskStatus === 'running' ? 'bg-amber-100 text-amber-700'
               : 'bg-secondary text-muted-foreground';
@@ -798,10 +962,35 @@ function ChoreoOrchestratePlanBody({
         <ArtifactPreviewCard
           key={`${artifact.identifier || artifact.id || artifact.title}:${artifact.type}`}
           artifact={artifact}
-          status={card.status}
+          status={effectiveCardStatus}
           onOpenArtifact={onOpenArtifact}
         />
       ))}
+      {expectedArtifact ? (
+        <ArtifactPreviewCard
+          artifact={expectedArtifact}
+          status={effectiveCardStatus}
+          onOpenArtifact={onOpenArtifact}
+        />
+      ) : null}
+      {visibleWorkerCards.length > 0 ? (
+        <div className="space-y-2 rounded-2xl border border-border bg-background/70 p-3">
+          <div className="text-xs font-medium uppercase tracking-[0.18em] text-muted-foreground">
+            Growth worker
+          </div>
+          {visibleWorkerCards.map((workerCard) => (
+            <div key={`${workerCard.cardId}:${growthWorkerTaskIdFromCard(workerCard) || workerCard.status}`}>
+              {workerCard.type === 'growth_content_chain' ? (
+                <GrowthContentChainBody card={workerCard} onOpenArtifact={onOpenArtifact} />
+              ) : workerCard.type === 'growth_research' ? (
+                <GrowthResearchBody card={workerCard} onOpenArtifact={onOpenArtifact} />
+              ) : (
+                <WorkerDispatchProgressBody card={workerCard} onOpenArtifact={onOpenArtifact} />
+              )}
+            </div>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -1252,12 +1441,14 @@ function EmbeddedCardBody({
   onPersistField,
   onSendPrompt,
   onOpenArtifact,
+  onStatusChange,
 }: {
   card: RuntimeExtAppCard;
   onDraftChange: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
   onPersistField: (card: RuntimeExtAppCard, fieldId: string, value: string) => void;
   onSendPrompt?: (prompt: string) => void;
   onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+  onStatusChange?: (card: RuntimeExtAppCard, status: RuntimeExtAppCard['status']) => void;
 }) {
   const sections = Array.isArray(card.sections) ? card.sections : [];
   return (
@@ -1266,7 +1457,13 @@ function EmbeddedCardBody({
       {card.type === 'batch_approval_summary' ? <BatchApprovalSummaryBody card={card} /> : null}
       {card.type === 'sync_status' ? <SyncStatusBody card={card} /> : null}
       {card.type === 'worker_dispatch_progress' ? <WorkerDispatchProgressBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
-      {card.type === 'choreo_orchestrate_plan' ? <ChoreoOrchestratePlanBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
+      {card.type === 'choreo_orchestrate_plan' ? (
+        <ChoreoOrchestratePlanBody
+          card={card}
+          onOpenArtifact={onOpenArtifact}
+          onEffectiveStatusChange={(status) => onStatusChange?.(card, status)}
+        />
+      ) : null}
       {card.type === 'growth_content_chain' ? <GrowthContentChainBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
       {card.type === 'growth_research' ? <GrowthResearchBody card={card} onOpenArtifact={onOpenArtifact} /> : null}
       {card.type === 'growth_overview' ? <GrowthOverviewBody card={card} /> : null}
@@ -1309,9 +1506,10 @@ interface SingleCardProps {
   onAction: (card: RuntimeExtAppCard, action: ExtAppAction) => void;
   onSendPrompt?: (prompt: string) => void;
   onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+  onStatusChange?: (card: RuntimeExtAppCard, status: RuntimeExtAppCard['status']) => void;
 }
 
-function SingleCard({ card, busy, suppressActions = false, onDismiss, onDraftChange, onPersistField, onAction, onSendPrompt, onOpenArtifact }: SingleCardProps) {
+function SingleCard({ card, busy, suppressActions = false, onDismiss, onDraftChange, onPersistField, onAction, onSendPrompt, onOpenArtifact, onStatusChange }: SingleCardProps) {
   const Icon = cardIcon(card);
   const actions = fallbackActions(card);
   const description = cardDescription(card);
@@ -1382,6 +1580,7 @@ function SingleCard({ card, busy, suppressActions = false, onDismiss, onDraftCha
           onPersistField={onPersistField}
           onSendPrompt={onSendPrompt}
           onOpenArtifact={onOpenArtifact}
+          onStatusChange={onStatusChange}
         />
       </div>
 
@@ -1419,9 +1618,10 @@ interface CardChainGroupProps {
   onAction: (card: RuntimeExtAppCard, action: ExtAppAction) => void;
   onSendPrompt?: (prompt: string) => void;
   onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+  onStatusChange?: (card: RuntimeExtAppCard, status: RuntimeExtAppCard['status']) => void;
 }
 
-function CardChainGroup({ cards, chainId, busyKeys, onDismiss, onDraftChange, onPersistField, onAction, onSendPrompt, onOpenArtifact }: CardChainGroupProps) {
+function CardChainGroup({ cards, chainId, busyKeys, onDismiss, onDraftChange, onPersistField, onAction, onSendPrompt, onOpenArtifact, onStatusChange }: CardChainGroupProps) {
   const sortedCards = useMemo(() => [...cards].sort((a, b) => stepNumber(a) - stepNumber(b) || a.cardId.localeCompare(b.cardId)), [cards]);
   const activeIndex = useMemo(() => {
     const idx = sortedCards.findIndex((card) => !isTerminalStatus(card.status));
@@ -1477,6 +1677,7 @@ function CardChainGroup({ cards, chainId, busyKeys, onDismiss, onDraftChange, on
                     onAction={onAction}
                     onSendPrompt={onSendPrompt}
                     onOpenArtifact={onOpenArtifact}
+                    onStatusChange={onStatusChange}
                   />
                 </div>
               </motion.div>
@@ -1875,6 +2076,17 @@ export function ExtAppCardHost({
     setLocalCards((prev) => prev.map((item) => (runtimeCardKey(item) === runtimeCardKey(card) ? withDraftValue(item, fieldId, value) : item)));
   };
 
+  const handleStatusChange = (card: RuntimeExtAppCard, status: RuntimeExtAppCard['status']) => {
+    const key = runtimeCardKey(card);
+    commitLocalCards((prev) =>
+      prev.map((item) =>
+        runtimeCardKey(item) === key && item.status !== status
+          ? { ...item, status, actions: isTerminalStatus(status) ? [] : item.actions }
+          : item,
+      ),
+    );
+  };
+
   const cardGroups = useMemo(() => groupCardsByChain(localCards), [localCards]);
   if (cardGroups.length === 0) return null;
 
@@ -1895,6 +2107,7 @@ export function ExtAppCardHost({
                 onAction={handleAction}
                 onSendPrompt={onSendPrompt}
                 onOpenArtifact={onOpenArtifact}
+                onStatusChange={handleStatusChange}
               />
             );
           }
@@ -1911,6 +2124,7 @@ export function ExtAppCardHost({
               onAction={handleAction}
               onSendPrompt={onSendPrompt}
               onOpenArtifact={onOpenArtifact}
+              onStatusChange={handleStatusChange}
             />
           );
         })}

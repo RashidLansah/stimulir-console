@@ -4,7 +4,7 @@
  */
 
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { agentChatApi, chatSessionsApi, createChatStream, simpleChatApi, growthSimpleChatApi, financeChatApi, financeActionChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
+import { agentChatApi, chatRunsApi, chatSessionsApi, createChatStream, simpleChatApi, growthSimpleChatApi, financeChatApi, financeActionChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage, type ChatRun } from '../api/agent-chat';
 import { capabilitiesApi, mergeRuntimeExtAppCards, toRuntimeExtAppCards, type RuntimeExtAppCard, type SessionCardRecord } from '../api/capabilities';
 import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '../api/notion-tools';
 import { buildChatCapabilityScopeFromMetadata } from '../capabilities/scope';
@@ -39,6 +39,11 @@ const MAX_STORED_SESSION_SUMMARIES = 100;
 const MAX_SESSION_SUMMARY_LENGTH = 280;
 const MAX_SESSION_TITLE_LENGTH = 120;
 const MAX_TOOLS_INTENDED = 12;
+const DURABLE_CHAT_ACTIVE_STATUSES = new Set(['queued', 'running', 'stopping']);
+const DURABLE_CHAT_TERMINAL_STATUSES = new Set(['completed', 'failed', 'stopped', 'cancelled']);
+const DURABLE_CHAT_RUNS_ENABLED =
+  String(import.meta.env.VITE_DURABLE_CHAT_RUNS ?? 'true').toLowerCase() !== 'false' &&
+  String(import.meta.env.MODE || '').toLowerCase() !== 'test';
 
 interface StoredSession {
   id: string;
@@ -555,11 +560,18 @@ function describeAnalysisToolStart(name: string, args?: Record<string, unknown>)
     case 'dismiss_growth_signal':
       return 'Clearing the signal from active review';
     case 'run_growth_radar':
+    case 'run_choreo_growth_radar':
+    case 'run_choreo_growth_radar_search':
       return 'Dispatching Demand Radar to gather fresh market evidence';
     case 'run_growth_research':
+    case 'run_choreo_growth_research':
       return 'Dispatching Signal Research';
     case 'run_growth_experiment':
+    case 'run_choreo_growth_experiment':
       return 'Dispatching the experiment runner';
+    case 'generate_growth_content_chain':
+    case 'run_choreo_growth_content_chain':
+      return 'Dispatching the Content Skill Graph';
     default:
       return `Running ${safeName}`;
   }
@@ -587,11 +599,18 @@ function describeAnalysisToolResult(name: string): string {
     case 'dismiss_growth_signal':
       return 'Reviewing the updated signal queue';
     case 'run_growth_radar':
+    case 'run_choreo_growth_radar':
+    case 'run_choreo_growth_radar_search':
       return 'Waiting for Demand Radar to complete';
     case 'run_growth_research':
+    case 'run_choreo_growth_research':
       return 'Waiting for Signal Research to complete';
     case 'run_growth_experiment':
+    case 'run_choreo_growth_experiment':
       return 'Waiting for the experiment runner to complete';
+    case 'generate_growth_content_chain':
+    case 'run_choreo_growth_content_chain':
+      return 'Waiting for the Content Skill Graph to complete';
     default:
       return `Reviewing the results from ${safeName}`;
   }
@@ -1529,6 +1548,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
+  const [queuedChatRuns, setQueuedChatRuns] = useState<ChatRun[]>([]);
   const [useSimpleMode, setUseSimpleMode] = useState(true); // Active streaming path with DB-backed session restore
   const [useStreaming, setUseStreaming] = useState(true);
   const [pendingActions, _setPendingActions] = useState<ActionProposal[]>([]); // Proposed actions awaiting confirmation
@@ -1615,6 +1635,19 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [codeExecutionId, setCodeExecutionId] = useState<string | null>(null);
   const [lastGeneratedCode, setLastGeneratedCode] = useState<string | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>('MiniMaxAI/MiniMax-M2.5');
+  type BranchRunOptions = {
+    branchId: string;
+    replyToMessageId: string;
+    editedFromMessageId?: string | null;
+    regeneratedFromMessageId?: string | null;
+    skipUserAppend?: boolean;
+    messages?: SimpleChatMessage[];
+  };
+  type SendMessageOptions = {
+    attachmentsMode?: 'per_message' | 'pinned';
+    systemPreamble?: string;
+    branchRun?: BranchRunOptions;
+  };
 
   useEffect(() => {
     if (!sessionRef.current) return;
@@ -1638,19 +1671,176 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const lastMessageRef = useRef<{
     content: string;
     attachments?: ChatAttachment[];
-    opts?: { attachmentsMode?: 'per_message' | 'pinned'; systemPreamble?: string };
+    opts?: SendMessageOptions;
   } | null>(null);
   const conversationRef = useRef<SimpleChatMessage[]>([]);
   const pendingActionsRef = useRef<ActionProposal[]>([]);
   const notionPickerRef = useRef<NotionPickerState | null>(null);
   const toolContextInjectedRef = useRef<Set<string>>(new Set());
   const abortControllerRef = useRef<AbortController | null>(null);
+  const activeDurableRunIdRef = useRef<string | null>(null);
+  const durableRunPollTimerRef = useRef<number | null>(null);
   const pinnedAttachmentsHashRef = useRef<string | null>(null);
   const systemPreambleHashRef = useRef<string | null>(null);
 
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+
+  const clearDurableRunPolling = useCallback(() => {
+    if (durableRunPollTimerRef.current !== null) {
+      window.clearTimeout(durableRunPollTimerRef.current);
+      durableRunPollTimerRef.current = null;
+    }
+  }, []);
+
+  const applyDurableLiveLatency = useCallback((items: ChatMessage[], run?: ChatRun | null): ChatMessage[] => {
+    const runStartedAt = String(run?.started_at || run?.created_at || '').trim();
+    if (!runStartedAt) return items;
+    return items.map((message) => {
+      if (message.role !== 'assistant' || message.status !== 'streaming') return message;
+      const next: ChatMessage = { ...message };
+      if (!next.thinkingStartedAt && typeof next.thinkingDurationMs !== 'number') {
+        next.thinkingStartedAt = runStartedAt;
+      }
+      if (next.activity && !next.activityStartedAt) {
+        next.activityStartedAt = runStartedAt;
+      }
+      return next;
+    });
+  }, []);
+
+  const refreshQueuedChatRuns = useCallback(async (sessionId?: string | null): Promise<ChatRun[]> => {
+    const cleanSessionId = String(sessionId || sessionRef.current?.id || session?.id || '').trim();
+    if (!DURABLE_CHAT_RUNS_ENABLED || !cleanSessionId) {
+      setQueuedChatRuns([]);
+      return [];
+    }
+    const rows = await chatRunsApi.list({
+      session_key: cleanSessionId,
+      status: 'queued',
+      limit: 20,
+    });
+    setQueuedChatRuns(rows);
+    return rows;
+  }, [session?.id]);
+
+  const hydrateDurableSession = useCallback(async (sessionId: string, activeRun?: ChatRun | null): Promise<boolean> => {
+    const persistedSession = await chatSessionsApi.getByKey(sessionId);
+    if (sessionRef.current?.id !== sessionId) return false;
+
+    const storedMessages = getStoredMessages(sessionId);
+    const hydratedMessages = (persistedSession.messages || []).map((message) =>
+      hydrateMessageTranscript(message)
+    );
+    const hydratedMetadata: Record<string, unknown> = {
+      ...((sessionRef.current?.context?.metadata || {}) as Record<string, unknown>),
+      ...((persistedSession.context?.metadata || {}) as Record<string, unknown>),
+      platformModelMode:
+        (persistedSession.context?.metadata as Record<string, unknown> | undefined)?.platformModelMode ||
+        sessionRef.current?.context?.metadata?.platformModelMode ||
+        initialPlatformModelMode,
+    };
+    const finalMessages = applyDurableLiveLatency(
+      mergeLocalRichParts(hydratedMessages, storedMessages),
+      activeRun,
+    );
+    const nextSession: ChatSession = {
+      ...persistedSession,
+      context: {
+        ...(persistedSession.context || {}),
+        metadata: hydratedMetadata,
+      },
+      messages: finalMessages,
+    };
+    sessionRef.current = nextSession;
+    setSession(nextSession);
+    setMessages(finalMessages);
+    conversationRef.current = finalMessages.map((message) => ({
+      role: message.role as 'user' | 'assistant' | 'system',
+      content: message.content,
+    }));
+    const restoredCards = restorePersistentExtAppCards(
+      sessionId,
+      finalMessages,
+      hydratedMetadata,
+    );
+    setExtAppCards(restoredCards);
+    saveConversationToStorage(sessionId, finalMessages, {
+      title: nextSession.title,
+      summary: String(hydratedMetadata.summary || ''),
+    });
+    onSessionChange?.(nextSession);
+    return true;
+  }, [applyDurableLiveLatency, initialPlatformModelMode, onSessionChange, setExtAppCards]);
+
+  const startDurableRunPolling = useCallback((runId: string, sessionId: string) => {
+    const cleanRunId = String(runId || '').trim();
+    const cleanSessionId = String(sessionId || '').trim();
+    if (!cleanRunId || !cleanSessionId) return;
+
+    clearDurableRunPolling();
+    activeDurableRunIdRef.current = cleanRunId;
+    setIsStreaming(true);
+
+    const poll = async () => {
+      if (activeDurableRunIdRef.current !== cleanRunId) return;
+      try {
+        const [runResult] = await Promise.allSettled([
+          chatRunsApi.get(cleanRunId),
+        ]);
+        if (activeDurableRunIdRef.current !== cleanRunId) return;
+
+        const run = runResult.status === 'fulfilled' ? runResult.value : null;
+        await Promise.allSettled([
+          hydrateDurableSession(cleanSessionId, run).catch(() => false),
+          refreshQueuedChatRuns(cleanSessionId).catch(() => []),
+        ]);
+        if (activeDurableRunIdRef.current !== cleanRunId) return;
+
+        if (run && DURABLE_CHAT_TERMINAL_STATUSES.has(String(run.status))) {
+          activeDurableRunIdRef.current = null;
+          clearDurableRunPolling();
+          await hydrateDurableSession(cleanSessionId, run).catch(() => false);
+          await refreshQueuedChatRuns(cleanSessionId).catch(() => []);
+          setIsStreaming(false);
+          setIsLoading(false);
+          setStreamingMessageId(null);
+          return;
+        }
+      } catch (error) {
+        console.debug('[useAgentChat] Durable chat run polling failed', error);
+      }
+
+      if (activeDurableRunIdRef.current === cleanRunId) {
+        durableRunPollTimerRef.current = window.setTimeout(poll, 1000);
+      }
+    };
+
+    void poll();
+  }, [clearDurableRunPolling, hydrateDurableSession, refreshQueuedChatRuns]);
+
+  useEffect(() => {
+    if (!DURABLE_CHAT_RUNS_ENABLED || !useSimpleMode || initialMode !== 'chat' || !session?.id) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        await refreshQueuedChatRuns(session.id).catch(() => []);
+        const activeRuns = await chatRunsApi.list({
+          session_key: session.id,
+          status: 'queued,running,stopping',
+          limit: 1,
+        });
+        if (cancelled || !activeRuns.length) return;
+        startDurableRunPolling(activeRuns[0].id, session.id);
+      } catch (error) {
+        console.debug('[useAgentChat] Durable chat run resume unavailable', error);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialMode, refreshQueuedChatRuns, session?.id, startDurableRunPolling, useSimpleMode]);
 
   // Handle stream events
   const handleStreamEvent = useCallback((event: StreamEvent) => {
@@ -2260,7 +2450,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const sendMessage = useCallback(async (
     content: string,
     attachments?: ChatAttachment[],
-    opts?: { attachmentsMode?: 'per_message' | 'pinned'; systemPreamble?: string }
+    opts?: SendMessageOptions
   ): Promise<void> => {
     if (!content.trim() && (!attachments || attachments.length === 0)) return;
 
@@ -2269,6 +2459,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     lastMessageRef.current = { content, attachments, opts };
     const attachmentsMode = opts?.attachmentsMode || 'per_message';
     const systemPreamble = (opts?.systemPreamble || '').trim();
+    const branchRun = opts?.branchRun;
 
     // Create a session if we don't have one (first message)
     let currentSession = sessionRef.current || session;
@@ -2318,6 +2509,12 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       });
       contentForLLM = `${attachmentContextParts.join('\n\n')}\n\nUser Question: ${content}`;
     }
+    if (branchRun?.messages?.length) {
+      conversationRef.current = branchRun.messages.map((message) => ({
+        role: message.role,
+        content: message.content,
+      }));
+    }
 
     // Add user message to state immediately (shows original content to user)
     const userMessage: ChatMessage = {
@@ -2329,11 +2526,15 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       attachments: attachmentsMode === 'per_message' ? attachments : undefined,
       createdAt: new Date().toISOString(),
     };
-    setMessages(prev => [...prev, userMessage]);
-    onMessage?.(userMessage);
+    if (!branchRun?.skipUserAppend) {
+      setMessages(prev => [...prev, userMessage]);
+      onMessage?.(userMessage);
+    }
 
     // Add to conversation history WITH attachment context for the LLM
-    conversationRef.current.push({ role: 'user', content: contentForLLM });
+    if (!branchRun?.skipUserAppend) {
+      conversationRef.current.push({ role: 'user', content: contentForLLM });
+    }
 
     // Use simple chat API with streaming
     if (useSimpleMode) {
@@ -3088,13 +3289,18 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const sandboxWorkspacePath = String(
         sessionMetadata.sandboxWorkspacePath ?? sessionMetadata.sandbox_workspace_path ?? ''
       ).trim();
+      const sessionThreadType = String(sessionMetadata.threadType ?? sessionMetadata.thread_type ?? '').trim();
       const developerWorkerRuntimePrefs = extractDeveloperWorkerRuntimePrefs(attachments);
       const developerWorkerWorkspaceModeRequested =
         !!developerWorkerRuntimePrefs &&
         (developerWorkerRuntimePrefs.sandboxExecutionTarget === undefined ||
           developerWorkerRuntimePrefs.sandboxExecutionTarget === 'cloud');
+      const engineeringWorkspaceThreadRequested =
+        transport === 'engineering' && sessionThreadType === 'month_workspace';
       const workspaceModeRequested =
-        developerWorkerWorkspaceModeRequested || continuationState.resumeWorkspaceMode;
+        developerWorkerWorkspaceModeRequested ||
+        continuationState.resumeWorkspaceMode ||
+        engineeringWorkspaceThreadRequested;
       const sandboxRuntimeAllowedForTurn =
         transport === 'engineering' || workspaceModeRequested;
       const permissionMode =
@@ -3114,7 +3320,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         platform_model_mode: sessionPlatformModelMode,
         chat_session_id: currentSession?.id || session?.id,
         tools_intended: sessionMetadata.toolsIntended,
-        ...(workspaceModeRequested ? { chat_mode: 'workspace' as const } : {}),
+        ...(workspaceModeRequested ? { chat_mode: 'workspace' as const, thread: 'workspace' as const } : {}),
         ...(permissionMode ? { permission_mode: permissionMode } : {}),
         ...(continuationState.runtimeCheckpoint
           ? {
@@ -3354,6 +3560,93 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 }
               : msg
           ));
+
+          if (DURABLE_CHAT_RUNS_ENABLED && initialMode === 'chat') {
+            try {
+              const contextDomain = String(financeContext.domain || '').toLowerCase();
+              const durableDomain =
+                transport === 'growth' || contextDomain === 'growth_ops'
+                  ? 'growth'
+                  : transport === 'engineering' || contextDomain === 'engineering_ops'
+                    ? 'engineering'
+                    : 'finance';
+              const durableContext = branchRun
+                ? {
+                    ...financeContext,
+                    branch_id: branchRun.branchId,
+                    reply_to_message_id: branchRun.replyToMessageId,
+                    edited_from_message_id: branchRun.editedFromMessageId || undefined,
+                    regenerated_from_message_id: branchRun.regeneratedFromMessageId || undefined,
+                    skip_user_message: branchRun.skipUserAppend === true,
+                  }
+                : financeContext;
+              const run = await chatRunsApi.create({
+                session_key: sessionId,
+                domain: durableDomain,
+                mode: initialMode,
+                messages: conversationRef.current,
+                context: durableContext,
+                metadata: {
+                  transport,
+                  latestUserMessage: content,
+                  branchId: branchRun?.branchId,
+                  replyToMessageId: branchRun?.replyToMessageId,
+                  editedFromMessageId: branchRun?.editedFromMessageId || undefined,
+                  regeneratedFromMessageId: branchRun?.regeneratedFromMessageId || undefined,
+                  submittedAt: new Date().toISOString(),
+                },
+              });
+              abortControllerRef.current = null;
+              const startedAt = new Date().toISOString();
+              const queuedBehindActiveTurn = run.status === 'queued' && run.queue_position > 0;
+              const queuedAssistantMessage: ChatMessage = {
+                ...assistantMessage,
+                content: queuedBehindActiveTurn ? 'Queued behind the active turn.' : '',
+                status: 'streaming' as MessageStatus,
+                activity: queuedBehindActiveTurn ? 'Queued' : undefined,
+                activityStartedAt: queuedBehindActiveTurn ? startedAt : undefined,
+                thinkingStartedAt: queuedBehindActiveTurn ? undefined : startedAt,
+                metadata: mergeMessageMetadata(assistantMessage, {
+                  durableRunId: run.id,
+                  durableRunStatus: run.status,
+                  queuePosition: run.queue_position,
+                }),
+              };
+              setMessages(prev => prev.map(msg =>
+                msg.id === assistantMsgId ? queuedAssistantMessage : msg
+              ));
+              if (sessionId && useSimpleMode) {
+                const existingMessages = branchRun?.skipUserAppend
+                  ? messagesRef.current
+                  : getStoredMessages(sessionId);
+                const nextStored = branchRun?.skipUserAppend
+                  ? [...existingMessages, queuedAssistantMessage]
+                  : [...existingMessages, userMessage, queuedAssistantMessage];
+                saveConversationToStorage(sessionId, nextStored);
+              }
+              setIsLoading(false);
+              setIsStreaming(true);
+              setStreamingMessageId(assistantMsgId);
+              await refreshQueuedChatRuns(sessionId).catch(() => []);
+              startDurableRunPolling(run.id, sessionId);
+              return;
+            } catch (err: any) {
+              const message = normalizeAgentChatError(err, 'Failed to start durable chat run');
+              setError(message);
+              onError?.(message);
+              setMessages(prev => prev.map(msg =>
+                msg.id === assistantMsgId
+                  ? { ...msg, content: message, status: 'error' as MessageStatus, activity: undefined, activityStartedAt: undefined }
+                  : msg
+              ));
+              setIsLoading(false);
+              setIsStreaming(false);
+              setStreamingMessageId(null);
+              abortControllerRef.current = null;
+              return;
+            }
+          }
+
           const simpleApi = transport === 'growth' ? growthSimpleChatApi : simpleChatApi;
           await simpleApi.chatStream(
             {
@@ -3579,7 +3872,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               const formatPhase = (value: string): string => {
                 if (!value) return '';
                 const normalized = value.trim().toLowerCase();
-                if (normalized === 'preparing_runtime') return 'Preparing Code Runtime';
+                if (normalized === 'preparing_runtime') return 'Preparing code-runtime';
                 if (normalized === 'analyzing') return 'Retrieving Data';
                 if (normalized === 'reasoning') return 'Reasoning';
                 if (normalized === 'tooling') return 'Using Tools';
@@ -3802,19 +4095,26 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                           ...msg,
                           content: nextCompletedContent,
                           contentParts: (() => {
-                            const nextParts = [...(msg.contentParts || [])];
-                            const textPartIndex = nextParts.findIndex((part) => part.type === 'text');
-                            if (textPartIndex >= 0) {
-                              nextParts[textPartIndex] = {
-                                ...nextParts[textPartIndex],
-                                type: 'text',
-                                text: nextCompletedContent,
-                                streaming: false,
-                              };
-                            } else {
-                              nextParts.push({ type: 'text', text: nextCompletedContent, streaming: false });
+                            const rawParts = [...(msg.contentParts || [])];
+                            // Replace the analysis part (progress indicator) with the
+                            // completion text at the same position, so the text appears
+                            // before tool-call sections rather than appended at the end.
+                            const analysisIndex = rawParts.findIndex((p) => p.type === 'analysis');
+                            const textPartIndex = rawParts.findIndex((part) => part.type === 'text');
+                            const textPart = { type: 'text' as const, text: nextCompletedContent, streaming: false };
+                            if (analysisIndex >= 0) {
+                              // Swap analysis → text in-place; drop any other analysis parts.
+                              const nextParts = rawParts.filter((p) => p.type !== 'analysis');
+                              const insertAt = Math.min(analysisIndex, nextParts.length);
+                              nextParts.splice(insertAt, 0, textPart);
+                              return nextParts;
                             }
-                            return nextParts;
+                            if (textPartIndex >= 0) {
+                              rawParts[textPartIndex] = textPart;
+                              return rawParts;
+                            }
+                            rawParts.push(textPart);
+                            return rawParts;
                           })(),
                         }
                       : msg
@@ -4365,7 +4665,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     setIsStreaming(false);
     setStreamingMessageId(null);
     abortControllerRef.current = null;
-  }, [session, createSession, initialMode, initialPlatformModelMode, onMessage, onError, useSimpleMode]);
+  }, [session, createSession, initialMode, initialPlatformModelMode, onMessage, onError, refreshQueuedChatRuns, startDurableRunPolling, useSimpleMode]);
 
   // Switch agent mode
   const switchMode = useCallback(async (mode: AgentMode): Promise<void> => {
@@ -4402,8 +4702,141 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     }
   }, [sendMessage]);
 
+  const applyPersistedSession = useCallback((persistedSession: ChatSession): ChatMessage[] => {
+    const currentSessionId = String(persistedSession.id || sessionRef.current?.id || session?.id || '').trim();
+    const hydratedMessages = (persistedSession.messages || []).map((message) =>
+      hydrateMessageTranscript(message)
+    );
+    const nextSession: ChatSession = {
+      ...persistedSession,
+      messages: hydratedMessages,
+    };
+    sessionRef.current = nextSession;
+    setSession(nextSession);
+    setMessages(hydratedMessages);
+    conversationRef.current = hydratedMessages
+      .filter((message) => message.role === 'user' || message.role === 'assistant' || message.role === 'system')
+      .map((message) => ({
+        role: message.role as 'user' | 'assistant' | 'system',
+        content: message.content,
+      }));
+    if (currentSessionId) {
+      saveConversationToStorage(currentSessionId, hydratedMessages, {
+        title: nextSession.title,
+        summary: String(nextSession.context?.metadata?.summary || ''),
+      });
+    }
+    onSessionChange?.(nextSession);
+    return hydratedMessages;
+  }, [onSessionChange, session?.id]);
+
+  const editMessageAndBranch = useCallback(async (messageId: string, nextContent: string): Promise<void> => {
+    const currentSession = sessionRef.current || session;
+    const sessionId = String(currentSession?.id || '').trim();
+    const content = String(nextContent || '').trim();
+    if (!sessionId || !messageId || !content) return;
+
+    setError(null);
+    setIsLoading(true);
+    try {
+      const result = await chatSessionsApi.editMessage(sessionId, messageId, { content });
+      const branchMessages = applyPersistedSession(result.session);
+      const replyToMessageId = String(result.replyToMessageId || result.message?.id || '').trim();
+      if (!replyToMessageId || !result.branchId) {
+        throw new Error('Edited branch did not return a reply anchor');
+      }
+      await sendMessage(content, undefined, {
+        branchRun: {
+          branchId: result.branchId,
+          replyToMessageId,
+          editedFromMessageId: result.editedFromMessageId || messageId,
+          skipUserAppend: true,
+          messages: branchMessages.map((message) => ({
+            role: message.role as 'user' | 'assistant' | 'system',
+            content: message.content,
+          })),
+        },
+      });
+    } catch (err: any) {
+      const message = normalizeAgentChatError(err, 'Failed to edit chat message');
+      setError(message);
+      onError?.(message);
+      setIsLoading(false);
+    }
+  }, [applyPersistedSession, onError, sendMessage, session]);
+
+  const regenerateMessageBranch = useCallback(async (messageId: string): Promise<void> => {
+    const currentSession = sessionRef.current || session;
+    const sessionId = String(currentSession?.id || '').trim();
+    if (!sessionId || !messageId) return;
+
+    setError(null);
+    setIsLoading(true);
+    try {
+      const result = await chatSessionsApi.regenerateMessage(sessionId, messageId);
+      const branchMessages = applyPersistedSession(result.session);
+      const latestUser = [...branchMessages].reverse().find((message) => message.role === 'user');
+      const content = String(latestUser?.content || '').trim();
+      const replyToMessageId = String(result.replyToMessageId || latestUser?.id || '').trim();
+      if (!content || !replyToMessageId || !result.branchId) {
+        throw new Error('Regenerated branch did not return a user anchor');
+      }
+      await sendMessage(content, undefined, {
+        branchRun: {
+          branchId: result.branchId,
+          replyToMessageId,
+          regeneratedFromMessageId: result.regeneratedFromMessageId || messageId,
+          skipUserAppend: true,
+          messages: branchMessages.map((message) => ({
+            role: message.role as 'user' | 'assistant' | 'system',
+            content: message.content,
+          })),
+        },
+      });
+    } catch (err: any) {
+      const message = normalizeAgentChatError(err, 'Failed to regenerate message');
+      setError(message);
+      onError?.(message);
+      setIsLoading(false);
+    }
+  }, [applyPersistedSession, onError, sendMessage, session]);
+
+  const selectMessageVersion = useCallback(async (messageId: string): Promise<void> => {
+    const currentSession = sessionRef.current || session;
+    const sessionId = String(currentSession?.id || '').trim();
+    if (!sessionId || !messageId) return;
+    try {
+      const persistedSession = await chatSessionsApi.selectMessageVersion(sessionId, messageId);
+      applyPersistedSession(persistedSession);
+    } catch (err: any) {
+      const message = normalizeAgentChatError(err, 'Failed to switch message version');
+      setError(message);
+      onError?.(message);
+    }
+  }, [applyPersistedSession, onError, session]);
+
   // Cancel streaming
   const cancelStreaming = useCallback(() => {
+    const durableRunId = activeDurableRunIdRef.current;
+    if (durableRunId) {
+      void chatRunsApi.stop(durableRunId).catch((error) => {
+        console.debug('[useAgentChat] Failed to stop durable chat run', error);
+      });
+      setMessages(prev => prev.map(msg =>
+        msg.status === 'streaming' && msg.role === 'assistant'
+          ? {
+              ...msg,
+              activity: 'Stopping',
+              activityStartedAt: new Date().toISOString(),
+              metadata: mergeMessageMetadata(msg, {
+                durableRunStatus: 'stopping',
+              }),
+            }
+          : msg
+      ));
+      return;
+    }
+
     // In simple mode, abort the fetch request
     if (useSimpleMode && abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -4423,6 +4856,38 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       setStreamingMessageId(null);
     }
   }, [streamingMessageId, useSimpleMode]);
+
+  const editQueuedChatRun = useCallback(async (runId: string, nextPrompt: string): Promise<void> => {
+    const cleanRunId = String(runId || '').trim();
+    const cleanPrompt = String(nextPrompt || '').trim();
+    if (!cleanRunId || !cleanPrompt) return;
+    const current = queuedChatRuns.find((run) => run.id === cleanRunId);
+    await chatRunsApi.updateQueued(cleanRunId, {
+      messages: [{ role: 'user', content: cleanPrompt }],
+      metadata: {
+        ...((current?.metadata || {}) as Record<string, any>),
+        latestUserMessage: cleanPrompt,
+        editedAt: new Date().toISOString(),
+      },
+    });
+    await refreshQueuedChatRuns(current?.session_key || sessionRef.current?.id || session?.id).catch(() => []);
+  }, [queuedChatRuns, refreshQueuedChatRuns, session?.id]);
+
+  const deleteQueuedChatRun = useCallback(async (runId: string): Promise<void> => {
+    const cleanRunId = String(runId || '').trim();
+    if (!cleanRunId) return;
+    const current = queuedChatRuns.find((run) => run.id === cleanRunId);
+    await chatRunsApi.deleteQueued(cleanRunId);
+    await refreshQueuedChatRuns(current?.session_key || sessionRef.current?.id || session?.id).catch(() => []);
+  }, [queuedChatRuns, refreshQueuedChatRuns, session?.id]);
+
+  const advanceQueuedChatRun = useCallback(async (runId: string): Promise<void> => {
+    const cleanRunId = String(runId || '').trim();
+    if (!cleanRunId) return;
+    const current = queuedChatRuns.find((run) => run.id === cleanRunId);
+    await chatRunsApi.advance(cleanRunId);
+    await refreshQueuedChatRuns(current?.session_key || sessionRef.current?.id || session?.id).catch(() => []);
+  }, [queuedChatRuns, refreshQueuedChatRuns, session?.id]);
 
   // List sessions
   const listSessions = useCallback(async (): Promise<ChatSessionSummary[]> => {
@@ -4690,8 +5155,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   useEffect(() => {
     return () => {
       streamRef.current?.disconnect();
+      clearDurableRunPolling();
     };
-  }, []);
+  }, [clearDurableRunPolling]);
 
   // Execute a confirmed action
   const executeAction = useCallback(async (action: ActionProposal): Promise<{ success: boolean; message?: string; error?: string }> => {
@@ -4915,6 +5381,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     error,
     pendingActions, // Proposed actions awaiting confirmation
     extAppCards,
+    queuedChatRuns,
 
     // Auto mode state
     autoModeAction,
@@ -4943,6 +5410,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     clearMessages,
     retryLastMessage,
     cancelStreaming,
+    editQueuedChatRun,
+    deleteQueuedChatRun,
+    advanceQueuedChatRun,
 
     // Action execution
     executeAction,
@@ -4951,6 +5421,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     clearExtAppCards,
     setExtAppCards,
     persistArtifact,
+    editMessageAndBranch,
+    regenerateMessageBranch,
+    selectMessageVersion,
 
     // Auto mode actions
     executeAutoModeAction,

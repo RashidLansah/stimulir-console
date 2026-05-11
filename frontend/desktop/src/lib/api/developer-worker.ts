@@ -41,7 +41,7 @@ export interface DispatchTaskResponse {
 
 export const devDispatchApi = {
   /**
-   * Dispatch a pending engineering_linear_issue task to the code-runtime agent (opencode).
+   * Dispatch a pending engineering_linear_issue task to the Agent OS Pi runtime.
    * Atomically moves the task from pending → leased and bootstraps the runtime session.
    */
   dispatchTask: async (taskId: string, businessProfileId: string): Promise<DispatchTaskResponse> => {

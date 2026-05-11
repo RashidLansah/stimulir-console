@@ -110,6 +110,11 @@ _WORKSPACE_QUERY_STOPWORDS = {
 }
 
 _ENGINEERING_PROVIDER_HINTS: tuple[tuple[str, str], ...] = (
+    ("google workspace", "google_workspace"),
+    ("google calendar", "google_workspace"),
+    ("google sheets", "google_workspace"),
+    ("google docs", "google_workspace"),
+    ("gmail", "google_workspace"),
     ("github", "github_mcp"),
     ("linear", "linear_mcp"),
     ("notion", "notion_mcp"),
@@ -125,6 +130,14 @@ _ENGINEERING_INTEGRATION_STATUS_TERMS: tuple[str, ...] = (
     "status",
     "oauth",
     "auth",
+    "permission",
+    "permissions",
+    "scope",
+    "scopes",
+    "reconnect",
+    "reauth",
+    "re-authorize",
+    "ready",
     "setup",
     "set up",
     "installed",
@@ -210,7 +223,7 @@ class PromptDebugResponse(BaseModel):
     evidence_xml: Optional[str] = None
 
 
-DEFAULT_PROVIDER = "code-runtime/opencode"
+DEFAULT_PROVIDER = "agent-os/pi"
 # Match current HybrIE catalog for MiniMaxAI/MiniMax-M2.1.
 MAX_CONTEXT_WINDOW_TOKENS = 256_000
 MAX_CONTEXT_PROMPT_CHARS = MAX_CONTEXT_WINDOW_TOKENS * 4  # rough char->token budget
@@ -355,19 +368,39 @@ def _build_forced_engineering_tool_intent_instruction(user_message: str) -> Opti
         return None
 
     provider = _extract_engineering_provider_hint(text)
-    if not provider:
-        return None
-
     tool: str | None = None
     args: dict[str, Any] = {}
 
-    if provider == "linear_mcp" and any(term in text for term in _ENGINEERING_LINEAR_ISSUE_TERMS):
+    generic_integration_status_request = bool(
+        "engineering integration" in text
+        or "engineering integrations" in text
+        or "integration" in text
+        or "integrations" in text
+        or "connected" in text
+        or "connection" in text
+        or "configured" in text
+        or "oauth" in text
+    )
+
+    provider_status_request = bool(
+        provider
+        and (
+            any(term in text for term in _ENGINEERING_INTEGRATION_STATUS_TERMS)
+            or text.startswith("what about")
+            or text.startswith("what of")
+        )
+    )
+
+    if provider == "google_workspace" and provider_status_request:
+        tool = "get_google_workspace_status"
+        args = {}
+    elif provider == "linear_mcp" and any(term in text for term in _ENGINEERING_LINEAR_ISSUE_TERMS):
         tool = "list_linear_issues"
     elif provider == "github_mcp" and any(term in text for term in _ENGINEERING_GITHUB_PR_TERMS):
         tool = "list_pull_requests"
-    elif any(term in text for term in _ENGINEERING_INTEGRATION_STATUS_TERMS) or text.startswith("what about") or text.startswith("what of"):
+    elif generic_integration_status_request or provider_status_request:
         tool = "list_engineering_integrations"
-        args = {"provider": provider}
+        args = {"provider": provider} if provider else {}
 
     if not tool:
         return None
@@ -394,6 +427,130 @@ def _build_forced_engineering_tool_intent_instruction(user_message: str) -> Opti
         "Write a brief confirmation sentence, then output the JSON block exactly in this shape:\n"
         f"{example_block}\n"
         "</forced_tool_intent_instruction>"
+    )
+
+
+def _workspace_mode_allows_tool_intent_skill(
+    active_skill_meta: Optional[Dict[str, Any]],
+    user_message: str,
+) -> bool:
+    if not active_skill_meta:
+        return False
+    if str(active_skill_meta.get("output_format") or "").strip() != "tool_intents":
+        return False
+
+    skill_id = str(active_skill_meta.get("skill_id") or "").strip()
+    if skill_id in {
+        "engineering_integrations",
+        "engineering_overview",
+        "engineering_linear_sync",
+        "code_review",
+        "pr_triage",
+        "calendar_invite",
+    }:
+        return True
+
+    text = _clean_text(user_message).lower()
+    return bool(
+        any(term in text for term in _ENGINEERING_INTEGRATION_STATUS_TERMS)
+        or any(needle in text for needle, _provider in _ENGINEERING_PROVIDER_HINTS)
+        or "google workspace" in text
+        or "gmail" in text
+    )
+
+
+def _context_value_markers(context: Optional[Dict[str, Any]]) -> List[str]:
+    ctx = context or {}
+    values: List[str] = []
+    for key in (
+        "chat_mode",
+        "chatMode",
+        "thread",
+        "thread_type",
+        "threadType",
+        "mode_context",
+        "modeContext",
+        "surface_mode",
+        "surfaceMode",
+        "workspace_domain",
+        "workspaceDomain",
+    ):
+        raw = ctx.get(key)
+        if raw is not None:
+            values.append(str(raw))
+
+    metadata = ctx.get("metadata")
+    if isinstance(metadata, dict):
+        for key in ("chat_mode", "chatMode", "thread", "thread_type", "threadType", "mode_context", "modeContext"):
+            raw = metadata.get(key)
+            if raw is not None:
+                values.append(str(raw))
+    return values
+
+
+def _engineering_workspace_mode_requested(
+    context: Optional[Dict[str, Any]],
+    request: Optional[Request] = None,
+) -> bool:
+    markers = _context_value_markers(context)
+    if request is not None:
+        try:
+            for key in (
+                "chat_mode",
+                "chatMode",
+                "thread",
+                "thread_type",
+                "threadType",
+                "mode_context",
+                "modeContext",
+            ):
+                raw = request.query_params.get(key)
+                if raw is not None:
+                    markers.append(str(raw))
+        except Exception:
+            pass
+
+    normalized = {str(value or "").strip().lower() for value in markers if str(value or "").strip()}
+    return bool(normalized.intersection({"workspace", "month_workspace", "workspace_thread", "engineering_workspace"}))
+
+
+def _resolve_engineering_chat_mode_for_request(
+    user_message: str,
+    *,
+    context: Optional[Dict[str, Any]],
+    request: Optional[Request] = None,
+) -> str:
+    explicit_mode = str((context or {}).get("chat_mode") or (context or {}).get("chatMode") or "")
+    if _engineering_workspace_mode_requested(context, request):
+        explicit_mode = "workspace"
+    return resolve_engineering_chat_mode(user_message, explicit_mode=explicit_mode)
+
+
+def _build_workspace_tool_intent_bridge_instruction(
+    active_skill_meta: Optional[Dict[str, Any]],
+) -> str:
+    if not active_skill_meta or str(active_skill_meta.get("output_format") or "").strip() != "tool_intents":
+        return ""
+    return (
+        "\n\n<workspace_tool_intent_bridge_instruction>\n"
+        "IMPORTANT: This turn is running inside code-runtime, but Stimulir capability gateway tools still own live "
+        "integration/status data, ext-app cards, reconnect cards, and workspace widgets. "
+        "For the matched skill, emit the required JSON tool_intents block exactly as instructed. "
+        "Do NOT answer from stale runtime context, do NOT fabricate provider state, and do NOT create an HTML widget "
+        "instead of dispatching the capability. The chat runtime will execute the tool_intents and render the card.\n"
+        "</workspace_tool_intent_bridge_instruction>"
+    )
+
+
+def _build_workspace_forced_tool_intent_bridge_instruction() -> str:
+    return (
+        "\n\n<workspace_forced_tool_intent_bridge_instruction>\n"
+        "IMPORTANT: This workspace turn asks for live provider, integration, ticket, or PR state. "
+        "That data is owned by the Stimulir capability gateway even though this turn is running inside code-runtime. "
+        "Do NOT call bash, shell, read, grep, or repo/filesystem tools to inspect provider state. "
+        "Do NOT answer from stale runtime context or invent connection status. "
+        "Emit the forced JSON tool_intents block and let the gateway execute it/render cards.\n"
+        "</workspace_forced_tool_intent_bridge_instruction>"
     )
 
 
@@ -534,19 +691,30 @@ def _build_engineering_orchestrator_contract(
     )
     workspace_mode = str(chat_mode or "").strip().lower() == "workspace"
     lane_bias = "code-runtime" if workspace_mode or profile["workspace_coding"] else "direct capability lane"
+    if workspace_mode:
+        lane_rules = [
+            "- In Engineering workspace, the code-runtime lane is mandatory for every prompt, including integration/status/widget requests.",
+            "- For current status, integration state, backlog, PR/review, deploy, and workflow questions, emit Stimulir capability gateway tool_intents from inside code-runtime before the final answer.",
+            "- Use Agent OS + Pi for repo/file/process/programmatic execution and for supervising tool-intent dispatch, but do not bypass code-runtime with a direct skill lane.",
+            "- Do not answer live provider state from stale runtime context, generated HTML, or memory; gateway cards/ext-apps/widgets own that data.",
+        ]
+    else:
+        lane_rules = [
+            "- Use the direct capability lane for current status, integration state, backlog, PR/review, deploy, and workflow questions.",
+            "- Use the Agent OS runtime only for repo/codebase work: tracing files, debugging implementations, validating fixes, or producing diffs.",
+            "- If the answer depends on current engineering state, emit tool_intents before giving a final answer. Do not say 'let me check' without actually dispatching the capability.",
+            "- If a worker or long-running action is queued, say what was queued, why, and what result will come back later.",
+        ]
     return "\n".join(
         [
             "<engineering_orchestrator_contract>",
             "Operate as an engineering orchestrator, not a prose-only narrator.",
             "Lane rules:",
-            "- Use the direct capability lane for current status, integration state, backlog, PR/review, deploy, and workflow questions.",
-            "- Use code-runtime only for repo/codebase work: tracing files, debugging implementations, validating fixes, or producing diffs.",
-            "- If the answer depends on current engineering state, emit tool_intents before giving a final answer. Do not say 'let me check' without actually dispatching the capability.",
-            "- If a worker or long-running action is queued, say what was queued, why, and what result will come back later.",
+            *lane_rules,
             "Specialist roster:",
             "- Delivery Operator: deployment, PR, backlog, release, and status queries.",
             "- Integration Operator: GitHub, Linear, Notion, OAuth, sync, and webhook state.",
-            "- Repo Analyst: code-runtime repo reading, file tracing, debugging, and implementation work.",
+            "- Repo Analyst: Agent OS repo reading, file tracing, debugging, and implementation work.",
             (
                 "Current request profile: "
                 f"workspace_coding={str(profile['workspace_coding']).lower()}, "
@@ -788,12 +956,12 @@ async def _resolve_workspace_task_reference_context(
         return (
             "The operator referenced an external engineering task, but no matching synced Linear issue or "
             "local engineering task could be resolved from the current workspace data. Do not spend tool "
-            "iterations trying to browse remote task systems from inside Code Runtime. State that the remote "
+            "iterations trying to browse remote task systems from inside Agent OS. State that the remote "
             "task context is unavailable, then answer from the local repository evidence only."
         )
 
     lines: List[str] = [
-        "Stimulir shell resolved external engineering task context before Code Runtime execution.",
+        "Stimulir shell resolved external engineering task context before Agent OS execution.",
         "Use this as the authoritative remote-task context for the turn. Do not use TaskList/Todo tools as a substitute for Linear or GitHub issues.",
     ]
     if best_issue is not None and best_issue_score > 0:
@@ -847,11 +1015,12 @@ def _engineering_response_augmentation(
         parts.append(
             "<engagement_contract>\n"
             "Voice and engagement requirements:\n"
-            "- Operate as a coding/workspace agent inside the repo, not as a delivery-status summarizer.\n"
-            "- Lead with the concrete code path, root cause, implementation step, or verification result.\n"
+            "- Operate inside code-runtime as the Engineering workspace agent; do not bypass the runtime with direct skill answers.\n"
+            "- For repo/code/programmatic tasks, lead with the concrete code path, root cause, implementation step, or verification result.\n"
+            "- For live integration/status/widget tasks, emit the required capability gateway tool_intents and let Stimulir render the cards.\n"
             "- Cite files, symbols, commands, and observed behavior directly.\n"
             "- Use readable markdown sections when helpful, but optimize for precise technical clarity.\n"
-            "- Do not force business-stake framing, GitHub/Linear overview language, or executive-summary structure onto repo-analysis turns.\n"
+            "- Do not answer provider state from stale runtime context or generated substitute widgets.\n"
             "</engagement_contract>"
         )
     else:
@@ -1367,9 +1536,10 @@ async def engineering_chat(
         user_prompt=last_user_message,
         context=ctx,
     )
-    chat_mode = resolve_engineering_chat_mode(
+    chat_mode = _resolve_engineering_chat_mode_for_request(
         last_user_message,
-        explicit_mode=str(ctx.get("chat_mode") or ctx.get("chatMode") or ""),
+        context=ctx,
+        request=http_request,
     )
     workspace_mode = chat_mode == "workspace"
     coding_intent = infer_engineering_coding_intent(last_user_message) if workspace_mode else None
@@ -1669,9 +1839,10 @@ async def engineering_chat_stream(
         user_prompt=last_user_message,
         context=ctx,
     )
-    chat_mode = resolve_engineering_chat_mode(
+    chat_mode = _resolve_engineering_chat_mode_for_request(
         last_user_message,
-        explicit_mode=str(ctx.get("chat_mode") or ctx.get("chatMode") or ""),
+        context=ctx,
+        request=http_request,
     )
     workspace_mode = chat_mode == "workspace"
     coding_intent = infer_engineering_coding_intent(last_user_message) if workspace_mode else None
@@ -1722,12 +1893,17 @@ async def engineering_chat_stream(
                 }
                 logger.info("[skill] Force-activated via pinned intent: %s", _forced_skill_id)
 
-        if not workspace_mode:
-            if not _skill_block:
-                _skill_block, _active_skill_meta = await match_and_format_skill(
-                    user_message=last_user_message,
-                    domain="engineering_ops",
-                )
+        if not _skill_block:
+            _matched_skill_block, _matched_skill_meta = await match_and_format_skill(
+                user_message=last_user_message,
+                domain="engineering_ops",
+            )
+            if _matched_skill_block and (
+                not workspace_mode
+                or _workspace_mode_allows_tool_intent_skill(_matched_skill_meta, last_user_message)
+            ):
+                _skill_block = _matched_skill_block
+                _active_skill_meta = _matched_skill_meta
         if not _skill_block:
             _skill_block, _active_skill_meta = restore_skill_from_context(
                 request.context,
@@ -1763,8 +1939,10 @@ async def engineering_chat_stream(
                         "- Show a clean draft preview in prose or markdown only if useful, then emit the tool_intents JSON block.\n"
                         "- Use minimal send args for normal follow-up emails: `to_email`, optional `cc`/`bcc`, `subject`, `body`, optional `template_id`, optional `sender_identity`.\n"
                         "- Do NOT serialize large raw artifact payloads into the tool_intents block unless a grid XLSX attachment explicitly requires it.\n"
-                        "</send_via_email_tool_intent_instruction>"
-                    )
+                    "</send_via_email_tool_intent_instruction>"
+                )
+                if workspace_mode:
+                    assembled_system += _build_workspace_tool_intent_bridge_instruction(_active_skill_meta)
             if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "inline_widget":
                 assembled_system += (
                     "\n\n<matched_skill_inline_widget_instruction>\n"
@@ -1809,23 +1987,39 @@ async def engineering_chat_stream(
                 await db.commit()
             except Exception as _rec_exc:
                 logger.debug("Skill execution recording failed: %s", _rec_exc)
-        elif not workspace_mode:
-            _forced_instruction = _build_forced_engineering_tool_intent_instruction(last_user_message)
-            if _forced_instruction:
-                assembled_system += _forced_instruction
+        _forced_instruction = _build_forced_engineering_tool_intent_instruction(last_user_message)
+        if _forced_instruction and (workspace_mode or not _skill_block):
+            assembled_system += _forced_instruction
+            if workspace_mode:
+                assembled_system += _build_workspace_forced_tool_intent_bridge_instruction()
     except Exception as _skill_exc:
         logger.debug("Skill matching failed: %s", _skill_exc)
 
     if workspace_mode:
+        _workspace_tool_intent_skill = bool(
+            _active_skill_meta
+            and str(_active_skill_meta.get("output_format") or "").strip() == "tool_intents"
+        )
+        _forced_workspace_tool_intent = bool(
+            _build_forced_engineering_tool_intent_instruction(last_user_message)
+        )
+        _workspace_extra_rules = (
+            (
+                "A Stimulir capability-gateway skill matched this request; emit the required tool_intents and let the gateway render cards/widgets.",
+                "Do not use bash/shell/repo tools for live provider state, do not answer from stale runtime context, and do not create substitute HTML widgets.",
+            )
+            if _workspace_tool_intent_skill or _forced_workspace_tool_intent
+            else (
+                "Treat this as a repository, filesystem, debugging, or implementation request; do NOT answer as an engineering overview bot.",
+                "Do not pivot to GitHub/Linear ops summaries unless the user explicitly asks for them.",
+            )
+        )
         assembled_system = (
             f"{assembled_system}\n\n"
             + build_workspace_runtime_identity_block(
                 context=_stream_context,
                 task_descriptor="engineering repo/code task",
-                extra_rules=(
-                    "Treat this as a repository, filesystem, debugging, or implementation request; do NOT answer as an engineering overview bot.",
-                    "Do not pivot to GitHub/Linear ops summaries unless the user explicitly asks for them.",
-                ),
+                extra_rules=_workspace_extra_rules,
             )
         )
         _stream_context["chat_mode"] = "workspace"
@@ -2022,9 +2216,9 @@ async def _engineering_chat_stream_impl(
 
     user_messages = [m for m in request.messages if m.role == "user"]
     last_user_message = user_messages[-1].content if user_messages else ""
-    chat_mode = resolve_engineering_chat_mode(
+    chat_mode = _resolve_engineering_chat_mode_for_request(
         last_user_message,
-        explicit_mode=str(ctx.get("chat_mode") or ctx.get("chatMode") or ""),
+        context=ctx,
     )
     workspace_mode = chat_mode == "workspace"
     coding_intent = infer_engineering_coding_intent(last_user_message) if workspace_mode else None
@@ -2048,15 +2242,20 @@ async def _engineering_chat_stream_impl(
     )
 
     # ── Skill matching and injection ──────────────────────────────────
+    _active_skill_meta: Optional[Dict[str, Any]] = None
     try:
         from app.services.skill_loader import match_and_format_skill, restore_skill_from_context
         _skill_block = None
-        _active_skill_meta = None
-        if not workspace_mode:
-            _skill_block, _active_skill_meta = await match_and_format_skill(
-                user_message=last_user_message,
-                domain="engineering_ops",
-            )
+        _matched_skill_block, _matched_skill_meta = await match_and_format_skill(
+            user_message=last_user_message,
+            domain="engineering_ops",
+        )
+        if _matched_skill_block and (
+            not workspace_mode
+            or _workspace_mode_allows_tool_intent_skill(_matched_skill_meta, last_user_message)
+        ):
+            _skill_block = _matched_skill_block
+            _active_skill_meta = _matched_skill_meta
         if not _skill_block:
             _skill_block, _active_skill_meta = restore_skill_from_context(
                 request.context,
@@ -2084,6 +2283,8 @@ async def _engineering_chat_stream_impl(
                     "Do not claim the tool was used unless you actually output the tool_intents block.\n"
                     "</matched_skill_tool_intent_instruction>"
                 )
+                if workspace_mode:
+                    assembled_system += _build_workspace_tool_intent_bridge_instruction(_active_skill_meta)
             if _active_skill_meta and str(_active_skill_meta.get("output_format") or "").strip() == "inline_widget":
                 assembled_system += (
                     "\n\n<matched_skill_inline_widget_instruction>\n"
@@ -2096,23 +2297,39 @@ async def _engineering_chat_stream_impl(
             logger.info("[skill] Matched: %s for message: %s",
                         _active_skill_meta.get("skill_id") if _active_skill_meta else "?",
                         last_user_message[:60])
-        elif not workspace_mode:
-            _forced_instruction = _build_forced_engineering_tool_intent_instruction(last_user_message)
-            if _forced_instruction:
-                assembled_system += _forced_instruction
+        _forced_instruction = _build_forced_engineering_tool_intent_instruction(last_user_message)
+        if _forced_instruction and (workspace_mode or not _skill_block):
+            assembled_system += _forced_instruction
+            if workspace_mode:
+                assembled_system += _build_workspace_forced_tool_intent_bridge_instruction()
     except Exception as _skill_exc:
         logger.debug("Skill matching failed: %s", _skill_exc)
 
     if workspace_mode:
+        _workspace_tool_intent_skill = bool(
+            _active_skill_meta
+            and str(_active_skill_meta.get("output_format") or "").strip() == "tool_intents"
+        )
+        _forced_workspace_tool_intent = bool(
+            _build_forced_engineering_tool_intent_instruction(last_user_message)
+        )
+        _workspace_extra_rules = (
+            (
+                "A Stimulir capability-gateway skill matched this request; emit the required tool_intents and let the gateway render cards/widgets.",
+                "Do not use bash/shell/repo tools for live provider state, do not answer from stale runtime context, and do not create substitute HTML widgets.",
+            )
+            if _workspace_tool_intent_skill or _forced_workspace_tool_intent
+            else (
+                "Treat this as a repository, filesystem, debugging, or implementation request; do NOT answer as an engineering overview bot.",
+                "Do not pivot to GitHub/Linear ops summaries unless the user explicitly asks for them.",
+            )
+        )
         assembled_system = (
             f"{assembled_system}\n\n"
             + build_workspace_runtime_identity_block(
                 context=ctx,
                 task_descriptor="engineering repo/code task",
-                extra_rules=(
-                    "Treat this as a repository, filesystem, debugging, or implementation request; do NOT answer as an engineering overview bot.",
-                    "Do not pivot to GitHub/Linear ops summaries unless the user explicitly asks for them.",
-                ),
+                extra_rules=_workspace_extra_rules,
             )
         )
 
@@ -2135,7 +2352,7 @@ async def _engineering_chat_stream_impl(
         trace = await trace_cm.__aenter__()
         trace.set_model(
             getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5"),
-            "code-runtime/opencode",
+            DEFAULT_PROVIDER,
         )
         trace.set_title("EngineeringOps Chat")
         if trace.chat is not None:
@@ -2212,9 +2429,10 @@ async def engineering_chat_prompt_debug(
         user_prompt=last_user_message,
         context=augmented,
     )
-    chat_mode = resolve_engineering_chat_mode(
+    chat_mode = _resolve_engineering_chat_mode_for_request(
         last_user_message,
-        explicit_mode=str(augmented.get("chat_mode") or augmented.get("chatMode") or ""),
+        context=augmented,
+        request=http_request,
     )
     coding_intent = infer_engineering_coding_intent(last_user_message) if chat_mode == "workspace" else None
     augmented["chat_mode"] = chat_mode

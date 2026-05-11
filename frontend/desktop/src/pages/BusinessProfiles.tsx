@@ -67,7 +67,7 @@ interface BrowserContextRequestItem {
   reauth_message?: string | null;
 }
 
-type EditorTab = 'general' | 'vendors' | 'workflows' | 'memory' | 'team' | 'integrations';
+type EditorTab = 'general' | 'vendors' | 'workflows' | 'memory' | 'team' | 'integrations' | 'api-keys';
 type LegacyEditorTab = EditorTab | 'patterns';
 type ProfileViewTab = 'overview' | 'adaptive-memory' | 'billing';
 

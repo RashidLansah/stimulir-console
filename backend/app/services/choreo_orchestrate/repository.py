@@ -17,6 +17,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import ValidationError
 
 from app.models.choreo_orchestrate import ChoreoHandoffRow, ChoreoPlanRow
 from app.services.choreo_orchestrate.handoff import (
@@ -63,6 +64,32 @@ def _row_to_handoff(row: ChoreoHandoffRow, *, session_id: str) -> Handoff:
         started_at=row.started_at,
         finished_at=row.finished_at,
     )
+
+
+def _task_status_from_handoff(
+    handoff: Handoff,
+    *,
+    max_attempts: int | None = None,
+) -> TaskRunStatus:
+    """Map a persisted handoff to the plan state row.
+
+    If the handoff is retryable and attempts remain, the task is still
+    pending from the plan's perspective. Otherwise the worker outcome becomes
+    the task's terminal state.
+    """
+    if (
+        max_attempts is not None
+        and handoff.is_retryable_failure
+        and handoff.attempt < max_attempts
+    ):
+        return TaskRunStatus.PENDING
+    return {
+        HandoffStatus.SUCCESS: TaskRunStatus.SUCCESS,
+        HandoffStatus.PARTIAL: TaskRunStatus.PARTIAL,
+        HandoffStatus.BLOCKED: TaskRunStatus.BLOCKED,
+        HandoffStatus.ERROR: TaskRunStatus.ERROR,
+        HandoffStatus.FAILURE: TaskRunStatus.ERROR,
+    }[handoff.status]
 
 
 class ChoreoOrchestrateRepository:
@@ -156,6 +183,36 @@ class ChoreoOrchestrateRepository:
         plan_row = result.scalar_one()
         plan_row.state_json = {name: s.value for name, s in statuses.items()}
 
+    async def checkpoint_handoff_state(
+        self,
+        db: AsyncSession,
+        plan_id: UUID,
+        handoff: Handoff,
+    ) -> None:
+        """Advance state_json for a single persisted handoff.
+
+        This gives restore/list views a durable checkpoint before the whole
+        plan reaches final quiescence. The authoritative audit record remains
+        the handoff row; this state is a compact per-task summary.
+        """
+        result = await db.execute(
+            select(ChoreoPlanRow).where(ChoreoPlanRow.id == plan_id)
+        )
+        plan_row = result.scalar_one()
+        max_attempts: int | None = None
+        try:
+            plan = Plan.model_validate(plan_row.plan_json)
+            max_attempts = plan.task(handoff.target).max_attempts
+        except (KeyError, TypeError, ValueError, ValidationError):
+            max_attempts = None
+
+        state = dict(plan_row.state_json or {})
+        state[handoff.target] = _task_status_from_handoff(
+            handoff,
+            max_attempts=max_attempts,
+        ).value
+        plan_row.state_json = state
+
     async def set_andon(
         self,
         db: AsyncSession,
@@ -168,6 +225,34 @@ class ChoreoOrchestrateRepository:
         )
         plan_row = result.scalar_one()
         plan_row.andon = andon
+
+    async def purge_plan(
+        self,
+        db: AsyncSession,
+        plan_id: UUID,
+    ) -> None:
+        """Delete a plan and its handoffs.
+
+        The handoff foreign key uses ON DELETE CASCADE; this method is the
+        UI cleanup path for dead/failed Choreo runs after callers have already
+        performed tenant scoping and raised Andon as a stop signal.
+        """
+        result = await db.execute(
+            select(ChoreoPlanRow).where(ChoreoPlanRow.id == plan_id)
+        )
+        plan_row = result.scalar_one()
+        await db.delete(plan_row)
+
+    async def is_andon_raised(
+        self,
+        db: AsyncSession,
+        plan_id: UUID,
+    ) -> bool:
+        """Return whether the plan's andon flag is raised."""
+        result = await db.execute(
+            select(ChoreoPlanRow.andon).where(ChoreoPlanRow.id == plan_id)
+        )
+        return bool(result.scalar_one())
 
     async def load_plan(
         self,

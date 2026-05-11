@@ -13,6 +13,7 @@ Covers:
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -65,7 +66,8 @@ class FakeStepContext:
         # Match the SDK: accept sync, async, or lambda-returning-coroutine
         result = fn()
         if hasattr(result, "__await__"):
-            return await result
+            result = await result
+        json.dumps(result)
         return result
 
 
@@ -107,6 +109,8 @@ async def test_handler_drives_load_run_persist_steps_in_order():
         spawner_factory=lambda _ctx, _plan: spawner,
         sink_factory=lambda _ctx, _pid: (lambda h: _noop_async()),
         plan_loader=loader,
+        handoff_loader=_empty_handoffs,
+        andon_checker=_no_andon,
         state_persister=persister,
     )
 
@@ -129,9 +133,174 @@ async def test_handler_drives_load_run_persist_steps_in_order():
     }
 
 
+@pytest.mark.asyncio
+async def test_handler_hydrates_persisted_handoffs_before_running_plan():
+    plan_id = uuid4()
+    plan = Plan(
+        session_id="chat-99",
+        root_slug="finance-model",
+        goal="build and verify workbook",
+        tasks=[
+            Task(
+                name="build-workbook",
+                type=TaskType.WORKER,
+                scoped_goal="compile workbook",
+            ),
+            Task(
+                name="verify-workbook",
+                type=TaskType.VERIFIER,
+                scoped_goal="verify workbook",
+                verifies="build-workbook",
+            ),
+        ],
+    )
+    build_handoff = Handoff(
+        session_id="chat-99",
+        target="build-workbook",
+        attempt=1,
+        status=HandoffStatus.SUCCESS,
+        summary="workbook compiled",
+    )
+    captured_persist: dict[str, Any] = {}
+    captured_sink: list[Handoff] = []
+
+    async def loader(p_id):
+        assert p_id == plan_id
+        return plan
+
+    async def handoff_loader(p_id):
+        assert p_id == plan_id
+        return [build_handoff]
+
+    async def persister(p_id, statuses):
+        captured_persist["plan_id"] = p_id
+        captured_persist["statuses"] = statuses
+
+    async def build_should_not_run(task, attempt):
+        raise AssertionError("checkpointed build task was respawned")
+
+    async def verify_handler(task, attempt):
+        return Handoff(
+            session_id="chat-99",
+            target=task.name,
+            attempt=attempt,
+            status=HandoffStatus.SUCCESS,
+        )
+
+    async def sink(handoff):
+        captured_sink.append(handoff)
+
+    spawner = FakeSpawner(
+        handlers={
+            "build-workbook": build_should_not_run,
+            "verify-workbook": verify_handler,
+        }
+    )
+    handler = make_orchestrate_handler(
+        spawner_factory=lambda _ctx, _plan: spawner,
+        sink_factory=lambda _ctx, _pid: sink,
+        plan_loader=loader,
+        handoff_loader=handoff_loader,
+        andon_checker=_no_andon,
+        state_persister=persister,
+    )
+
+    result = await handler(FakeEventContext({"plan_id": str(plan_id)}), FakeStepContext())
+
+    assert result["statuses"] == {
+        "build-workbook": "success",
+        "verify-workbook": "success",
+    }
+    assert result["handoff_count"] == 2
+    assert spawner.spawn_log == [("verify-workbook", 1)]
+    assert [handoff.target for handoff in captured_sink] == ["verify-workbook"]
+    assert captured_persist["plan_id"] == plan_id
+    assert captured_persist["statuses"] == {
+        "build-workbook": TaskRunStatus.SUCCESS,
+        "verify-workbook": TaskRunStatus.SUCCESS,
+    }
+
+
+@pytest.mark.asyncio
+async def test_handler_respects_andon_before_spawning_new_tasks():
+    plan_id = uuid4()
+    plan = Plan(
+        session_id="chat-99",
+        root_slug="finance-model",
+        goal="build and verify workbook",
+        tasks=[
+            Task(
+                name="build-workbook",
+                type=TaskType.WORKER,
+                scoped_goal="compile workbook",
+            ),
+            Task(
+                name="verify-workbook",
+                type=TaskType.VERIFIER,
+                scoped_goal="verify workbook",
+                verifies="build-workbook",
+            ),
+        ],
+    )
+    captured_persist: dict[str, Any] = {}
+
+    async def loader(p_id):
+        assert p_id == plan_id
+        return plan
+
+    async def persister(p_id, statuses):
+        captured_persist["plan_id"] = p_id
+        captured_persist["statuses"] = statuses
+
+    async def andon_checker(p_id):
+        assert p_id == plan_id
+        return True
+
+    async def should_not_run(task, attempt):
+        raise AssertionError("andon should prevent task spawn")
+
+    spawner = FakeSpawner(
+        handlers={
+            "build-workbook": should_not_run,
+            "verify-workbook": should_not_run,
+        }
+    )
+    handler = make_orchestrate_handler(
+        spawner_factory=lambda _ctx, _plan: spawner,
+        sink_factory=lambda _ctx, _pid: _noop_async,
+        plan_loader=loader,
+        handoff_loader=_empty_handoffs,
+        andon_checker=andon_checker,
+        state_persister=persister,
+    )
+
+    result = await handler(FakeEventContext({"plan_id": str(plan_id)}), FakeStepContext())
+
+    assert result["all_succeeded"] is False
+    assert result["statuses"] == {
+        "build-workbook": "blocked",
+        "verify-workbook": "blocked",
+    }
+    assert result["handoff_count"] == 0
+    assert spawner.spawn_log == []
+    assert captured_persist["plan_id"] == plan_id
+    assert captured_persist["statuses"] == {
+        "build-workbook": TaskRunStatus.BLOCKED,
+        "verify-workbook": TaskRunStatus.BLOCKED,
+    }
+
+
 async def _noop_async(_handoff=None):
     """Stand-in sink that swallows every handoff."""
     return None
+
+
+async def _empty_handoffs(_plan_id):
+    return []
+
+
+async def _no_andon(_plan_id):
+    return False
 
 
 @pytest.mark.asyncio
@@ -178,6 +347,8 @@ async def test_handler_returns_partial_on_blocked_subtree():
         spawner_factory=lambda _ctx, _plan: spawner,
         sink_factory=lambda _ctx, _pid: _noop_async,
         plan_loader=loader,
+        handoff_loader=_empty_handoffs,
+        andon_checker=_no_andon,
         state_persister=persister,
     )
     ctx = FakeEventContext({"plan_id": str(uuid4())})
@@ -212,6 +383,8 @@ async def test_handler_accepts_dict_style_event_context():
         spawner_factory=lambda _ctx, _plan: FakeSpawner(handlers={"contract-review": ok}),
         sink_factory=lambda _ctx, _pid: _noop_async,
         plan_loader=loader,
+        handoff_loader=_empty_handoffs,
+        andon_checker=_no_andon,
         state_persister=persister,
     )
 

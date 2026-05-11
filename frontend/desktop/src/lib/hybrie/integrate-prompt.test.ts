@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { applyIntegrateHybriePromptOverride, INTEGRATE_HYBRIE_PROMPT_KEY } from './integrate-prompt';
+import {
+  applyIntegrateHybriePromptOverride,
+  INTEGRATE_HYBRIE_PROMPT_KEY,
+  INTEGRATE_HYBRIE_PROMPT_TEXT,
+} from './integrate-prompt';
 import type { OpsEmptyStatePrompt } from '@/lib/api/ops-bootstrap';
 
 const sample: OpsEmptyStatePrompt[] = [
@@ -43,5 +47,10 @@ describe('applyIntegrateHybriePromptOverride', () => {
     ];
     const out = applyIntegrateHybriePromptOverride(already, 'engineering');
     expect(out.filter((chip) => chip.key === INTEGRATE_HYBRIE_PROMPT_KEY)).toHaveLength(1);
+  });
+
+  it('keeps license issuance manual instead of linking to the wizard', () => {
+    expect(INTEGRATE_HYBRIE_PROMPT_TEXT).toContain('operator-ready manual license request');
+    expect(INTEGRATE_HYBRIE_PROMPT_TEXT).not.toContain('/ops/engineering/licenses/new');
   });
 });

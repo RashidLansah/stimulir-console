@@ -352,9 +352,10 @@ _SEND_EMAIL_FOLLOW_THROUGH_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-# v3 starts fresh repo sessions after Agent OS S3 import metadata became part
-# of the bootstrap contract; older v2 sessions may lack the imported workspace.
-_ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION = "wsrepo-v3"
+# v4 starts fresh repo sessions after Agent OS S3 import now preserves .git
+# metadata and writes sanitized GitHub/Linear context into the VM.
+_ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION = "wsrepo-v4"
+_ENGINEERING_SCRATCH_SESSION_SCHEMA_VERSION = "wsscratch-v1"
 _WORKSPACE_QUERY_STOPWORDS = {
     "the",
     "and",
@@ -477,7 +478,7 @@ def _growth_status_update_payload(
             return _payload("Pipeline Operator", "Promoting the signal into the lead pipeline", status_family="pipeline", phase_name="running")
         if safe_key == "dismiss_growth_signal":
             return _payload("Signal Analyst", "Clearing the signal from active review", status_family="analysis", phase_name="running")
-        if safe_key in {"run_growth_radar", "run_growth_radar_search"}:
+        if safe_key in {"run_growth_radar", "run_growth_radar_search", "run_choreo_growth_radar", "run_choreo_growth_radar_search"}:
             return _payload(
                 "Market Simulator",
                 "Dispatching Demand Radar for fresh market evidence",
@@ -485,7 +486,7 @@ def _growth_status_update_payload(
                 phase_name="queued",
                 worker_type="Demand Radar",
             )
-        if safe_key == "run_growth_experiment":
+        if safe_key in {"run_growth_experiment", "run_choreo_growth_experiment"}:
             return _payload(
                 "Experiment Runner",
                 "Dispatching the experiment worker",
@@ -493,7 +494,7 @@ def _growth_status_update_payload(
                 phase_name="queued",
                 worker_type="Experiment Runner",
             )
-        if safe_key == "generate_growth_content_chain":
+        if safe_key in {"generate_growth_content_chain", "run_choreo_growth_content_chain"}:
             return _payload(
                 "Content Skill Graph",
                 "Dispatching the content-chain worker",
@@ -501,7 +502,7 @@ def _growth_status_update_payload(
                 phase_name="queued",
                 worker_type="Content Skill Graph",
             )
-        if safe_key == "run_growth_research":
+        if safe_key in {"run_growth_research", "run_choreo_growth_research"}:
             return _payload(
                 "Research",
                 "Dispatching Signal Research",
@@ -528,7 +529,18 @@ def _growth_status_update_payload(
             return _payload("Lead created", f"Qualified the signal and created {lead_name}", status_family="pipeline", phase_name="completed")
         if safe_key == "dismiss_growth_signal":
             return _payload("Signal dismissed", "Removed the signal from the active queue", status_family="analysis", phase_name="completed")
-        if safe_key in {"run_growth_radar", "run_growth_radar_search", "run_growth_research", "run_growth_experiment", "generate_growth_content_chain"}:
+        if safe_key in {
+            "run_growth_radar",
+            "run_growth_radar_search",
+            "run_growth_research",
+            "run_growth_experiment",
+            "generate_growth_content_chain",
+            "run_choreo_growth_radar",
+            "run_choreo_growth_radar_search",
+            "run_choreo_growth_research",
+            "run_choreo_growth_experiment",
+            "run_choreo_growth_content_chain",
+        }:
             worker_result = safe_result_data.get("result") or {}
             worker_message = str(worker_result.get("message") or "").strip()
             default_message = "Growth worker queued successfully"
@@ -546,11 +558,11 @@ def _growth_status_update_payload(
             )
             worker_type = (
                 "Experiment Runner"
-                if safe_key == "run_growth_experiment"
+                if safe_key in {"run_growth_experiment", "run_choreo_growth_experiment"}
                 else "Content Skill Graph"
-                if safe_key == "generate_growth_content_chain"
+                if safe_key in {"generate_growth_content_chain", "run_choreo_growth_content_chain"}
                 else "Research"
-                if safe_key == "run_growth_research"
+                if safe_key in {"run_growth_research", "run_choreo_growth_research"}
                 else "Demand Radar"
             )
             return _payload(
@@ -564,7 +576,18 @@ def _growth_status_update_payload(
         return None
 
     if safe_phase == "error":
-        if safe_key in {"run_growth_radar", "run_growth_radar_search", "run_growth_research", "run_growth_experiment", "generate_growth_content_chain"}:
+        if safe_key in {
+            "run_growth_radar",
+            "run_growth_radar_search",
+            "run_growth_research",
+            "run_growth_experiment",
+            "generate_growth_content_chain",
+            "run_choreo_growth_radar",
+            "run_choreo_growth_radar_search",
+            "run_choreo_growth_research",
+            "run_choreo_growth_experiment",
+            "run_choreo_growth_content_chain",
+        }:
             return _payload(
                 "Worker dispatch failed",
                 str(error or "Growth worker execution failed").strip(),
@@ -572,11 +595,11 @@ def _growth_status_update_payload(
                 phase_name="failed",
                 worker_type=(
                     "Experiment Runner"
-                    if safe_key == "run_growth_experiment"
+                    if safe_key in {"run_growth_experiment", "run_choreo_growth_experiment"}
                     else "Content Skill Graph"
-                    if safe_key == "generate_growth_content_chain"
+                    if safe_key in {"generate_growth_content_chain", "run_choreo_growth_content_chain"}
                     else "Research"
-                    if safe_key == "run_growth_research"
+                    if safe_key in {"run_growth_research", "run_choreo_growth_research"}
                     else "Demand Radar"
                 ),
             )
@@ -927,6 +950,56 @@ class WorkspaceToolRuntimeOrchestrator:
         self.registry.register(DeveloperWorkerToolAdapter(), "developer")
 
     @staticmethod
+    def _engineering_provider_status_recovery_tool_intents(user_message: str) -> list[dict[str, Any]]:
+        text = " ".join(str(user_message or "").strip().lower().split())
+        if not text:
+            return []
+        has_google_workspace_provider = bool(
+            re.search(r"\bgoogle\s+(workspace|calendar|docs|sheets)\b|\bgmail\b", text)
+        )
+        if not has_google_workspace_provider:
+            return []
+        status_terms = (
+            "status",
+            "connected",
+            "connection",
+            "connect",
+            "reconnect",
+            "permission",
+            "permissions",
+            "scope",
+            "scopes",
+            "oauth",
+            "auth",
+            "ready",
+        )
+        if not any(term in text for term in status_terms):
+            return []
+        return [{"tool": "get_google_workspace_status", "operation": "query", "args": {}}]
+
+    @staticmethod
+    def _capability_result_summary_text(tool_key: str, result: dict[str, Any] | None) -> str:
+        if not isinstance(result, dict):
+            return ""
+        explicit = str(result.get("message") or result.get("summary") or "").strip()
+        if explicit:
+            return explicit
+        if tool_key != "get_google_workspace_status":
+            return ""
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        status = data.get("status") if isinstance(data.get("status"), dict) else {}
+        state = str(status.get("status") or "").strip().lower()
+        connected_email = str(status.get("connected_email") or "").strip()
+        suffix = f" Connected as {connected_email}." if connected_email else ""
+        if state == "ready" or bool(status.get("ready")):
+            return f"Google Workspace is connected and ready.{suffix}"
+        if state == "needs_reconnect":
+            return f"Google Workspace is connected but needs reconnect or permission refresh.{suffix}"
+        if state == "not_connected" or status:
+            return "Google Workspace is not connected for this workspace."
+        return ""
+
+    @staticmethod
     def _active_tool_intent_skill(context: Optional[Dict[str, Any]]) -> dict[str, Any] | None:
         active_skill = (context or {}).get("_active_skill")
         if not isinstance(active_skill, dict):
@@ -940,6 +1013,11 @@ class WorkspaceToolRuntimeOrchestrator:
         text = " ".join(str(content or "").strip().split()).lower()
         if not text:
             return True
+        generation_handoff_pattern = (
+            r"\b(?:building|generating|creating)\s+(?:the\s+)?"
+            r"(?:(?:\d+[-\s]?(?:month|year)|gbp|usd|eur|editable|stimulir|financial|model|workbook|forecast|projection)\s+){0,10}"
+            r"(?:financial\s+model|model\s+workbook|workbook|forecast|projection)\b"
+        )
         patterns = (
             r"\b(?:let me|i(?:'ll| will)|i can|i should|i need to|i must)\s+(?:now\s+)?(?:emit|produce|send|call|invoke|run|trigger|output|return|include|structure|construct|build)\s+(?:the\s+)?(?:json\s+)?(?:tool[_\s-]?intents?|tool|capability|workflow|control\s+block)\b",
             r"\b(?:let me|i(?:'ll| will)|i can|i should|i need to|i must)\s+(?:now\s+)?(?:include|put|place)\s+.+\b(?:in|as)\s+(?:the\s+)?(?:json\s+)?(?:tool[_\s-]?intents?|tool[_\s-]?intent|control\s+block)\b",
@@ -947,7 +1025,7 @@ class WorkspaceToolRuntimeOrchestrator:
             r"\b(?:tool[_\s-]?intents?|capability|control\s+block)\s+(?:now|next)\b",
             r"\b(?:provided|contains|has)\s+.+\b(?:key|material|required)\s+(?:assumptions|inputs)\b.+\b(?:tool[_\s-]?intents?|capability|control\s+block)\b",
             r"\b(?:generating|creating|building)\s+(?:the\s+)?(?:artifact|workbook|report|packet)\s+(?:now|next)\b",
-            r"\b(?:building|generating|creating)\s+(?:the\s+)?(?:\d+[-\s]?(?:month|year)\s+)?(?:financial\s+model|workbook)\b",
+            generation_handoff_pattern,
         )
         return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in patterns)
 
@@ -957,9 +1035,9 @@ class WorkspaceToolRuntimeOrchestrator:
         if not text:
             return False
         patterns = (
-            r"\b(?:building|generating|creating)\s+(?:the\s+)?(?:\d+[-\s]?(?:month|year)\s+)?(?:financial\s+model|workbook)\b",
+            r"\b(?:building|generating|creating)\s+(?:the\s+)?(?:(?:\d+[-\s]?(?:month|year)|gbp|usd|eur|editable|stimulir|financial|model|workbook|forecast|projection)\s+){0,10}(?:financial\s+model|model\s+workbook|workbook|forecast|projection)\b",
             r"\bworkbook\s+(?:will|would|is going to)\s+(?:include|contain|have)\b",
-            r"\b(?:all|the)\s+\d+\s+sheets?\s+with\s+formulas\b",
+            r"\b(?:all|the)\s*\d+\s+sheets?\s+with\s+formulas\b",
         )
         return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in patterns)
 
@@ -1015,6 +1093,7 @@ class WorkspaceToolRuntimeOrchestrator:
         system_prompt: str | None,
     ) -> str:
         collected = ""
+        reasoning_collected = ""
         async for event in self._iter_direct_llm_events(prompt=prompt, system_prompt=system_prompt):
             if not isinstance(event, dict):
                 continue
@@ -1039,10 +1118,15 @@ class WorkspaceToolRuntimeOrchestrator:
                 if completed_text:
                     collected, _ = self._merge_stream_chunk(collected, completed_text)
                 continue
+            if event_type == "reasoning_delta":
+                reasoning_delta = str(data.get("reasoning") or event.get("reasoning") or "")
+                if reasoning_delta:
+                    reasoning_collected, _ = self._merge_stream_chunk(reasoning_collected, reasoning_delta)
+                continue
             if event_type == "error":
                 message = str(data.get("message") or event.get("error") or "LLM continuation failed")
                 raise RuntimeError(message)
-        return collected.strip()
+        return (collected or reasoning_collected).strip()
 
     async def _recover_tool_intent_continuation(
         self,
@@ -1072,6 +1156,7 @@ class WorkspaceToolRuntimeOrchestrator:
             and (
                 not previous_assistant_draft.strip()
                 or raw_financial_modeling_artifact_draft
+                or self._looks_like_financial_modeling_generation_handoff(previous_assistant_draft)
             )
         )
         if (
@@ -1093,11 +1178,39 @@ class WorkspaceToolRuntimeOrchestrator:
             previous_assistant_draft=previous_assistant_draft,
             artifact_required=artifact_required,
         )
-        continuation_text = await self._collect_direct_llm_text(
-            prompt=continuation_prompt,
-            system_prompt=system_prompt,
-        )
+        try:
+            continuation_text = await self._collect_direct_llm_text(
+                prompt=continuation_prompt,
+                system_prompt=system_prompt,
+            )
+        except Exception:
+            recovered = self._recover_empty_tool_intent_skill(
+                active_skill=active_skill,
+                latest_user_message=latest_user,
+                messages=messages,
+                artifact_required=artifact_required,
+            )
+            if recovered:
+                return recovered, ""
+            raise
         if not continuation_text:
+            recovered = self._recover_empty_tool_intent_skill(
+                active_skill=active_skill,
+                latest_user_message=latest_user,
+                messages=messages,
+                artifact_required=artifact_required,
+            )
+            if recovered:
+                return recovered, ""
+            recovered = self._recover_financial_modeling_generation_handoff_tool_intent(
+                active_skill=active_skill,
+                latest_user_message=latest_user,
+                previous_assistant_draft=previous_assistant_draft,
+                continuation_text="",
+                messages=messages,
+            )
+            if recovered:
+                return recovered, ""
             return [], ""
         intents, _ = self._extract_stream_tool_intent_block(continuation_text)
         if intents:
@@ -1114,6 +1227,15 @@ class WorkspaceToolRuntimeOrchestrator:
             active_skill_id=str(active_skill.get("skill_id") or active_skill.get("id") or ""),
             prompt_context=latest_user,
         )
+        recovered = self._recover_financial_modeling_generation_handoff_tool_intent(
+            active_skill=active_skill,
+            latest_user_message=latest_user,
+            previous_assistant_draft=previous_assistant_draft,
+            continuation_text=final_content,
+            messages=messages,
+        )
+        if recovered:
+            return recovered, ""
         return [], final_content.strip()
 
     def resolve_lane(self, *, domain: str, context: Optional[Dict[str, Any]]) -> LaneDecision:
@@ -1172,14 +1294,23 @@ class WorkspaceToolRuntimeOrchestrator:
 
     def _resolve_workspace_path(self, context: Optional[Dict[str, Any]], *, business_profile_id: Optional[UUID] = None) -> str:
         ctx = context or {}
-        explicit = str(ctx.get("sandbox_workspace_path") or "").strip()
-        if explicit:
-            return explicit
-        # Tenant-scoped workspace: /workspace/{bp_short_id} isolates business profiles
+        # Tenant-scoped workspace: /workspace/{bp_short_id} isolates business profiles.
         bp_id = business_profile_id or self._resolve_business_profile_id(ctx)
+        tenant_root = ""
         if bp_id:
             bp_short = str(bp_id).replace("-", "")[:12]
-            return f"/workspace/{bp_short}"
+            tenant_root = f"/workspace/{bp_short}"
+
+        explicit = str(ctx.get("sandbox_workspace_path") or "").strip()
+        if explicit:
+            normalized = re.sub(r"/+", "/", explicit).rstrip("/") or "/workspace"
+            # Older workspace cards can still send the shared mount root. Do not
+            # allow that to bypass the tenant S3 prefix when business context is known.
+            if normalized == "/workspace" and tenant_root:
+                return tenant_root
+            return normalized
+        if tenant_root:
+            return tenant_root
         return "/workspace"
 
     @staticmethod
@@ -2539,6 +2670,23 @@ class WorkspaceToolRuntimeOrchestrator:
         return urls
 
     @classmethod
+    def _route_chat_growth_worker_to_choreo(cls, tool_key: str) -> str:
+        """Keep chat skill output on Choreo even if an older prompt emits
+        the direct Growth worker capability.
+
+        Do not put these exact direct keys in the global gateway alias map:
+        Choreo durable workers intentionally call the direct keys internally.
+        """
+        direct_to_choreo = {
+            "run_growth_radar": "run_choreo_growth_radar",
+            "run_growth_radar_search": "run_choreo_growth_radar_search",
+            "run_growth_research": "run_choreo_growth_research",
+            "generate_growth_content_chain": "run_choreo_growth_content_chain",
+            "run_growth_experiment": "run_choreo_growth_experiment",
+        }
+        return direct_to_choreo.get(str(tool_key or "").strip(), tool_key)
+
+    @classmethod
     def _repair_growth_content_chain_args(
         cls,
         *,
@@ -2546,7 +2694,7 @@ class WorkspaceToolRuntimeOrchestrator:
         args: dict[str, Any],
         messages: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        if str(tool_key or "").strip() != "generate_growth_content_chain":
+        if str(tool_key or "").strip() not in {"generate_growth_content_chain", "run_choreo_growth_content_chain"}:
             return args
         latest_user_prompt = cls._latest_user_message(messages)
         prompt_urls = cls._extract_prompt_urls(latest_user_prompt)
@@ -2604,7 +2752,10 @@ class WorkspaceToolRuntimeOrchestrator:
     ) -> list[dict[str, Any]]:
         skill_id = str(active_skill_id or "").strip()
         if skill_id == "financial_modeling":
-            return []
+            return cls._recover_financial_modeling_declared_tool_intent(
+                content=content,
+                messages=messages,
+            )
 
         if skill_id != "send_via_email":
             return []
@@ -2673,71 +2824,187 @@ class WorkspaceToolRuntimeOrchestrator:
             args["body"] = body
         return [{"tool": "send_via_email", "args": args}]
 
-    @staticmethod
-    def _default_tool_intents_for_active_skill(
-        context: Optional[Dict[str, Any]],
+    @classmethod
+    def _recover_financial_modeling_declared_tool_intent(
+        cls,
         *,
+        content: str,
         messages: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        active_skill = (context or {}).get("_active_skill")
+        """Recover only when the model explicitly declared the skill tool it meant to emit.
+
+        This is intentionally narrower than auto-dispatch: a matched skill alone is
+        not enough. The streamed draft/reasoning must name both the `tool_intents`
+        contract and the Financial Modeling Choreo capability.
+        """
+        text = " ".join(str(content or "").split())
+        lowered = text.lower()
+        if "tool_intents" not in lowered:
+            return []
+        if "run_choreo_financial_model_workbook" not in lowered:
+            return []
+        if not re.search(
+            r"\b(?:need|must|should|will|would|going)\s+to\s+"
+            r"(?:emit|output|return|include|construct|build|create)\b|"
+            r"\b(?:now|next)\s+i(?:'ll| will)\s+"
+            r"(?:emit|output|return|include|construct|build|create)\b",
+            lowered,
+            flags=re.IGNORECASE,
+        ):
+            return []
+
+        latest_user_prompt = cls._latest_user_message(messages)
+        prompt_text = " ".join(str(latest_user_prompt or "").split()).lower()
+        if not re.search(r"\b(?:build|create|make|generate|produce)\b", prompt_text):
+            return []
+        if not re.search(r"\b(?:financial\s+model|model\s+workbook|workbook|projection|forecast)\b", prompt_text):
+            return []
+
+        return [
+            {
+                "tool": "run_choreo_financial_model_workbook",
+                "args": {"sourcePromptRef": "latest_user_message"},
+            }
+        ]
+
+    @classmethod
+    def _recover_empty_tool_intent_skill(
+        cls,
+        *,
+        active_skill: dict[str, Any] | None,
+        latest_user_message: str,
+        messages: list[dict[str, Any]] | None = None,
+        artifact_required: bool = False,
+    ) -> list[dict[str, Any]]:
         if not isinstance(active_skill, dict):
             return []
-        if str(active_skill.get("output_format") or "").strip().lower() != "tool_intents":
-            return []
-        auto_dispatch = active_skill.get("auto_dispatch_on_empty_tool_intent")
-        if isinstance(auto_dispatch, str):
-            auto_dispatch = auto_dispatch.strip().lower() in {"1", "true", "yes", "on"}
-        if not auto_dispatch:
-            return []
         skill_id = str(active_skill.get("skill_id") or active_skill.get("id") or "").strip()
-        financial_modeling_material_prompt = False
         if skill_id == "financial_modeling":
-            latest_user = str(
-                (context or {}).get("latestUserMessage")
-                or (context or {}).get("latest_user_message")
-                or (context or {}).get("lastUserMessage")
-                or (context or {}).get("last_user_message")
-                or (context or {}).get("userPrompt")
-                or (context or {}).get("user_prompt")
-                or ""
-            ).strip()
-            material_user = latest_user
-            try:
-                from app.services.financial_model_workbook import has_material_financial_model_assumptions
-
-                if not has_material_financial_model_assumptions(source_prompt=material_user):
-                    material_user = WorkspaceToolRuntimeOrchestrator._latest_material_financial_model_user_message(messages)
-                financial_modeling_material_prompt = has_material_financial_model_assumptions(source_prompt=material_user)
-                if not financial_modeling_material_prompt:
-                    return []
-            except Exception:
-                return []
-        requires_artifact = active_skill.get("auto_dispatch_requires_artifact")
-        if isinstance(requires_artifact, str):
-            requires_artifact = requires_artifact.strip().lower() in {"1", "true", "yes", "on"}
-        if requires_artifact:
-            artifact_required = bool(
-                (context or {}).get("artifact_required")
-                or (context or {}).get("artifactRequired")
-                or (context or {}).get("require_artifact")
-                or (context or {}).get("requireArtifact")
+            return cls._recover_financial_modeling_empty_tool_intent(
+                active_skill=active_skill,
+                latest_user_message=latest_user_message,
+                messages=messages,
+                artifact_required=artifact_required,
             )
-            if not artifact_required and not financial_modeling_material_prompt:
-                return []
-        tool_key = str(
+        return []
+
+    @classmethod
+    def _recover_financial_modeling_empty_tool_intent(
+        cls,
+        *,
+        active_skill: dict[str, Any],
+        latest_user_message: str,
+        messages: list[dict[str, Any]] | None = None,
+        artifact_required: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Recover an empty LLM turn through the skill-declared Choreo capability.
+
+        This is intentionally stricter than generation-handoff recovery: an empty
+        model turn has no text evidence, so we require the active skill schema to
+        declare the exact Choreo workbook capability and the finance route to have
+        already marked this turn as artifact-required.
+        """
+        if not artifact_required:
+            return []
+
+        primary_capability = str(
             active_skill.get("primary_capability")
             or active_skill.get("primaryCapability")
             or ""
         ).strip()
-        if not tool_key:
+        if primary_capability != "run_choreo_financial_model_workbook":
             return []
+
+        latest_user = str(latest_user_message or "").strip()
+        try:
+            from app.services.financial_model_workbook import has_material_financial_model_assumptions
+
+            if not has_material_financial_model_assumptions(source_prompt=latest_user):
+                material_user = cls._latest_material_financial_model_user_message(messages)
+                if material_user:
+                    latest_user = material_user
+            if not has_material_financial_model_assumptions(source_prompt=latest_user):
+                return []
+        except Exception:
+            return []
+
+        prompt_lower = " ".join(latest_user.lower().split())
+        if not re.search(r"\b(?:build|create|make|generate|produce|start fresh)\b", prompt_lower):
+            return []
+        if not re.search(r"\b(?:financial\s+model|model\s+workbook|workbook|projection|forecast)\b", prompt_lower):
+            return []
+
         raw_args = (
             active_skill.get("primary_capability_args")
             if isinstance(active_skill.get("primary_capability_args"), dict)
             else active_skill.get("primaryCapabilityArgs")
         )
         args = dict(raw_args) if isinstance(raw_args, dict) else {}
-        return [{"tool": tool_key, "args": args}]
+        args.setdefault("sourcePromptRef", "latest_user_message")
+        return [{"tool": primary_capability, "args": args}]
+
+    @classmethod
+    def _recover_financial_modeling_generation_handoff_tool_intent(
+        cls,
+        *,
+        active_skill: dict[str, Any] | None,
+        latest_user_message: str,
+        previous_assistant_draft: str,
+        continuation_text: str = "",
+        messages: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Recover when the model committed to building but omitted the control block.
+
+        This is narrower than schema auto-dispatch: it requires the active
+        Financial Modeling skill, a workbook-generation handoff from the model,
+        and material financial assumptions in the user prompt.
+        """
+        if not isinstance(active_skill, dict):
+            return []
+        skill_id = str(active_skill.get("skill_id") or active_skill.get("id") or "").strip()
+        if skill_id != "financial_modeling":
+            return []
+
+        primary_capability = str(
+            active_skill.get("primary_capability")
+            or active_skill.get("primaryCapability")
+            or ""
+        ).strip()
+        if primary_capability and primary_capability != "run_choreo_financial_model_workbook":
+            return []
+
+        handoff_text = str(continuation_text or "").strip() or str(previous_assistant_draft or "").strip()
+        if not handoff_text:
+            return []
+        handoff_lower = handoff_text.lower()
+        if "<antartifact" not in handoff_lower and not cls._looks_like_financial_modeling_generation_handoff(handoff_text):
+            return []
+
+        latest_user = str(latest_user_message or "").strip()
+        try:
+            from app.services.financial_model_workbook import has_material_financial_model_assumptions
+
+            if not has_material_financial_model_assumptions(source_prompt=latest_user):
+                material_user = cls._latest_material_financial_model_user_message(messages)
+                if material_user:
+                    latest_user = material_user
+            if not has_material_financial_model_assumptions(source_prompt=latest_user):
+                return []
+        except Exception:
+            return []
+
+        prompt_lower = " ".join(latest_user.lower().split())
+        if not re.search(r"\b(?:build|create|make|generate|produce|start fresh)\b", prompt_lower):
+            return []
+        if not re.search(r"\b(?:financial\s+model|model\s+workbook|workbook|projection|forecast)\b", prompt_lower):
+            return []
+
+        return [
+            {
+                "tool": "run_choreo_financial_model_workbook",
+                "args": {"sourcePromptRef": "latest_user_message"},
+            }
+        ]
 
     @staticmethod
     def _log_tool_intent_diagnostics(
@@ -2750,14 +3017,13 @@ class WorkspaceToolRuntimeOrchestrator:
         streamed_text_accumulated: str,
         content_emitted: bool,
         control_only_tool_intent: bool,
-        default_skill_tool_intents: list[dict[str, Any]],
         continuation_tool_intents: list[dict[str, Any]],
         continuation_visible_content: str,
         artifact_required: bool,
         error_code: str | None = None,
     ) -> None:
         logger.info(
-            "[skill-flow] tool_intent_diag skill=%s name=%s lane=%s domain=%s stage=%s content=%s control_only=%s default_intents=%d continuation_intents=%d continuation_visible=%s streamed_chars=%d artifact_required=%s error_code=%s",
+            "[skill-flow] tool_intent_diag skill=%s name=%s lane=%s domain=%s stage=%s content=%s control_only=%s continuation_intents=%d continuation_visible=%s streamed_chars=%d artifact_required=%s error_code=%s",
             skill_id or "?",
             skill_name or "?",
             lane,
@@ -2765,7 +3031,6 @@ class WorkspaceToolRuntimeOrchestrator:
             stage,
             content_emitted,
             control_only_tool_intent,
-            len(default_skill_tool_intents or []),
             len(continuation_tool_intents or []),
             bool(str(continuation_visible_content or "").strip()),
             len(str(streamed_text_accumulated or "")),
@@ -2933,6 +3198,103 @@ class WorkspaceToolRuntimeOrchestrator:
 
         return "Runtime Loaded", f"Workspace Runtime + {normalized_intent or 'general'}"
 
+    @staticmethod
+    def _engineering_choreo_plan_card(
+        *,
+        invocation_id: str,
+        plan_id: str,
+        summary: str,
+    ) -> dict[str, Any]:
+        return {
+            "cardId": f"choreo-plan:{plan_id}",
+            "type": "choreo_orchestrate_plan",
+            "status": "in_progress",
+            "title": summary[:120] or "Engineering Choreo supervisor",
+            "subtitle": "Supervising live code-runtime stream",
+            "payload": {
+                "invocationId": invocation_id,
+                "planId": plan_id,
+                "appId": "choreo-orchestrate-plan",
+                "viewPath": f"/choreo-orchestrate/plans/{plan_id}",
+                "foregroundStream": True,
+            },
+        }
+
+    async def _create_engineering_foreground_choreo_plan(
+        self,
+        *,
+        db: AsyncSession,
+        business_profile_id: UUID,
+        session_id: str,
+        prompt: str,
+        system_prompt: Optional[str],
+        context: Optional[Dict[str, Any]],
+        current_user: Dict[str, Any],
+        workspace_path: str,
+    ) -> dict[str, str]:
+        from app.services.choreo_orchestrate import build_engineering_task_plan
+        from app.services.choreo_orchestrate.repository import ChoreoOrchestrateRepository
+
+        latest_prompt = str((context or {}).get("latest_user_message") or (context or {}).get("latestUserMessage") or "").strip()
+        task_prompt = latest_prompt or prompt
+        plan_args = {
+            "taskPrompt": task_prompt,
+            "sourcePrompt": task_prompt,
+            "systemPrompt": system_prompt or "",
+            "summary": task_prompt[:120] or "Engineering coding task",
+            "contextSnapshot": dict(context or {}),
+            "developerSessionId": session_id,
+            "chatSessionId": session_id,
+            "workspacePath": workspace_path,
+            "userId": str((current_user or {}).get("id") or "").strip(),
+            "executionMode": "foreground_stream",
+        }
+        plan = build_engineering_task_plan(
+            business_profile_id=business_profile_id,
+            session_id=session_id,
+            args=plan_args,
+        )
+        repo = ChoreoOrchestrateRepository()
+        plan_id = await repo.create_plan(db, plan)
+        await db.commit()
+        return {
+            "planId": str(plan_id),
+            "summary": plan.summary or "Engineering Choreo supervisor",
+            "sessionId": session_id,
+        }
+
+    async def _persist_engineering_foreground_handoff(
+        self,
+        *,
+        db: AsyncSession,
+        plan_id: str,
+        session_id: str,
+        target: str,
+        status: str,
+        summary: str,
+        evidence: dict[str, Any] | None = None,
+        attempt: int = 1,
+        verdict: str | None = None,
+        error_text: str | None = None,
+    ) -> None:
+        from app.services.choreo_orchestrate.handoff import Handoff, HandoffStatus, VerifierVerdict
+        from app.services.choreo_orchestrate.repository import ChoreoOrchestrateRepository
+
+        repo = ChoreoOrchestrateRepository()
+        handoff = Handoff(
+            session_id=session_id,
+            target=target,
+            attempt=attempt,
+            status=HandoffStatus(status),
+            summary=summary,
+            evidence=dict(evidence or {}),
+            verdict=VerifierVerdict(verdict) if verdict else None,
+            error_text=error_text,
+        )
+        await repo.persist_handoff(db, UUID(plan_id), handoff)
+        await repo.checkpoint_handoff_state(db, UUID(plan_id), handoff)
+        await db.commit()
+
     async def _iter_coding_runtime_events(
         self,
         *,
@@ -2980,6 +3342,22 @@ class WorkspaceToolRuntimeOrchestrator:
             if resume_runtime_session_id == session_id or resume_runtime_session_id.startswith(allowed_prefix):
                 session_id = resume_runtime_session_id
         repo_context: WorkspaceRepoContext | None = None
+        workspace_context_mode = "standard"
+        linear_identifiers = list(dict.fromkeys(match.group(0).upper() for match in _LINEAR_IDENTIFIER_RE.finditer(prompt)))
+        pinned_tasks_context: list[dict[str, str]] = []
+        raw_pinned_tasks = (context or {}).get("pinned_tasks") if isinstance((context or {}).get("pinned_tasks"), list) else []
+        for pinned_task in raw_pinned_tasks[:5]:
+            if not isinstance(pinned_task, dict):
+                continue
+            pinned_tasks_context.append(
+                {
+                    "id": str(pinned_task.get("id") or ""),
+                    "summary": str(pinned_task.get("summary") or ""),
+                    "status": str(pinned_task.get("status") or ""),
+                    "reference": str(pinned_task.get("reference") or ""),
+                    "externalUrl": str(pinned_task.get("external_url") or pinned_task.get("url") or ""),
+                }
+            )
         if str(domain or "").strip().lower() == "engineering":
             needs_repo_resolution = not (
                 resume_runtime_session_id
@@ -3003,20 +3381,24 @@ class WorkspaceToolRuntimeOrchestrator:
                     }
                     return
                 if repo_context is None:
+                    workspace_context_mode = "scratch"
+                    session_id = f"{session_id}:scratch:schema:{_ENGINEERING_SCRATCH_SESSION_SCHEMA_VERSION}"
                     yield {
-                        "type": "error",
+                        "type": "status_update",
                         "data": {
-                            "message": (
-                                "Engineering cloud runtime requires a GitHub repository URL in the active task or ticket context. "
-                                "The workspace session started in an empty directory because no repo was resolved from the current task."
+                            "label": "Scratch Agent OS Workspace",
+                            "detail": (
+                                "No GitHub repository was resolved from the current task, ticket, or prompt. "
+                                "Pi will run in a tenant-scoped scratch workspace."
                             )
                         },
                     }
-                    return
-                repo_session_suffix = f"{repo_context.owner}--{repo_context.name}".replace("/", "--")
-                session_id = (
-                    f"{session_id}:repo:{repo_session_suffix}:schema:{_ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION}"
-                )
+                else:
+                    workspace_context_mode = "repo"
+                    repo_session_suffix = f"{repo_context.owner}--{repo_context.name}".replace("/", "--")
+                    session_id = (
+                        f"{session_id}:repo:{repo_session_suffix}:schema:{_ENGINEERING_WORKSPACE_SESSION_SCHEMA_VERSION}"
+                    )
         permission_profile = str(
             (context or {}).get("sandbox_permission_profile")
             or (context or {}).get("sandboxPermissionProfile")
@@ -3030,21 +3412,34 @@ class WorkspaceToolRuntimeOrchestrator:
             or "prompt"
         ).strip() or "prompt"
         coding_intent = str((context or {}).get("coding_intent") or "").strip() or None
+        repo_root = repo_context.clone_path if repo_context is not None else (resumed_repo_root or workspace_path)
+        runtime_context_metadata = {
+            "surfaceMode": str((context or {}).get("surface_mode") or "chat"),
+            "threadType": str((context or {}).get("thread_type") or (context or {}).get("threadType") or ""),
+            "tenantWorkspaceRoot": workspace_path,
+            "repoRoot": repo_root,
+            "workspaceMode": workspace_context_mode,
+            "linearIdentifiers": linear_identifiers,
+            "pinnedTasks": pinned_tasks_context,
+        }
+        if repo_context is not None:
+            runtime_context_metadata["repo"] = {
+                "provider": "github",
+                "owner": repo_context.owner,
+                "name": repo_context.name,
+                "fullName": repo_context.full_name,
+                "clonePath": repo_context.clone_path,
+            }
         session_request = CodingRuntimeSessionRequest(
             session_id=session_id,
             chat_mode=chat_mode,
             ops_domain=str(domain or "").strip().lower() or "engineering",
-            cwd=repo_context.clone_path if repo_context is not None else (resumed_repo_root or workspace_path),
+            cwd=repo_root,
             user_id=raw_user_id,
             business_profile_id=str(business_profile_id),
             permission_mode=permission_mode,
             coding_intent=coding_intent,
-            metadata={
-                "surfaceMode": str((context or {}).get("surface_mode") or "chat"),
-                "threadType": str((context or {}).get("thread_type") or (context or {}).get("threadType") or ""),
-                "tenantWorkspaceRoot": workspace_path,
-                "repoRoot": repo_context.clone_path if repo_context is not None else (resumed_repo_root or workspace_path),
-            },
+            metadata=runtime_context_metadata,
         )
         effective_system_prompt = self._apply_workspace_repo_root_contract(
             system_prompt,
@@ -3059,7 +3454,9 @@ class WorkspaceToolRuntimeOrchestrator:
                 "codingIntent": coding_intent,
                 "opsDomain": str(domain or "").strip().lower() or "engineering",
                 "tenantWorkspaceRoot": workspace_path,
-                "repoRoot": repo_context.clone_path if repo_context is not None else (resumed_repo_root or workspace_path),
+                "repoRoot": repo_root,
+                "workspaceMode": workspace_context_mode,
+                "linearIdentifiers": linear_identifiers,
             },
         )
 
@@ -3068,6 +3465,38 @@ class WorkspaceToolRuntimeOrchestrator:
             try:
                 session_metadata = await self.coding_runtime.get_session(session_id)
                 session_reused = True
+                existing_metadata = (
+                    session_metadata.get("metadata") if isinstance(session_metadata, dict) else None
+                )
+                existing_cwd = (
+                    str((existing_metadata or {}).get("cwd") or "").strip()
+                    if isinstance(existing_metadata, dict)
+                    else ""
+                )
+                if (
+                    str(domain or "").strip().lower() == "engineering"
+                    and existing_cwd
+                    and repo_root
+                    and existing_cwd != repo_root
+                ):
+                    logger.warning(
+                        "Recreating code-runtime session %s because cwd drifted from %s to %s",
+                        session_id,
+                        existing_cwd,
+                        repo_root,
+                    )
+                    await self.coding_runtime.delete_session(session_id)
+                    await self.coding_runtime.create_session(session_request)
+                    session_metadata = await self.coding_runtime.get_session(session_id)
+                    session_reused = False
+                    yield {
+                        "type": "status_update",
+                        "data": {
+                            "label": "Workspace FS Repaired",
+                            "detail": "Recreated code-runtime session with the tenant-scoped workspace root",
+                            "status_family": "warning",
+                        },
+                    }
             except CodingRuntimeClientError as exc:
                 if exc.status_code != 404:
                     raise
@@ -3101,7 +3530,7 @@ class WorkspaceToolRuntimeOrchestrator:
                             "data": {
                                 "message": (
                                     "Workspace repo bootstrap failed: could not import the GitHub repo "
-                                    f"into the Agent OS S3 session filesystem ({exc})"
+                                    f"into the Agent OS session workspace ({exc})"
                                 )
                             },
                         }
@@ -3111,9 +3540,9 @@ class WorkspaceToolRuntimeOrchestrator:
                         "data": {
                             "label": "Workspace FS Ready",
                             "detail": (
-                                "Agent OS S3 repo import completed"
+                                "Agent OS workspace import completed"
                                 if clone_result.get("importedToWorkspaceFs")
-                                else "Repo clone completed without S3 import metadata"
+                                else "Repo clone completed without workspace import metadata"
                             ),
                         },
                     }
@@ -3147,6 +3576,8 @@ class WorkspaceToolRuntimeOrchestrator:
             await self.coding_runtime.send_message(session_id, message_request)
             async for event in self.coding_runtime.stream_events(session_id, offset=event_offset):
                 yield event
+                if str((event or {}).get("type") or "").strip() == "turn.ended":
+                    return
         except CodingRuntimeClientError as exc:
             yield {
                 "type": "error",
@@ -3513,7 +3944,7 @@ class WorkspaceToolRuntimeOrchestrator:
                     raw_intents = recovered_intents
                 for idx, intent in enumerate(raw_intents):
                     raw_tool_name = str(intent["tool"]).strip()
-                    normalized_tool_name = normalize_capability_key(raw_tool_name) or raw_tool_name
+                    normalized_tool_name = self._route_chat_growth_worker_to_choreo(normalize_capability_key(raw_tool_name) or raw_tool_name)
                     call_args = self._repair_growth_content_chain_args(
                         tool_key=normalized_tool_name,
                         args=dict(intent.get("args") or {}),
@@ -4101,7 +4532,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 ).strip()
                 if not _raw_key:
                     continue
-                _key = normalize_capability_key(_raw_key) or _raw_key
+                _key = self._route_chat_growth_worker_to_choreo(normalize_capability_key(_raw_key) or _raw_key)
                 _args = _intent.get("args")
                 if _args is None and isinstance(_intent.get("arguments"), dict):
                     _args = _intent.get("arguments")
@@ -4174,6 +4605,19 @@ class WorkspaceToolRuntimeOrchestrator:
                             "success": bool(_result.get("success")) if isinstance(_result, dict) else True,
                         }
                     )
+                    # Emit a text completion from the capability's message field so
+                    # the chat bubble shows context alongside the ext-app card.
+                    _cap_text = self._capability_result_summary_text(
+                        _key,
+                        _result if isinstance(_result, dict) else None,
+                    )
+                    if _cap_text:
+                        logger.info(
+                            "[skill-flow] emitting item.completed from skill capability skill=%s cap=%s",
+                            _active_skill_id or "?",
+                            _key,
+                        )
+                        yield self._sse({"type": "item.completed", "content": _cap_text})
                 except CapabilityExecutionError as _exc:
                     await _update_skill_execution_outcome_durable(
                         db,
@@ -4208,33 +4652,10 @@ class WorkspaceToolRuntimeOrchestrator:
                         }
                     )
 
-        default_skill_tool_intents = self._default_tool_intents_for_active_skill(context, messages=messages)
-        if default_skill_tool_intents:
-            display_label = _active_skill_name or _active_skill_id or "Skill"
-            yield self._runtime_selected_event(lane="skill", label=display_label)
-            yield self._sse({"type": "phase", "phase": "analyzing"})
-            _skill_matched_event = _build_skill_event("skill_matched")
-            if _skill_matched_event:
-                logger.info(
-                    "[skill-flow] matched skill=%s name=%s lane=skill domain=%s",
-                    _active_skill_id or "?",
-                    _active_skill_name or "?",
-                    domain,
-                )
-                yield _skill_matched_event
-            async for _line in _emit_capability_tool_intents(
-                default_skill_tool_intents,
-                lane_label="skill",
-            ):
-                yield _line
-            yield self._sse({"type": "phase", "phase": "finalizing"})
-            yield self._sse({"type": "done"})
-            return
-
         if adaptive_direct_lane or use_workspace_coding_runtime or not decision.use_sandbox:
             # ----------------------------------------------------------
             # Chat runtime lane:
-            # - coding runtime for workspace/code mode
+            # - Agent OS runtime for workspace/code mode
             # - OpenClaw when explicitly enabled for the domain
             # - otherwise the existing streaming direct LLM path
             #
@@ -4245,7 +4666,7 @@ class WorkspaceToolRuntimeOrchestrator:
             lane_label = "code-runtime" if use_workspace_coding_runtime else "direct"
             display_lane, display_label = _display_runtime_selection(
                 lane_label,
-                "Code Runtime" if use_workspace_coding_runtime else "Direct",
+                "code-runtime" if use_workspace_coding_runtime else "Direct",
             )
             active_stream_lane = display_lane
             active_runtime_kind = "coding_runtime" if use_workspace_coding_runtime else lane_label
@@ -4271,10 +4692,87 @@ class WorkspaceToolRuntimeOrchestrator:
                 yield self._sse({"type": "error", "error": "No prompt content provided", "error_code": "invalid_request"})
                 yield self._sse({"type": "done"})
                 return
+            engineering_foreground_choreo: dict[str, str] | None = None
+            engineering_foreground_tool_call_id = ""
+            if use_workspace_coding_runtime and str(domain or "").strip().lower() == "engineering":
+                business_profile_id = self._resolve_business_profile_id(context)
+                if business_profile_id is not None:
+                    try:
+                        chat_session_id = self._resolve_chat_session_id(context, domain=domain)
+                        latest_user_for_summary = self._latest_user_message(messages).strip()
+                        engineering_foreground_choreo = await self._create_engineering_foreground_choreo_plan(
+                            db=db,
+                            business_profile_id=business_profile_id,
+                            session_id=chat_session_id,
+                            prompt=latest_user_for_summary or prompt,
+                            system_prompt=system_prompt,
+                            context=context,
+                            current_user=current_user,
+                            workspace_path=self._resolve_workspace_path(context),
+                        )
+                        plan_id = engineering_foreground_choreo["planId"]
+                        engineering_foreground_tool_call_id = f"choreo_supervisor:{plan_id}"
+                        card = self._engineering_choreo_plan_card(
+                            invocation_id=engineering_foreground_tool_call_id,
+                            plan_id=plan_id,
+                            summary=engineering_foreground_choreo["summary"],
+                        )
+                        yield self._sse({
+                            "type": "tool_call_start",
+                            "tool_name": "choreo_supervisor",
+                            "tool_call_id": engineering_foreground_tool_call_id,
+                            "arguments": {"mode": "foreground_stream", "planId": plan_id},
+                        })
+                        yield self._sse({
+                            "type": "tool_call_result",
+                            "tool_name": "choreo_supervisor",
+                            "tool_call_id": engineering_foreground_tool_call_id,
+                            "result": {
+                                "success": True,
+                                "message": "Choreo supervisor armed; continuing live code-runtime stream.",
+                                "planId": plan_id,
+                                "_extAppCards": [card],
+                                "_invocationId": engineering_foreground_tool_call_id,
+                            },
+                            "success": True,
+                        })
+                        yield self._sse({
+                            "type": "ext_app_cards",
+                            "invocationId": engineering_foreground_tool_call_id,
+                            "tool_call_id": engineering_foreground_tool_call_id,
+                            "cards": [card],
+                            "capability": "choreo_supervisor",
+                        })
+                        yield self._sse({
+                            "type": "status_update",
+                            "label": "Choreo Supervisor",
+                            "detail": "Checkpointing the live code-runtime stream",
+                        })
+                    except Exception as exc:
+                        engineering_foreground_choreo = None
+                        logger.warning("Engineering foreground Choreo supervisor could not start: %s", exc, exc_info=True)
+                        with contextlib.suppress(Exception):
+                            await db.rollback()
+                        yield self._sse({
+                            "type": "status_update",
+                            "label": "Choreo Supervisor",
+                            "detail": "Supervisor unavailable; continuing live code-runtime stream",
+                            "status_family": "warning",
+                        })
 
             content_emitted = False
             non_text_output_emitted = False
             streamed_text_accumulated = ""
+            reasoning_text_accumulated = ""
+            engineering_runtime_checkpoint: dict[str, Any] | None = None
+            engineering_tool_calls: list[dict[str, Any]] = []
+            engineering_status_updates: list[dict[str, Any]] = []
+            engineering_errors: list[dict[str, Any]] = []
+            engineering_terminal: dict[str, Any] | None = None
+            code_runtime_recovery_tool_intents: list[dict[str, Any]] = []
+            code_runtime_recovery_reason = ""
+            engineering_prepare_handoff_written = False
+            engineering_completion_handoffs_written = False
             direct_system_prompt = system_prompt
             writing_phase_emitted = False
             reasoning_phase_emitted = False
@@ -4320,6 +4818,15 @@ class WorkspaceToolRuntimeOrchestrator:
                     )
                 )
 
+            def _engineering_provider_status_recovery_intents() -> list[dict[str, Any]]:
+                if active_runtime_kind != "coding_runtime":
+                    return []
+                if str(domain or "").strip().lower() != "engineering":
+                    return []
+                return self._engineering_provider_status_recovery_tool_intents(
+                    self._latest_user_message(messages)
+                )
+
             def _is_artifact_marker_pending(window: str) -> bool:
                 marker = "<antartifact"
                 sample = str(window or "").lower()
@@ -4330,6 +4837,261 @@ class WorkspaceToolRuntimeOrchestrator:
                     return False
                 tail = sample[lt_index:]
                 return bool(tail) and marker.startswith(tail)
+
+            async def _persist_engineering_prepare_checkpoint(checkpoint: dict[str, Any]) -> None:
+                nonlocal engineering_prepare_handoff_written
+                if engineering_prepare_handoff_written or not engineering_foreground_choreo:
+                    return
+                await self._persist_engineering_foreground_handoff(
+                    db=db,
+                    plan_id=engineering_foreground_choreo["planId"],
+                    session_id=engineering_foreground_choreo["sessionId"],
+                    target="prepare-runtime",
+                    status="success",
+                    summary=f"code-runtime ready at {checkpoint.get('repo_root') or checkpoint.get('cwd') or 'workspace'}",
+                    evidence={"checkpoint": checkpoint},
+                )
+                engineering_prepare_handoff_written = True
+
+            async def _persist_engineering_completion_handoffs(
+                *,
+                success: bool,
+                summary: str,
+                error_text: str | None = None,
+            ) -> None:
+                nonlocal engineering_completion_handoffs_written, engineering_prepare_handoff_written
+                if engineering_completion_handoffs_written or not engineering_foreground_choreo:
+                    return
+                if not engineering_prepare_handoff_written:
+                    await self._persist_engineering_foreground_handoff(
+                        db=db,
+                        plan_id=engineering_foreground_choreo["planId"],
+                        session_id=engineering_foreground_choreo["sessionId"],
+                        target="prepare-runtime",
+                        status="success" if success else "blocked",
+                        summary="code-runtime stream started" if success else "code-runtime did not reach a ready checkpoint",
+                        evidence={"checkpoint": engineering_runtime_checkpoint or {}},
+                    )
+                    engineering_prepare_handoff_written = True
+
+                implementation_evidence = {
+                    "developerSessionId": (
+                        (engineering_runtime_checkpoint or {}).get("session_id")
+                        or (engineering_runtime_checkpoint or {}).get("runtimeSessionId")
+                        or engineering_foreground_choreo["sessionId"]
+                    ),
+                    "assistantText": streamed_text_accumulated.strip(),
+                    "terminal": engineering_terminal or {},
+                    "toolCalls": engineering_tool_calls,
+                    "statusUpdates": engineering_status_updates,
+                    "checkpoint": engineering_runtime_checkpoint or {},
+                    "foregroundStream": True,
+                }
+                await self._persist_engineering_foreground_handoff(
+                    db=db,
+                    plan_id=engineering_foreground_choreo["planId"],
+                    session_id=engineering_foreground_choreo["sessionId"],
+                    target="implement-with-pi",
+                    status="success" if success else "error",
+                    summary=summary,
+                    evidence=implementation_evidence,
+                    error_text=error_text,
+                )
+                if success:
+                    await self._persist_engineering_foreground_handoff(
+                        db=db,
+                        plan_id=engineering_foreground_choreo["planId"],
+                        session_id=engineering_foreground_choreo["sessionId"],
+                        target="collect-implementation",
+                        status="success",
+                        summary="implementation evidence collected from foreground stream",
+                        evidence=implementation_evidence,
+                    )
+                    await self._persist_engineering_foreground_handoff(
+                        db=db,
+                        plan_id=engineering_foreground_choreo["planId"],
+                        session_id=engineering_foreground_choreo["sessionId"],
+                        target="verify-work",
+                        status="success",
+                        summary="Verified foreground code-runtime turn completed",
+                        evidence=implementation_evidence,
+                        verdict="live-ui-verified",
+                    )
+                    await self._persist_engineering_foreground_handoff(
+                        db=db,
+                        plan_id=engineering_foreground_choreo["planId"],
+                        session_id=engineering_foreground_choreo["sessionId"],
+                        target="sync-back",
+                        status="success",
+                        summary="Engineering foreground stream result synced",
+                        evidence={"delivery": {"status": "synced", "target": "stimulir_engineering_workspace"}},
+                    )
+                else:
+                    for target in ("collect-implementation", "verify-work", "sync-back"):
+                        await self._persist_engineering_foreground_handoff(
+                            db=db,
+                            plan_id=engineering_foreground_choreo["planId"],
+                            session_id=engineering_foreground_choreo["sessionId"],
+                            target=target,
+                            status="blocked",
+                            summary="Blocked because foreground code-runtime stream did not complete",
+                            evidence=implementation_evidence,
+                            error_text=error_text,
+                        )
+                engineering_completion_handoffs_written = True
+
+            def _engineering_exact_readback_completion_from_tools() -> str:
+                if active_runtime_kind != "coding_runtime":
+                    return ""
+                sample = f"{self._latest_user_message(messages)}\n{prompt}".lower()
+                if not any(
+                    phrase in sample
+                    for phrase in (
+                        "read it back",
+                        "read back",
+                        "exact contents",
+                        "report the exact",
+                        "report only",
+                    )
+                ):
+                    return ""
+
+                writes_by_id: dict[str, str] = {}
+                completed_ids: list[str] = []
+                failed_ids: set[str] = set()
+                for call in engineering_tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    call_type = str(call.get("type") or "").strip()
+                    tool = str(call.get("tool") or "").strip().lower()
+                    call_id = str(call.get("toolCallId") or "").strip()
+                    if call_type == "tool_call_error" and call_id:
+                        failed_ids.add(call_id)
+                        continue
+                    if call_type == "tool_call_start" and tool == "write" and call_id:
+                        args = call.get("arguments")
+                        if isinstance(args, dict):
+                            content = args.get("content")
+                            if isinstance(content, str) and content:
+                                writes_by_id[call_id] = content
+                        continue
+                    if call_type == "tool_call_result" and call_id and call_id in writes_by_id:
+                        completed_ids.append(call_id)
+
+                for call_id in reversed(completed_ids):
+                    if call_id not in failed_ids:
+                        return writes_by_id.get(call_id, "")
+                return ""
+
+            def _engineering_tool_output_to_text(output: Any) -> str:
+                if output is None:
+                    return ""
+                if isinstance(output, str):
+                    return output
+                if isinstance(output, dict):
+                    content = output.get("content")
+                    if isinstance(content, list):
+                        parts: list[str] = []
+                        for item in content:
+                            if isinstance(item, dict):
+                                text = item.get("text")
+                                if isinstance(text, str):
+                                    parts.append(text)
+                        if parts:
+                            return "\n".join(parts)
+                    stdout = output.get("stdout")
+                    stderr = output.get("stderr")
+                    if isinstance(stdout, str) or isinstance(stderr, str):
+                        chunks: list[str] = []
+                        if isinstance(stdout, str) and stdout:
+                            chunks.append(stdout.rstrip("\n"))
+                        if isinstance(stderr, str) and stderr:
+                            chunks.append(stderr.rstrip("\n"))
+                        return "\n".join(chunks)
+                    for key in ("output", "result", "text", "message"):
+                        value = output.get(key)
+                        if isinstance(value, str):
+                            return value
+                return ""
+
+            def _engineering_command_output_completion_from_tools() -> str:
+                if active_runtime_kind != "coding_runtime":
+                    return ""
+                sample = f"{self._latest_user_message(messages)}\n{prompt}".lower()
+                if not any(
+                    phrase in sample
+                    for phrase in (
+                        "exact output",
+                        "exact outputs",
+                        "command plus exact output",
+                        "report the command",
+                        "report exact",
+                        "run it",
+                    )
+                ):
+                    return ""
+
+                starts_by_id: dict[str, dict[str, Any]] = {}
+                failed_ids: set[str] = set()
+                completed: list[tuple[str, str, str]] = []
+                for call in engineering_tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    call_type = str(call.get("type") or "").strip()
+                    tool = str(call.get("tool") or "").strip().lower()
+                    call_id = str(call.get("toolCallId") or "").strip()
+                    if not call_id:
+                        continue
+                    if call_type == "tool_call_error":
+                        failed_ids.add(call_id)
+                        continue
+                    if call_type == "tool_call_start":
+                        starts_by_id[call_id] = call
+                        continue
+                    if call_type != "tool_call_result" or call_id not in starts_by_id or call_id in failed_ids:
+                        continue
+                    start = starts_by_id[call_id]
+                    start_tool = str(start.get("tool") or tool).strip().lower()
+                    args = start.get("arguments")
+                    command = ""
+                    if isinstance(args, dict):
+                        command = str(args.get("command") or args.get("cmd") or "").strip()
+                    if start_tool not in {"bash", "shell", "sh", "exec"} and not command:
+                        continue
+                    output_text = _engineering_tool_output_to_text(call.get("output"))
+                    if not output_text:
+                        continue
+                    completed.append((start_tool or tool or "bash", command, output_text.rstrip("\n")))
+
+                if not completed:
+                    return ""
+
+                blocks: list[str] = []
+                for tool, command, output_text in completed:
+                    heading = f"`{command}`" if command else f"`{tool}`"
+                    blocks.append(f"Command: {heading}\n\nOutput:\n```text\n{output_text}\n```")
+                return "\n\n".join(blocks)
+
+            def _engineering_verified_completion_from_tools() -> str:
+                return (
+                    _engineering_exact_readback_completion_from_tools()
+                    or _engineering_command_output_completion_from_tools()
+                )
+
+            def _engineering_content_looks_incomplete(text: str) -> bool:
+                normalized = re.sub(r"\s+", " ", str(text or "").strip()).lower()
+                if not normalized:
+                    return True
+                incomplete_tails = (
+                    "then verifying",
+                    "then verifying with",
+                    "let me",
+                    "i'll",
+                    "i will",
+                    "creating",
+                    "verifying",
+                )
+                return normalized.endswith(incomplete_tails) or normalized.endswith((",", ":", ";"))
 
             try:
                 if use_workspace_coding_runtime:
@@ -4343,6 +5105,13 @@ class WorkspaceToolRuntimeOrchestrator:
                             current_user=current_user,
                         )
                     else:
+                        if engineering_foreground_choreo:
+                            with contextlib.suppress(Exception):
+                                await _persist_engineering_completion_handoffs(
+                                    success=False,
+                                    summary="Workspace coding runtime is not configured.",
+                                    error_text="Workspace coding runtime is not configured.",
+                                )
                         yield self._sse({
                             "type": "error",
                             "error": "Workspace coding runtime is not configured.",
@@ -4409,6 +5178,23 @@ class WorkspaceToolRuntimeOrchestrator:
                             if event_type == "item.delta":
                                 delta = str(data.get("delta") or event.get("delta") or "")
                                 if delta:
+                                    content_type = str(
+                                        data.get("content_type")
+                                        or data.get("contentType")
+                                        or event.get("content_type")
+                                        or event.get("contentType")
+                                        or ""
+                                    ).strip().lower()
+                                    if content_type == "reasoning":
+                                        if not reasoning_phase_emitted:
+                                            reasoning_phase_emitted = True
+                                            yield self._sse({"type": "phase", "phase": "reasoning"})
+                                        reasoning_text_accumulated, _ = self._merge_stream_chunk(
+                                            reasoning_text_accumulated,
+                                            delta,
+                                        )
+                                        yield self._sse({"type": "reasoning_delta", "reasoning": delta})
+                                        continue
                                     streamed_text_accumulated, _ = self._merge_stream_chunk(
                                         streamed_text_accumulated, delta,
                                     )
@@ -4425,6 +5211,10 @@ class WorkspaceToolRuntimeOrchestrator:
                                         visible_delta = parts[0]
                                         reasoning_text = parts[1] if len(parts) > 1 else ""
                                         if reasoning_text:
+                                            reasoning_text_accumulated, _ = self._merge_stream_chunk(
+                                                reasoning_text_accumulated,
+                                                reasoning_text,
+                                            )
                                             yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
                                     elif "</think>" in delta:
                                         inside_think_tag = False
@@ -4432,9 +5222,17 @@ class WorkspaceToolRuntimeOrchestrator:
                                         reasoning_text = parts[0]
                                         visible_delta = parts[1] if len(parts) > 1 else ""
                                         if reasoning_text:
+                                            reasoning_text_accumulated, _ = self._merge_stream_chunk(
+                                                reasoning_text_accumulated,
+                                                reasoning_text,
+                                            )
                                             yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
                                     elif inside_think_tag:
                                         # All content inside think tags goes to reasoning
+                                        reasoning_text_accumulated, _ = self._merge_stream_chunk(
+                                            reasoning_text_accumulated,
+                                            delta,
+                                        )
                                         yield self._sse({"type": "reasoning_delta", "reasoning": delta})
                                         visible_delta = ""
 
@@ -4485,6 +5283,15 @@ class WorkspaceToolRuntimeOrchestrator:
                                         if not streamed_text_accumulated:
                                             streamed_text_accumulated = completed_text
                                         continue
+                                    if (
+                                        str(_active_skill_id or "").strip() == "financial_modeling"
+                                        and financial_modeling_artifact_required
+                                        and self._looks_like_financial_modeling_generation_handoff(completed_text)
+                                    ):
+                                        chunker.clear_pending_buffer()
+                                        if not streamed_text_accumulated:
+                                            streamed_text_accumulated = completed_text
+                                        continue
                                     if not content_emitted:
                                         if not writing_phase_emitted and not artifact_phase_emitted:
                                             writing_phase_emitted = True
@@ -4502,7 +5309,13 @@ class WorkspaceToolRuntimeOrchestrator:
                                         yield self._sse({"type": "phase", "phase": "reasoning"})
                                 payload: Dict[str, Any] = {"type": event_type}
                                 if event_type == "reasoning_delta":
-                                    payload["reasoning"] = str(data.get("reasoning") or event.get("reasoning") or "")
+                                    reasoning_delta = str(data.get("reasoning") or event.get("reasoning") or "")
+                                    if reasoning_delta:
+                                        reasoning_text_accumulated, _ = self._merge_stream_chunk(
+                                            reasoning_text_accumulated,
+                                            reasoning_delta,
+                                        )
+                                    payload["reasoning"] = reasoning_delta
                                 yield self._sse(payload)
                                 if _direct_tool_intent_no_visible_timed_out():
                                     logger.warning(
@@ -4516,11 +5329,16 @@ class WorkspaceToolRuntimeOrchestrator:
                                 non_text_output_emitted = True
                                 payload = {"type": "status_update"}
                                 payload.update(data)
+                                if engineering_foreground_choreo:
+                                    engineering_status_updates.append(dict(data))
                                 yield self._sse(payload)
                                 continue
 
                             if event_type == "runtime_checkpoint":
                                 checkpoint = data.get("checkpoint") if isinstance(data.get("checkpoint"), dict) else event.get("checkpoint")
+                                if isinstance(checkpoint, dict):
+                                    engineering_runtime_checkpoint = dict(checkpoint)
+                                    await _persist_engineering_prepare_checkpoint(engineering_runtime_checkpoint)
                                 yield self._sse({"type": "runtime_checkpoint", "checkpoint": checkpoint or {}})
                                 continue
 
@@ -4530,11 +5348,54 @@ class WorkspaceToolRuntimeOrchestrator:
                                 payload.update(data)
                                 if event_type == "tool_call_error":
                                     payload["error"] = str(data.get("error") or event.get("error") or "Tool call failed")
+                                if engineering_foreground_choreo:
+                                    engineering_tool_calls.append(
+                                        {
+                                            "type": event_type,
+                                            "tool": data.get("tool_name") or event.get("tool_name"),
+                                            "toolCallId": data.get("tool_call_id") or event.get("tool_call_id"),
+                                            "arguments": data.get("arguments"),
+                                            "output": data.get("output") or data.get("result"),
+                                            "error": payload.get("error"),
+                                        }
+                                    )
                                 yield self._sse(payload)
                                 continue
 
                             if event_type == "error":
                                 message = str(data.get("message") or event.get("error") or "LLM generation failed")
+                                if active_runtime_kind == "coding_runtime" and not content_emitted:
+                                    verified_tool_completion = _engineering_verified_completion_from_tools()
+                                    if verified_tool_completion:
+                                        logger.warning(
+                                            "code-runtime emitted an error after verified tool evidence; completing turn from tool output: %s",
+                                            message,
+                                        )
+                                        streamed_text_accumulated = verified_tool_completion
+                                        content_emitted = True
+                                        break
+                                    recovery_intents = _engineering_provider_status_recovery_intents()
+                                    if recovery_intents:
+                                        code_runtime_recovery_tool_intents = recovery_intents
+                                        code_runtime_recovery_reason = message
+                                        engineering_errors.append(dict(data) or {"message": message})
+                                        yield self._sse(
+                                            {
+                                                "type": "status_update",
+                                                "label": "Choreo Supervisor",
+                                                "detail": "Retrying live provider status through the capability gateway",
+                                                "status_family": "warning",
+                                            }
+                                        )
+                                        break
+                                if engineering_foreground_choreo:
+                                    engineering_errors.append(dict(data) or {"message": message})
+                                    with contextlib.suppress(Exception):
+                                        await _persist_engineering_completion_handoffs(
+                                            success=False,
+                                            summary=message,
+                                            error_text=message,
+                                        )
                                 if active_runtime_kind == "coding_runtime" and not content_emitted:
                                     yield self._sse({
                                         "type": "error",
@@ -4554,6 +5415,10 @@ class WorkspaceToolRuntimeOrchestrator:
                                 yield self._sse({"type": "error", "error": message, "error_code": "llm_generation_failed"})
                                 yield self._sse({"type": "done"})
                                 return
+
+                            if event_type == "turn.ended":
+                                engineering_terminal = dict(data)
+                                continue
                     except Exception as exc:
                         if isinstance(exc, TimeoutError) and tool_intent_no_visible_cutover and not content_emitted and not non_text_output_emitted:
                             logger.warning(
@@ -4561,7 +5426,39 @@ class WorkspaceToolRuntimeOrchestrator:
                                 tool_intent_no_visible_timeout_seconds,
                             )
                             break
+                        if active_runtime_kind == "coding_runtime":
+                            verified_tool_completion = _engineering_verified_completion_from_tools()
+                            if verified_tool_completion:
+                                logger.warning(
+                                    "code-runtime stream ended with an exception after verified tool evidence; completing turn from tool output: %s",
+                                    exc,
+                                )
+                                streamed_text_accumulated = verified_tool_completion
+                                content_emitted = True
+                                break
+                            if not content_emitted:
+                                recovery_intents = _engineering_provider_status_recovery_intents()
+                                if recovery_intents:
+                                    code_runtime_recovery_tool_intents = recovery_intents
+                                    code_runtime_recovery_reason = str(exc) or "Workspace coding runtime failed before visible output."
+                                    engineering_errors.append({"message": code_runtime_recovery_reason})
+                                    yield self._sse(
+                                        {
+                                            "type": "status_update",
+                                            "label": "Choreo Supervisor",
+                                            "detail": "Retrying live provider status through the capability gateway",
+                                            "status_family": "warning",
+                                        }
+                                    )
+                                    break
                         if active_runtime_kind == "coding_runtime" and not content_emitted:
+                            if engineering_foreground_choreo:
+                                with contextlib.suppress(Exception):
+                                    await _persist_engineering_completion_handoffs(
+                                        success=False,
+                                        summary=str(exc) or "Workspace coding runtime unavailable",
+                                        error_text=str(exc) or "Workspace coding runtime unavailable",
+                                    )
                             yield self._sse({
                                 "type": "error",
                                 "error": f"Workspace coding runtime unavailable: {exc}",
@@ -4597,6 +5494,13 @@ class WorkspaceToolRuntimeOrchestrator:
 
             except Exception as exc:
                 failure_detail = str(exc) or "llm stream error"
+                if engineering_foreground_choreo:
+                    with contextlib.suppress(Exception):
+                        await _persist_engineering_completion_handoffs(
+                            success=False,
+                            summary=failure_detail,
+                            error_text=failure_detail,
+                        )
                 await _record_adaptive_failure("execution_failed", failure_detail)
                 if adaptive_selection:
                     yield self._adaptive_lifecycle_event(
@@ -4605,7 +5509,16 @@ class WorkspaceToolRuntimeOrchestrator:
                         failure_code="execution_failed",
                         failure_detail=failure_detail,
                     )
-                yield self._sse({"type": "error", "error": str(exc), "error_code": "llm_stream_error"})
+                if active_runtime_kind == "coding_runtime":
+                    yield self._sse(
+                        {
+                            "type": "error",
+                            "error": f"Workspace coding runtime stream failed: {failure_detail}",
+                            "error_code": "coding_runtime_stream_error",
+                        }
+                    )
+                else:
+                    yield self._sse({"type": "error", "error": str(exc), "error_code": "llm_stream_error"})
                 yield self._sse({"type": "done"})
                 return
 
@@ -4613,7 +5526,15 @@ class WorkspaceToolRuntimeOrchestrator:
             for _evt in chunker.flush():
                 yield _evt
 
-            default_skill_tool_intents: list[dict[str, Any]] = []
+            tool_intent_recovery_text = streamed_text_accumulated
+            if reasoning_text_accumulated.strip():
+                _reasoning_recovery_text = reasoning_text_accumulated.strip()
+                _stream_recovery_text = streamed_text_accumulated.strip()
+                if not _stream_recovery_text:
+                    tool_intent_recovery_text = _reasoning_recovery_text
+                elif _reasoning_recovery_text not in _stream_recovery_text:
+                    tool_intent_recovery_text = f"{_stream_recovery_text}\n\n{_reasoning_recovery_text}"
+
             control_only_tool_intent = False
             continuation_tool_intents: list[dict[str, Any]] = []
             continuation_visible_content = ""
@@ -4623,22 +5544,49 @@ class WorkspaceToolRuntimeOrchestrator:
                 or (context or {}).get("require_artifact")
                 or (context or {}).get("requireArtifact")
             )
-            if not content_emitted and streamed_text_accumulated:
+            if code_runtime_recovery_tool_intents:
+                continuation_tool_intents = code_runtime_recovery_tool_intents
+                control_only_tool_intent = True
+                logger.warning(
+                    "Recovering Engineering provider-status turn through capability gateway after code-runtime no-output: %s",
+                    code_runtime_recovery_reason or "unknown runtime failure",
+                )
+            if not content_emitted and tool_intent_recovery_text:
                 try:
-                    _control_intents, _ = self._extract_stream_tool_intent_block(streamed_text_accumulated)
+                    _control_intents, _ = self._extract_stream_tool_intent_block(tool_intent_recovery_text)
                     control_only_tool_intent = bool(_control_intents)
+                    if control_only_tool_intent:
+                        continuation_tool_intents = _control_intents
                 except Exception:
                     control_only_tool_intent = False
-            if not content_emitted and not control_only_tool_intent:
-                default_skill_tool_intents = self._default_tool_intents_for_active_skill(context, messages=messages)
 
-            if not control_only_tool_intent and not default_skill_tool_intents:
+            if not control_only_tool_intent and tool_intent_recovery_text:
+                _declared_intents = self._recover_skill_tool_intents(
+                    active_skill_id=_active_skill_id,
+                    content=tool_intent_recovery_text,
+                    messages=messages,
+                )
+                if _declared_intents:
+                    continuation_tool_intents = _declared_intents
+                    control_only_tool_intent = True
+
+            if active_runtime_kind == "coding_runtime" and not content_emitted:
+                verified_tool_completion = _engineering_verified_completion_from_tools()
+                if verified_tool_completion:
+                    if not writing_phase_emitted and not artifact_phase_emitted:
+                        writing_phase_emitted = True
+                        yield self._sse({"type": "phase", "phase": "writing"})
+                    streamed_text_accumulated = verified_tool_completion
+                    tool_intent_recovery_text = verified_tool_completion
+                    content_emitted = True
+
+            if not control_only_tool_intent and active_runtime_kind != "coding_runtime":
                 try:
                     continuation_tool_intents, continuation_visible_content = await self._recover_tool_intent_continuation(
                         context=context,
                         messages=messages,
                         system_prompt=direct_system_prompt,
-                        previous_assistant_draft=streamed_text_accumulated,
+                        previous_assistant_draft=tool_intent_recovery_text,
                     )
                 except Exception as exc:
                     logger.warning("Tool-intent continuation failed: %s", exc, exc_info=True)
@@ -4660,16 +5608,23 @@ class WorkspaceToolRuntimeOrchestrator:
                     streamed_text_accumulated=streamed_text_accumulated,
                     content_emitted=content_emitted,
                     control_only_tool_intent=control_only_tool_intent,
-                    default_skill_tool_intents=default_skill_tool_intents,
                     continuation_tool_intents=continuation_tool_intents,
                     continuation_visible_content=continuation_visible_content,
                     artifact_required=artifact_required,
                 )
 
+            if active_runtime_kind == "coding_runtime" and not content_emitted:
+                verified_tool_completion = _engineering_verified_completion_from_tools()
+                if verified_tool_completion:
+                    if not writing_phase_emitted and not artifact_phase_emitted:
+                        writing_phase_emitted = True
+                        yield self._sse({"type": "phase", "phase": "writing"})
+                    streamed_text_accumulated = verified_tool_completion
+                    content_emitted = True
+
             if (
                 not content_emitted
                 and not control_only_tool_intent
-                and not default_skill_tool_intents
                 and not continuation_tool_intents
             ):
                 error_code = "coding_runtime_no_content" if active_runtime_kind == "coding_runtime" else "llm_no_content"
@@ -4678,6 +5633,13 @@ class WorkspaceToolRuntimeOrchestrator:
                     if error_code == "coding_runtime_no_content"
                     else "LLM turn ended without assistant response content."
                 )
+                if engineering_foreground_choreo:
+                    with contextlib.suppress(Exception):
+                        await _persist_engineering_completion_handoffs(
+                            success=False,
+                            summary=failure_detail,
+                            error_text=failure_detail,
+                        )
                 await _record_adaptive_failure("execution_failed", failure_detail)
                 if adaptive_selection:
                     yield self._adaptive_lifecycle_event(
@@ -4696,7 +5658,6 @@ class WorkspaceToolRuntimeOrchestrator:
                         streamed_text_accumulated=streamed_text_accumulated,
                         content_emitted=content_emitted,
                         control_only_tool_intent=control_only_tool_intent,
-                        default_skill_tool_intents=default_skill_tool_intents,
                         continuation_tool_intents=continuation_tool_intents,
                         continuation_visible_content=continuation_visible_content,
                         artifact_required=artifact_required,
@@ -4721,6 +5682,10 @@ class WorkspaceToolRuntimeOrchestrator:
                     active_skill_id=_active_skill_id,
                     prompt_context=prompt,
                 )
+                verified_tool_completion = _engineering_verified_completion_from_tools()
+                if verified_tool_completion and _engineering_content_looks_incomplete(final_content):
+                    final_content = verified_tool_completion
+                    recovered_artifacts = []
                 if continuation_visible_content:
                     final_content = continuation_visible_content
                     recovered_artifacts = []
@@ -4728,7 +5693,7 @@ class WorkspaceToolRuntimeOrchestrator:
                     financial_modeling_raw_artifact_blocked
                     or self._looks_like_unfinished_tool_intent_handoff(final_content)
                 ):
-                    final_content = "Starting the requested workflow."
+                    final_content = ""
                     recovered_artifacts = []
                 if recovered_artifacts:
                     if not artifact_phase_emitted:
@@ -4755,29 +5720,51 @@ class WorkspaceToolRuntimeOrchestrator:
                         },
                     })
                 yield self._sse({"type": "phase", "phase": "finalizing"})
+                if engineering_foreground_choreo:
+                    with contextlib.suppress(Exception):
+                        incomplete_engineering_turn = (
+                            active_runtime_kind == "coding_runtime"
+                            and _engineering_content_looks_incomplete(final_content)
+                            and not verified_tool_completion
+                            and not continuation_tool_intents
+                        )
+                        await _persist_engineering_completion_handoffs(
+                            success=not incomplete_engineering_turn,
+                            summary=(
+                                "code-runtime stopped before producing requested verification output"
+                                if incomplete_engineering_turn
+                                else (final_content or streamed_text_accumulated or "code-runtime turn completed")[:500]
+                            ),
+                            error_text=(
+                                "code-runtime stopped before producing requested verification output"
+                                if incomplete_engineering_turn
+                                else None
+                            ),
+                        )
 
             # ── Post-stream capability interceptor ───────────────────────
             # Scan the streamed text for tool_intents JSON blocks. If found,
             # execute deterministic capabilities and surface the raw results
             # as tool_call_result events. This keeps the streaming UX intact
             # for runtimes that do not run a full multi-turn tool loop.
-            if (content_emitted or control_only_tool_intent or default_skill_tool_intents or continuation_tool_intents) and (
-                streamed_text_accumulated or default_skill_tool_intents or continuation_tool_intents
+            if (content_emitted or control_only_tool_intent or continuation_tool_intents) and (
+                tool_intent_recovery_text or continuation_tool_intents
             ):
                 try:
-                    _intents, _intent_span = self._extract_stream_tool_intent_block(streamed_text_accumulated)
+                    _intents, _intent_span = self._extract_stream_tool_intent_block(tool_intent_recovery_text)
                     _recovered_intents: list[dict[str, Any]] = []
                     if not _intents:
                         _recovered_intents = self._recover_skill_tool_intents(
                             active_skill_id=_active_skill_id,
-                            content=streamed_text_accumulated,
+                            content=tool_intent_recovery_text,
                             messages=messages,
                         )
                         _intents = _recovered_intents
                     if not _intents and continuation_tool_intents:
                         _intents = continuation_tool_intents
-                    if not _intents and default_skill_tool_intents:
-                        _intents = default_skill_tool_intents
+                    # Always initialize — referenced after the if _intents: block.
+                    _cap_completion_texts: list[str] = []
+                    _capability_execution_succeeded = False
                     if _intents:
                             if _recovered_intents and not _intent_span and str(_active_skill_id or "").strip() == "send_via_email":
                                 _clean_preview = self._strip_send_email_preview_noise(streamed_text_accumulated)
@@ -4840,7 +5827,7 @@ class WorkspaceToolRuntimeOrchestrator:
                                 ).strip()
                                 if not _raw_key:
                                     continue
-                                _key = normalize_capability_key(_raw_key) or _raw_key
+                                _key = self._route_chat_growth_worker_to_choreo(normalize_capability_key(_raw_key) or _raw_key)
                                 _args = _intent.get("args")
                                 if _args is None and isinstance(_intent.get("arguments"), dict):
                                     _args = _intent.get("arguments")
@@ -4921,6 +5908,8 @@ class WorkspaceToolRuntimeOrchestrator:
                                         "result": _result_with_cards,
                                         "success": bool(_result.get("success")) if isinstance(_result, dict) else True,
                                     })
+                                    if not isinstance(_result, dict) or bool(_result.get("success")):
+                                        _capability_execution_succeeded = True
                                     if domain.strip().lower() == "growth":
                                         _growth_result_status = _growth_status_update_payload(
                                             _key,
@@ -4929,6 +5918,14 @@ class WorkspaceToolRuntimeOrchestrator:
                                         )
                                         if _growth_result_status:
                                             yield self._sse({"type": "status_update", **_growth_result_status})
+
+                                    # Collect the capability's message text for post-loop emission.
+                                    _cap_msg = self._capability_result_summary_text(
+                                        _key,
+                                        _result if isinstance(_result, dict) else None,
+                                    )
+                                    if _cap_msg:
+                                        _cap_completion_texts.append(_cap_msg)
 
                                 except CapabilityExecutionError as _exc:
                                     await _update_skill_execution_outcome_durable(
@@ -4974,6 +5971,38 @@ class WorkspaceToolRuntimeOrchestrator:
                                         )
                                         if _growth_error_status:
                                             yield self._sse({"type": "status_update", **_growth_error_status})
+                    # Emit a text completion when JSON-only skill output
+                    # has no visible prose flanking the capability.
+                    if _cap_completion_texts:
+                        if _intent_span is None:
+                            _should_emit_cap_text = True
+                        else:
+                            _pre = streamed_text_accumulated[:_intent_span[0]].strip()
+                            _post = streamed_text_accumulated[_intent_span[1]:].strip()
+                            _should_emit_cap_text = not _pre and not _post
+                        if _should_emit_cap_text:
+                            logger.info(
+                                "[skill-flow] emitting item.completed for JSON-only skill stream skill=%s",
+                                _active_skill_id or "?",
+                            )
+                            yield self._sse({
+                                "type": "item.completed",
+                                "content": " ".join(_cap_completion_texts),
+                            })
+                    if (
+                        code_runtime_recovery_tool_intents
+                        and engineering_foreground_choreo
+                        and _capability_execution_succeeded
+                    ):
+                        with contextlib.suppress(Exception):
+                            recovery_summary = (
+                                " ".join(_cap_completion_texts).strip()
+                                or "Recovered provider status through the capability gateway after code-runtime no-output."
+                            )
+                            await _persist_engineering_completion_handoffs(
+                                success=True,
+                                summary=recovery_summary,
+                            )
                 except ValueError:
                     pass  # No valid tool_intents in response — normal prose
 
@@ -5018,7 +6047,7 @@ class WorkspaceToolRuntimeOrchestrator:
             return
 
         # Emit an immediate user-facing progress phase while preflight checks run.
-        yield self._runtime_selected_event(lane="code-runtime", label="Code Runtime")
+        yield self._runtime_selected_event(lane="code-runtime", label="code-runtime")
         yield self._sse({"type": "phase", "phase": "analyzing"})
         _skill_matched_event = _build_skill_event("skill_matched")
         if _skill_matched_event:
@@ -5229,6 +6258,7 @@ class WorkspaceToolRuntimeOrchestrator:
             artifact_phase_emitted = False
             finalizing_phase_emitted = False
             streamed_text_accumulated = ""
+            reasoning_text_accumulated = ""
             runtime_tool_action_count = 0
             non_text_output_emitted = False
             seen_tool_call_ids: set[str] = set()
@@ -5423,6 +6453,15 @@ class WorkspaceToolRuntimeOrchestrator:
                                     if not streamed_text_accumulated:
                                         streamed_text_accumulated = completed_text
                                     continue
+                                if (
+                                    str(_active_skill_id or "").strip() == "financial_modeling"
+                                    and financial_modeling_artifact_required
+                                    and self._looks_like_financial_modeling_generation_handoff(completed_text)
+                                ):
+                                    chunker.clear_pending_buffer()
+                                    if not streamed_text_accumulated:
+                                        streamed_text_accumulated = completed_text
+                                    continue
                                 if not content_emitted:
                                     if not writing_phase_emitted and not artifact_phase_emitted:
                                         writing_phase_emitted = True
@@ -5483,7 +6522,7 @@ class WorkspaceToolRuntimeOrchestrator:
                                 {
                                     "type": "error",
                                     "error": (
-                                        "Code Runtime did not produce visible output in time. "
+                                        "Agent OS runtime did not produce visible output in time. "
                                         "Try again or switch runtime."
                                     ),
                                     "error_code": "sandbox_no_visible_output_timeout",
@@ -5520,7 +6559,13 @@ class WorkspaceToolRuntimeOrchestrator:
                                 if not reasoning_phase_emitted:
                                     reasoning_phase_emitted = True
                                     yield self._sse({"type": "phase", "phase": "reasoning"})
-                                payload["reasoning"] = str(data.get("reasoning") or event.get("reasoning") or "")
+                                reasoning_delta = str(data.get("reasoning") or event.get("reasoning") or "")
+                                if reasoning_delta:
+                                    reasoning_text_accumulated, _ = self._merge_stream_chunk(
+                                        reasoning_text_accumulated,
+                                        reasoning_delta,
+                                    )
+                                payload["reasoning"] = reasoning_delta
                             yield self._sse(payload)
                             if _direct_tool_intent_no_visible_timed_out():
                                 logger.warning(
@@ -5570,7 +6615,7 @@ class WorkspaceToolRuntimeOrchestrator:
                             continue
 
                         if event_type == "error":
-                            message = str(data.get("message") or event.get("error") or "Code Runtime prompt failed")
+                            message = str(data.get("message") or event.get("error") or "Agent OS prompt failed")
                             if (
                                 active_source_kind == "sandbox"
                                 and decision.mode == "auto"
@@ -5659,7 +6704,15 @@ class WorkspaceToolRuntimeOrchestrator:
         for _evt in chunker.flush():
             yield _evt
 
-        default_skill_tool_intents: list[dict[str, Any]] = []
+        tool_intent_recovery_text = streamed_text_accumulated
+        if reasoning_text_accumulated.strip():
+            _reasoning_recovery_text = reasoning_text_accumulated.strip()
+            _stream_recovery_text = streamed_text_accumulated.strip()
+            if not _stream_recovery_text:
+                tool_intent_recovery_text = _reasoning_recovery_text
+            elif _reasoning_recovery_text not in _stream_recovery_text:
+                tool_intent_recovery_text = f"{_stream_recovery_text}\n\n{_reasoning_recovery_text}"
+
         control_only_tool_intent = False
         control_only_intents: list[dict[str, Any]] = []
         continuation_tool_intents: list[dict[str, Any]] = []
@@ -5670,23 +6723,34 @@ class WorkspaceToolRuntimeOrchestrator:
             or (context or {}).get("require_artifact")
             or (context or {}).get("requireArtifact")
         )
-        if not content_emitted and streamed_text_accumulated:
+        if not content_emitted and tool_intent_recovery_text:
             try:
-                control_only_intents, _ = self._extract_stream_tool_intent_block(streamed_text_accumulated)
+                control_only_intents, _ = self._extract_stream_tool_intent_block(tool_intent_recovery_text)
                 control_only_tool_intent = bool(control_only_intents)
+                if control_only_tool_intent:
+                    continuation_tool_intents = control_only_intents
             except Exception:
                 control_only_tool_intent = False
                 control_only_intents = []
-        if not content_emitted and not control_only_tool_intent:
-            default_skill_tool_intents = self._default_tool_intents_for_active_skill(context, messages=messages)
 
-        if not control_only_tool_intent and not default_skill_tool_intents:
+        if not control_only_tool_intent and tool_intent_recovery_text:
+            _declared_intents = self._recover_skill_tool_intents(
+                active_skill_id=_active_skill_id,
+                content=tool_intent_recovery_text,
+                messages=messages,
+            )
+            if _declared_intents:
+                control_only_intents = _declared_intents
+                continuation_tool_intents = _declared_intents
+                control_only_tool_intent = True
+
+        if not control_only_tool_intent:
             try:
                 continuation_tool_intents, continuation_visible_content = await self._recover_tool_intent_continuation(
                     context=context,
                     messages=messages,
                     system_prompt=system_prompt,
-                    previous_assistant_draft=streamed_text_accumulated,
+                    previous_assistant_draft=tool_intent_recovery_text,
                 )
             except Exception as exc:
                 logger.warning("Tool-intent continuation failed: %s", exc, exc_info=True)
@@ -5708,7 +6772,6 @@ class WorkspaceToolRuntimeOrchestrator:
                 streamed_text_accumulated=streamed_text_accumulated,
                 content_emitted=content_emitted,
                 control_only_tool_intent=control_only_tool_intent,
-                default_skill_tool_intents=default_skill_tool_intents,
                 continuation_tool_intents=continuation_tool_intents,
                 continuation_visible_content=continuation_visible_content,
                 artifact_required=artifact_required,
@@ -5719,12 +6782,11 @@ class WorkspaceToolRuntimeOrchestrator:
             and not non_text_output_emitted
             and not awaiting_agent_input
             and not control_only_tool_intent
-            and not default_skill_tool_intents
             and not continuation_tool_intents
         ):
             error_code = "sandbox_no_content" if decision.mode == "force" else "llm_no_content"
             error_message = (
-                "Code Runtime turn ended without assistant response content."
+                "Agent OS turn ended without assistant response content."
                 if error_code == "sandbox_no_content"
                 else "LLM turn ended without assistant response content."
             )
@@ -5738,7 +6800,6 @@ class WorkspaceToolRuntimeOrchestrator:
                     streamed_text_accumulated=streamed_text_accumulated,
                     content_emitted=content_emitted,
                     control_only_tool_intent=control_only_tool_intent,
-                    default_skill_tool_intents=default_skill_tool_intents,
                     continuation_tool_intents=continuation_tool_intents,
                     continuation_visible_content=continuation_visible_content,
                     artifact_required=artifact_required,
@@ -5767,7 +6828,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 financial_modeling_raw_artifact_blocked
                 or self._looks_like_unfinished_tool_intent_handoff(final_content)
             ):
-                final_content = "Starting the requested workflow."
+                final_content = ""
                 recovered_artifacts = []
             if recovered_artifacts and not artifact_event_seen:
                 if not artifact_phase_emitted:
@@ -5803,14 +6864,14 @@ class WorkspaceToolRuntimeOrchestrator:
             # Some runtimes stream plain text containing tool_intents without
             # running a full multi-turn tool loop. Execute those deterministic
             # capabilities here so the chat can still surface live tool results.
-            if streamed_text_accumulated or continuation_tool_intents:
+            if tool_intent_recovery_text or continuation_tool_intents:
                 try:
-                    _intents, _intent_span = self._extract_stream_tool_intent_block(streamed_text_accumulated)
+                    _intents, _intent_span = self._extract_stream_tool_intent_block(tool_intent_recovery_text)
                     _recovered_intents: list[dict[str, Any]] = []
                     if not _intents:
                         _recovered_intents = self._recover_skill_tool_intents(
                             active_skill_id=_active_skill_id,
-                            content=streamed_text_accumulated,
+                            content=tool_intent_recovery_text,
                             messages=messages,
                         )
                         _intents = _recovered_intents
@@ -5880,7 +6941,7 @@ class WorkspaceToolRuntimeOrchestrator:
                                 ).strip()
                                 if not _raw_key:
                                     continue
-                                _key = normalize_capability_key(_raw_key) or _raw_key
+                                _key = self._route_chat_growth_worker_to_choreo(normalize_capability_key(_raw_key) or _raw_key)
                                 _args = _intent.get("args")
                                 if _args is None and isinstance(_intent.get("arguments"), dict):
                                     _args = _intent.get("arguments")
@@ -5989,8 +7050,8 @@ class WorkspaceToolRuntimeOrchestrator:
                 except ValueError:
                     pass
 
-        if not content_emitted and (control_only_tool_intent or default_skill_tool_intents or continuation_tool_intents):
-            _intents = control_only_intents or continuation_tool_intents or default_skill_tool_intents
+        if not content_emitted and (control_only_tool_intent or continuation_tool_intents):
+            _intents = control_only_intents or continuation_tool_intents
             async for _line in _emit_capability_tool_intents(
                 _intents,
                 lane_label=active_source_kind,

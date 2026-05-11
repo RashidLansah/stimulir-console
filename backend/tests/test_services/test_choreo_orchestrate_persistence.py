@@ -29,6 +29,7 @@ from app.services.choreo_orchestrate.repository import (
 )
 from app.services.choreo_orchestrate.sinks import (
     fan_out,
+    make_db_sink,
     make_logging_sink,
 )
 
@@ -235,6 +236,74 @@ async def test_update_plan_state_writes_status_dict():
 
 
 @pytest.mark.asyncio
+async def test_checkpoint_handoff_state_updates_one_task_from_plan_attempt_budget():
+    fake_plan_row = MagicMock()
+    fake_plan_row.plan_json = _sample_plan().model_dump(mode="json")
+    fake_plan_row.state_json = {
+        "contract-review": "pending",
+        "verify-contract-review": "pending",
+    }
+
+    fetched = MagicMock()
+    fetched.scalar_one = MagicMock(return_value=fake_plan_row)
+
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=fetched)
+
+    repo = ChoreoOrchestrateRepository()
+    await repo.checkpoint_handoff_state(
+        db,
+        plan_id=uuid4(),
+        handoff=_sample_handoff(HandoffStatus.SUCCESS),
+    )
+
+    assert fake_plan_row.state_json == {
+        "contract-review": "success",
+        "verify-contract-review": "pending",
+    }
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_handoff_state_keeps_retryable_failure_pending_until_attempts_exhausted():
+    plan = _sample_plan().model_copy(
+        update={
+            "tasks": [
+                Task(
+                    name="contract-review",
+                    type=TaskType.WORKER,
+                    scoped_goal="run the contract review skill",
+                    max_attempts=2,
+                )
+            ]
+        }
+    )
+    fake_plan_row = MagicMock()
+    fake_plan_row.plan_json = plan.model_dump(mode="json")
+    fake_plan_row.state_json = {"contract-review": "pending"}
+
+    fetched = MagicMock()
+    fetched.scalar_one = MagicMock(return_value=fake_plan_row)
+
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=fetched)
+
+    repo = ChoreoOrchestrateRepository()
+    await repo.checkpoint_handoff_state(
+        db,
+        plan_id=uuid4(),
+        handoff=_sample_handoff(HandoffStatus.FAILURE),
+    )
+    assert fake_plan_row.state_json == {"contract-review": "pending"}
+
+    await repo.checkpoint_handoff_state(
+        db,
+        plan_id=uuid4(),
+        handoff=_sample_handoff(HandoffStatus.FAILURE).model_copy(update={"attempt": 2}),
+    )
+    assert fake_plan_row.state_json == {"contract-review": "error"}
+
+
+@pytest.mark.asyncio
 async def test_set_andon_toggles_flag_on_loaded_row():
     fake_plan_row = MagicMock()
     fake_plan_row.andon = False
@@ -248,6 +317,18 @@ async def test_set_andon_toggles_flag_on_loaded_row():
     repo = ChoreoOrchestrateRepository()
     await repo.set_andon(db, plan_id=uuid4(), andon=True)
     assert fake_plan_row.andon is True
+
+
+@pytest.mark.asyncio
+async def test_is_andon_raised_reads_flag():
+    fetched = MagicMock()
+    fetched.scalar_one = MagicMock(return_value=True)
+
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=fetched)
+
+    repo = ChoreoOrchestrateRepository()
+    assert await repo.is_andon_raised(db, plan_id=uuid4()) is True
 
 
 # --------------------------- Sink helpers ---------------------------
@@ -290,6 +371,39 @@ async def test_fan_out_swallows_sink_failures_and_continues():
     await fan(_sample_handoff())
     # all three fired even though `bad` raised
     assert seen == ["good", "bad", "also_good"]
+
+
+@pytest.mark.asyncio
+async def test_db_sink_persists_handoff_and_checkpoint_state(monkeypatch):
+    fake_db = AsyncMock()
+    fake_db.commit = AsyncMock()
+    fake_db.rollback = AsyncMock()
+
+    class _SessionCM:
+        async def __aenter__(self):
+            return fake_db
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(
+        "app.services.choreo_orchestrate.sinks.get_async_session",
+        lambda: _SessionCM(),
+    )
+
+    fake_repo = MagicMock()
+    fake_repo.persist_handoff = AsyncMock()
+    fake_repo.checkpoint_handoff_state = AsyncMock()
+
+    plan_id = uuid4()
+    handoff = _sample_handoff()
+    sink = make_db_sink(plan_id, repository=fake_repo)
+    await sink(handoff)
+
+    fake_repo.persist_handoff.assert_awaited_once_with(fake_db, plan_id, handoff)
+    fake_repo.checkpoint_handoff_state.assert_awaited_once_with(fake_db, plan_id, handoff)
+    fake_db.commit.assert_awaited_once()
+    fake_db.rollback.assert_not_awaited()
 
 
 # --------------------------- Runner + Repository wiring ---------------------------

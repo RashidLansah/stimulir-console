@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from dataclasses import dataclass
+import logging
+import os
+import shlex
+from pathlib import Path
 from typing import Optional
 
 from app.core.config import settings
@@ -76,6 +79,7 @@ class RuntimeTasks:
     truelayer_sync_task: Optional[asyncio.Task] = None
     truelayer_consent_reminder_task: Optional[asyncio.Task] = None
     plaid_sync_task: Optional[asyncio.Task] = None
+    agent_os_runtime_process: Optional[asyncio.subprocess.Process] = None
 
     def iter_tasks(self):
         for task in (
@@ -102,6 +106,91 @@ class RuntimeTasks:
         ):
             if task:
                 yield task
+
+
+async def start_agent_os_runtime_process() -> Optional[asyncio.subprocess.Process]:
+    if not getattr(settings, "AGENT_OS_RUNTIME_ENABLED", True):
+        return None
+    if not getattr(settings, "AGENT_OS_RUNTIME_AUTOSTART", True):
+        return None
+
+    backend_root = Path(__file__).resolve().parents[2]
+    runtime_dir = backend_root / "agent-os-runtime"
+    command = str(getattr(settings, "AGENT_OS_RUNTIME_COMMAND", "") or "").strip()
+    if command:
+        argv = shlex.split(command)
+        cwd = str(runtime_dir)
+    else:
+        argv = ["npm", "--prefix", str(runtime_dir), "run", "dev"]
+        cwd = str(backend_root)
+
+    agent_os_model = str(
+        getattr(settings, "AGENT_OS_RUNTIME_MODEL", "")
+        or getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "")
+        or "MiniMaxAI/MiniMax-M2.5"
+    )
+    code_runtime_model = str(
+        getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "")
+        or "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5"
+    )
+    hybrie_api_url = str(
+        getattr(settings, "AGENT_OS_RUNTIME_HYBRIE_BASE_URL", "")
+        or getattr(settings, "HYBRIE_API_URL", "")
+    )
+    hybrie_endpoint = str(getattr(settings, "HYBRIE_ENDPOINT", "") or hybrie_api_url)
+    hybrie_api_key = str(
+        getattr(settings, "AGENT_OS_RUNTIME_HYBRIE_API_KEY", "")
+        or getattr(settings, "HYBRIE_API_KEY", "")
+    )
+
+    env = os.environ.copy()
+    env.setdefault("AGENT_OS_RUNTIME_HOST", str(getattr(settings, "AGENT_OS_RUNTIME_HOST", "127.0.0.1")))
+    env.setdefault("AGENT_OS_RUNTIME_PORT", str(getattr(settings, "AGENT_OS_RUNTIME_PORT", 2478)))
+    env.setdefault("AGENT_OS_RUNTIME_PROVIDER", str(getattr(settings, "AGENT_OS_RUNTIME_PROVIDER", "hybrie")))
+    env.setdefault("AGENT_OS_RUNTIME_MODEL", agent_os_model)
+    env.setdefault("AGENT_OS_RUNTIME_THINKING_LEVEL", str(getattr(settings, "AGENT_OS_RUNTIME_THINKING_LEVEL", "off")))
+    if str(getattr(settings, "AGENT_OS_RUNTIME_HYBRIE_EXECUTION_MODE", "") or "").strip():
+        env.setdefault(
+            "AGENT_OS_RUNTIME_HYBRIE_EXECUTION_MODE",
+            str(getattr(settings, "AGENT_OS_RUNTIME_HYBRIE_EXECUTION_MODE", "")),
+        )
+    if hybrie_api_url:
+        openai_base_url = hybrie_api_url.rstrip("/")
+        if not openai_base_url.endswith("/v1"):
+            openai_base_url = f"{openai_base_url}/v1"
+        env.setdefault("AGENT_OS_RUNTIME_HYBRIE_BASE_URL", hybrie_api_url)
+        env.setdefault("HYBRIE_API_URL", hybrie_api_url)
+        env.setdefault("OPENAI_BASE_URL", openai_base_url)
+    if hybrie_endpoint:
+        env.setdefault("HYBRIE_ENDPOINT", hybrie_endpoint)
+    if hybrie_api_key:
+        env.setdefault("AGENT_OS_RUNTIME_HYBRIE_API_KEY", hybrie_api_key)
+        env.setdefault("HYBRIE_API_KEY", hybrie_api_key)
+        env.setdefault("OPENAI_API_KEY", hybrie_api_key)
+    env.setdefault("STIMULIR_AGENT_OS_S3_BUCKET", str(getattr(settings, "STIMULIR_AGENT_OS_S3_BUCKET", "")))
+    env.setdefault("STIMULIR_AGENT_OS_S3_PREFIX", str(getattr(settings, "STIMULIR_AGENT_OS_S3_PREFIX", "agent-os")))
+    env.setdefault("STIMULIR_AGENT_OS_S3_REGION", str(getattr(settings, "STIMULIR_AGENT_OS_S3_REGION", "")))
+    env.setdefault("CODE_RUNTIME_API_KEY", str(getattr(settings, "CODE_RUNTIME_API_KEY", "")))
+    env.setdefault("CODE_RUNTIME_DEFAULT_MODEL", code_runtime_model)
+    env.setdefault("DEFAULT_AGENT_MODEL", str(getattr(settings, "DEFAULT_AGENT_MODEL", "MiniMaxAI/MiniMax-M2.5")))
+
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=cwd,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        logger.error("Agent OS runtime start failed: %s", exc)
+        return None
+
+    logger.info(
+        "Started Agent OS TS runtime pid=%s url=http://%s:%s",
+        process.pid,
+        env.get("AGENT_OS_RUNTIME_HOST"),
+        env.get("AGENT_OS_RUNTIME_PORT"),
+    )
+    return process
 
 
 async def sync_prompts() -> None:
@@ -154,6 +243,9 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
     run_growth = includes_role(app_role, "worker-growth")
     run_scheduler = includes_role(app_role, "scheduler")
 
+    if includes_role(app_role, "api"):
+        tasks.agent_os_runtime_process = await start_agent_os_runtime_process()
+
     if run_research:
         if settings.CHOREO_ENABLED:
             if getattr(settings, "BOOKKEEPER_ENABLED", False):
@@ -189,11 +281,13 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
         if settings.CHOREO_ENABLED:
             from app.services import bookkeeper_worker  # noqa: F401
             from app.services import accounting_publish_worker  # noqa: F401
+            from app.services import choreo_orchestrate_worker  # noqa: F401
             from app.services.choreo_worker import start_choreo_worker, start_lease_cleanup_worker
             from app.services.bookkeeper_worker import start_bookkeeper_lease_watchdog
 
             # In choreo mode, bookkeeper functions are served by the shared choreo worker.
-            # Ensure the worker is running even if this process is dedicated to bookkeeper.
+            # Register generic Choreo orchestration too so finance-model plans
+            # do not depend on a separate research worker process.
             if tasks.lease_cleanup_task is None and not getattr(settings, "WORKER_RUNTIME_DURABLE_ENABLED", False):
                 tasks.lease_cleanup_task = asyncio.create_task(start_lease_cleanup_worker())
             if tasks.choreo_worker_task is None:
@@ -327,6 +421,16 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
 
 
 async def stop_runtime_tasks(tasks: RuntimeTasks) -> None:
+    if tasks.agent_os_runtime_process is not None:
+        process = tasks.agent_os_runtime_process
+        if process.returncode is None:
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+
     for task in tasks.iter_tasks():
         task.cancel()
 

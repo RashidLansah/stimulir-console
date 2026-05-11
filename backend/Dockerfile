@@ -6,10 +6,21 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 
 WORKDIR /app
 
+# Install Node 22 before system dependencies so the embedded Agent OS/Pi runtime
+# does not fall back to Debian's older Node package.
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    curl \
+    gnupg \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && rm -rf /var/lib/apt/lists/*
+
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
     build-essential \
     curl \
+    git \
+    nodejs \
     libpq-dev \
     libnss3 \
     libnspr4 \
@@ -41,6 +52,9 @@ RUN mkdir -p /opt/playwright-browsers /tmp/browser-sessions
 
 # Copy application code
 COPY . /app/
+
+# Install the embedded TypeScript Agent OS runtime used by the backend process.
+RUN if [ -d /app/agent-os-runtime ]; then npm --prefix /app/agent-os-runtime ci; fi
 
 # Expose FastAPI port
 EXPOSE 8000

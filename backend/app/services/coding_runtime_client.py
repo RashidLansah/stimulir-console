@@ -28,8 +28,7 @@ class CodingRuntimeClientError(RuntimeError):
 
 
 class CodingRuntimeClient:
-    """HTTP client for the code-runtime service.
-    """
+    """HTTP client for the backend-embedded Agent OS runtime compatibility API."""
 
     def __init__(
         self,
@@ -37,6 +36,7 @@ class CodingRuntimeClient:
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         timeout_seconds: Optional[float] = None,
+        stream_timeout_seconds: Optional[float] = None,
     ) -> None:
         self._base_url = str(
             base_url
@@ -52,6 +52,11 @@ class CodingRuntimeClient:
             timeout_seconds
             or getattr(settings, "CODE_RUNTIME_TIMEOUT_SECONDS", 0)
             or 90
+        )
+        self._stream_timeout_seconds = float(
+            stream_timeout_seconds
+            or getattr(settings, "CODE_RUNTIME_STREAM_TIMEOUT_SECONDS", 0)
+            or max(self._timeout_seconds, 900)
         )
 
     def is_configured(self) -> bool:
@@ -194,7 +199,13 @@ class CodingRuntimeClient:
         if not self.is_configured():
             raise CodingRuntimeClientError("Coding runtime base URL is not configured")
         url = f"{self._base_url}/v1/sessions/{session_id}/events/sse"
-        async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
+        stream_timeout = httpx.Timeout(
+            self._stream_timeout_seconds,
+            connect=min(self._timeout_seconds, 30.0),
+            write=self._timeout_seconds,
+            pool=self._timeout_seconds,
+        )
+        async with httpx.AsyncClient(timeout=stream_timeout) as client:
             async with client.stream(
                 "GET",
                 url,

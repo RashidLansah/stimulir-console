@@ -1,0 +1,23 @@
+{
+  "id": "hybrie_multimodal_integration",
+  "name": "Hybrie Multimodal Integration",
+  "domain": "engineering_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "integrate hybrie",
+    "hybrie integration",
+    "use hybrie",
+    "hybrie multimodal",
+    "multimodal support",
+    "hybrie p2p",
+    "hybrie grpc",
+    "local inference harness",
+    "heterogeneous inference",
+    "adaptive compute integration",
+    "tenant adapters",
+    "hybrie runtime"
+  ],
+  "output_format": "prose",
+  "requires_data": [],
+  "inline": false
+}

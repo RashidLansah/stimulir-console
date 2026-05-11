@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import sys
 import types
 
@@ -126,6 +127,54 @@ def _inject_scheduler_module(monkeypatch, module_name: str, run_loop) -> None:
     module = types.ModuleType(module_name)
     module.run_loop = run_loop
     monkeypatch.setitem(sys.modules, module_name, module)
+
+
+@pytest.mark.asyncio
+async def test_bookkeeper_choreo_role_registers_orchestrate_worker(monkeypatch):
+    imported_fromlists: list[tuple[str, tuple[str, ...]]] = []
+    real_import = builtins.__import__
+
+    def _tracking_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "app.services" and fromlist:
+            imported_fromlists.append((name, tuple(str(item) for item in fromlist)))
+        return real_import(name, globals, locals, fromlist, level)
+
+    async def _sleep_forever():
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise
+
+    fake_bookkeeper = types.ModuleType("app.services.bookkeeper_worker")
+    fake_bookkeeper.start_bookkeeper_lease_watchdog = _sleep_forever
+    fake_accounting = types.ModuleType("app.services.accounting_publish_worker")
+    fake_orchestrate = types.ModuleType("app.services.choreo_orchestrate_worker")
+    fake_choreo_worker = types.ModuleType("app.services.choreo_worker")
+    fake_choreo_worker.start_choreo_worker = _sleep_forever
+    fake_choreo_worker.start_lease_cleanup_worker = _sleep_forever
+
+    monkeypatch.setitem(sys.modules, "app.services.bookkeeper_worker", fake_bookkeeper)
+    monkeypatch.setitem(sys.modules, "app.services.accounting_publish_worker", fake_accounting)
+    monkeypatch.setitem(sys.modules, "app.services.choreo_orchestrate_worker", fake_orchestrate)
+    monkeypatch.setitem(sys.modules, "app.services.choreo_worker", fake_choreo_worker)
+    monkeypatch.setattr(builtins, "__import__", _tracking_import)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.CHOREO_ENABLED", True, raising=False)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.BOOKKEEPER_ENABLED", True, raising=False)
+    monkeypatch.setattr(
+        "app.services.runtime_launcher.settings.WORKER_RUNTIME_DURABLE_ENABLED",
+        True,
+        raising=False,
+    )
+
+    tasks = await start_runtime_tasks("worker-bookkeeper")
+    try:
+        assert tasks.choreo_worker_task is not None
+        assert any(
+            "choreo_orchestrate_worker" in fromlist
+            for _name, fromlist in imported_fromlists
+        )
+    finally:
+        await stop_runtime_tasks(tasks)
 
 
 @pytest.mark.asyncio

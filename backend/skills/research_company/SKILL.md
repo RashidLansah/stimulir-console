@@ -7,7 +7,7 @@
 - User provides a market, ICP, company list, or URLs and asks for fit scoring.
 
 ## Output format
-This skill uses **tool_intents** to dispatch the Growth worker named `Research`.
+This skill uses **tool_intents** to dispatch the Growth worker named `Research` through Choreo.
 
 Do not generate the research table yourself in chat. The worker owns company discovery, browser-use enrichment, Serper-backed search, durable artifact persistence, and the inline ext-app card. The completed card should include:
 - `gridArtifact` for the scored company spreadsheet.
@@ -15,11 +15,11 @@ Do not generate the research table yourself in chat. The worker owns company dis
 
 ## Available capability
 
-### run_growth_research
-Queue the Growth Research worker.
+### run_choreo_growth_research
+Queue the Growth Research worker through Choreo.
 
 ```json
-{"tool_intents": [{"tool": "run_growth_research", "args": {"query": "Find AI-native finance operations companies that need adaptive workflow automation", "icpContext": "B2B SaaS finance teams, operators, workflow automation, month-end close", "maxResults": 50}}]}
+{"tool_intents": [{"tool": "run_choreo_growth_research", "args": {"query": "Find AI-native finance operations companies that need adaptive workflow automation", "icpContext": "B2B SaaS finance teams, operators, workflow automation, month-end close", "maxResults": 50}}]}
 ```
 
 Arguments:
@@ -41,7 +41,7 @@ Example:
 ```
 I’ll queue the Research worker to discover and score target companies for that ICP.
 
-{"tool_intents": [{"tool": "run_growth_research", "args": {"query": "AI-native finance operations teams using browser automation", "icpContext": "Finance and ops teams with month-end close, reporting, and workflow automation pain", "maxResults": 50, "artifactName": "Finance Ops Target Company Research"}}]}
+{"tool_intents": [{"tool": "run_choreo_growth_research", "args": {"query": "AI-native finance operations teams using browser automation", "icpContext": "Finance and ops teams with month-end close, reporting, and workflow automation pain", "maxResults": 50, "artifactName": "Finance Ops Target Company Research"}}]}
 
 The worker will post progress in chat and return both a grid artifact and an HTML research report.
 ```
@@ -50,6 +50,6 @@ The worker will post progress in chat and return both a grid artifact and an HTM
 - Keep `query` short and specific; place detailed fit criteria in `icpContext`.
 - If the user provides company names, pass them in `companies` rather than embedding them only in prose.
 - If the user provides URLs, pass them in `targetUrls`.
-- If the user asks for a spreadsheet, table, sheet, CSV, or grid, still use `run_growth_research`; the worker returns the grid artifact.
-- If the user asks for HTML, report, page, or browser-view output, still use `run_growth_research`; the worker returns the HTML artifact.
+- If the user asks for a spreadsheet, table, sheet, CSV, or grid, still use `run_choreo_growth_research`; the worker returns the grid artifact.
+- If the user asks for HTML, report, page, or browser-view output, still use `run_choreo_growth_research`; the worker returns the HTML artifact.
 - Do not invent task ids, artifact ids, or completion status. The capability returns those.

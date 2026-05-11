@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_async_session
 from app.models.agent_trace import (
     AgentChat,
+    AgentChatBranch,
     AgentDebugLog,
     AgentMessage,
     AgentToolCall,
@@ -347,6 +348,25 @@ class ContextStudioTranscriptAccumulator:
             return
 
         if event_type == "widget_block":
+            artifact = _coerce_json_dict(payload.get("artifact") or payload.get("data", {}).get("artifact"))
+            if artifact:
+                artifact_content = str(artifact.get("content") or "")
+                if artifact_content:
+                    artifact_key = str(artifact.get("identifier") or artifact.get("id") or "").strip()
+                    if not artifact_key or not any(
+                        str(existing.get("identifier") or existing.get("id") or "").strip() == artifact_key
+                        for existing in self.artifacts
+                    ):
+                        self.artifacts.append(artifact)
+                    self.parts.append(
+                        {
+                            "type": "widget",
+                            "html": artifact_content,
+                            "streaming": False,
+                            "widgetId": artifact_key or None,
+                        }
+                    )
+                    return
             html = str(payload.get("content") or payload.get("html") or payload.get("data", {}).get("content") or "")
             if html:
                 self.parts.append({"type": "widget", "html": html, "streaming": False})
@@ -355,7 +375,12 @@ class ContextStudioTranscriptAccumulator:
         if event_type == "artifact_complete":
             artifact = _coerce_json_dict(payload.get("artifact") or payload.get("data", {}).get("artifact"))
             if artifact:
-                self.artifacts.append(artifact)
+                artifact_key = str(artifact.get("identifier") or artifact.get("id") or "").strip()
+                if not artifact_key or not any(
+                    str(existing.get("identifier") or existing.get("id") or "").strip() == artifact_key
+                    for existing in self.artifacts
+                ):
+                    self.artifacts.append(artifact)
             return
 
         if event_type == "error":
@@ -719,36 +744,175 @@ class ContextStudioRunRecorder:
         self.db.add(self.chat)
         await self.db.flush()
 
-    async def _append_turn_messages(self) -> None:
+    async def _load_or_create_active_branch(self) -> AgentChatBranch:
         if self.chat is None:
-            raise RuntimeError("Recorder chat must be initialized before appending messages")
+            raise RuntimeError("Recorder chat must be initialized before resolving a branch")
 
+        requested_branch_id = _clean_optional_uuid(
+            self.context.get("branch_id")
+            or self.context.get("branchId")
+            or self.context.get("chat_branch_id")
+            or self.context.get("chatBranchId")
+        )
+        branch: AgentChatBranch | None = None
+        if requested_branch_id:
+            branch = await self.db.get(AgentChatBranch, requested_branch_id)
+            if branch is not None and branch.chat_id != self.chat.id:
+                branch = None
+        if branch is None and self.chat.active_branch_id:
+            branch = await self.db.get(AgentChatBranch, self.chat.active_branch_id)
+            if branch is not None and branch.chat_id != self.chat.id:
+                branch = None
+        if branch is not None:
+            self.chat.active_branch_id = branch.id
+            return branch
+
+        latest_result = await self.db.execute(
+            select(AgentMessage)
+            .where(AgentMessage.chat_id == self.chat.id)
+            .order_by(AgentMessage.sequence_number.desc(), AgentMessage.created_at.desc(), AgentMessage.id.desc())
+            .limit(1)
+        )
+        latest_message = latest_result.scalar_one_or_none()
+        branch = AgentChatBranch(
+            chat_id=self.chat.id,
+            active_leaf_message_id=latest_message.id if latest_message else None,
+        )
+        self.db.add(branch)
+        await self.db.flush()
+        self.chat.active_branch_id = branch.id
+        if latest_message and latest_message.branch_id is None:
+            # Legacy transcript rows become the root branch lazily if the DB
+            # has not been backfilled yet.
+            ordered_result = await self.db.execute(
+                select(AgentMessage)
+                .where(AgentMessage.chat_id == self.chat.id)
+                .order_by(AgentMessage.sequence_number.asc(), AgentMessage.created_at.asc(), AgentMessage.id.asc())
+            )
+            previous_id: UUID | None = None
+            for index, message in enumerate(list(ordered_result.scalars().all())):
+                message.branch_id = branch.id
+                message.parent_message_id = previous_id
+                message.source_message_id = message.source_message_id or message.id
+                message.version_index = int(message.version_index or 1)
+                message.turn_index = int(message.turn_index if message.turn_index is not None else max(0, index // 2))
+                previous_id = message.id
+        return branch
+
+    async def _next_message_sequence(self) -> int:
+        if self.chat is None:
+            return 0
         max_sequence_result = await self.db.execute(
             select(func.max(AgentMessage.sequence_number)).where(AgentMessage.chat_id == self.chat.id)
         )
         max_sequence = max_sequence_result.scalar_one_or_none()
-        next_sequence = int(max_sequence or -1) + 1
+        return int(max_sequence or -1) + 1
 
+    async def _next_turn_index(self) -> int:
+        if self.chat is None:
+            return 0
+        max_turn_result = await self.db.execute(
+            select(func.max(AgentMessage.turn_index)).where(AgentMessage.chat_id == self.chat.id)
+        )
+        max_turn = max_turn_result.scalar_one_or_none()
+        return int(max_turn if max_turn is not None else -1) + 1
+
+    async def _next_sibling_version(
+        self,
+        *,
+        role: MessageRole,
+        parent_message_id: UUID | None,
+        source_message_id: UUID | None,
+    ) -> int:
+        if self.chat is None:
+            return 1
+        stmt = select(func.max(AgentMessage.version_index)).where(
+            AgentMessage.chat_id == self.chat.id,
+            AgentMessage.role == role,
+        )
+        if parent_message_id is None:
+            stmt = stmt.where(AgentMessage.parent_message_id.is_(None))
+        else:
+            stmt = stmt.where(AgentMessage.parent_message_id == parent_message_id)
+        if source_message_id is None:
+            stmt = stmt.where(AgentMessage.source_message_id.is_(None))
+        else:
+            stmt = stmt.where(AgentMessage.source_message_id == source_message_id)
+        max_version = (await self.db.execute(stmt)).scalar_one_or_none()
+        return int(max_version or 0) + 1
+
+    async def _append_turn_messages(self) -> None:
+        if self.chat is None:
+            raise RuntimeError("Recorder chat must be initialized before appending messages")
+
+        branch = await self._load_or_create_active_branch()
+        next_sequence = await self._next_message_sequence()
         latest_user_content = self._latest_user_message_content()
-        if latest_user_content:
+        reply_to_message_id = _clean_optional_uuid(
+            self.context.get("reply_to_message_id")
+            or self.context.get("replyToMessageId")
+        )
+        regenerated_from_message_id = _clean_optional_uuid(
+            self.context.get("regenerated_from_message_id")
+            or self.context.get("regeneratedFromMessageId")
+        )
+
+        if reply_to_message_id:
+            existing_user = await self.db.get(AgentMessage, reply_to_message_id)
+            if (
+                existing_user is not None
+                and existing_user.chat_id == self.chat.id
+                and getattr(existing_user.role, "value", existing_user.role) == MessageRole.USER.value
+            ):
+                self.user_message = existing_user
+
+        if latest_user_content and self.user_message is None:
+            user_turn_index = await self._next_turn_index()
             self.user_message = AgentMessage(
                 chat_id=self.chat.id,
+                branch_id=branch.id,
+                parent_message_id=branch.active_leaf_message_id,
                 role=MessageRole.USER,
                 content=latest_user_content,
                 sequence_number=next_sequence,
+                version_index=1,
+                turn_index=user_turn_index,
             )
             self.db.add(self.user_message)
             next_sequence += 1
+            await self.db.flush()
+            self.user_message.source_message_id = self.user_message.id
 
+        assistant_parent_id = self.user_message.id if self.user_message is not None else branch.active_leaf_message_id
+        assistant_source_id: UUID | None = None
+        if regenerated_from_message_id:
+            regenerated_source = await self.db.get(AgentMessage, regenerated_from_message_id)
+            if regenerated_source is not None and regenerated_source.chat_id == self.chat.id:
+                assistant_source_id = regenerated_source.source_message_id or regenerated_source.id
+        assistant_version_index = await self._next_sibling_version(
+            role=MessageRole.ASSISTANT,
+            parent_message_id=assistant_parent_id,
+            source_message_id=assistant_source_id,
+        )
         self.assistant_message = AgentMessage(
             chat_id=self.chat.id,
+            branch_id=branch.id,
+            parent_message_id=assistant_parent_id,
+            source_message_id=assistant_source_id,
             role=MessageRole.ASSISTANT,
             content="",
             json_response={},
             sequence_number=next_sequence,
+            version_index=assistant_version_index,
+            turn_index=self.user_message.turn_index if self.user_message is not None else await self._next_turn_index(),
         )
         self.db.add(self.assistant_message)
         await self.db.flush()
+        if self.assistant_message.source_message_id is None:
+            self.assistant_message.source_message_id = self.assistant_message.id
+        branch.active_leaf_message_id = self.assistant_message.id
+        branch.updated_at = datetime.utcnow()
+        self.chat.active_branch_id = branch.id
 
     async def flush(self, *, final: bool = False) -> None:
         if self.chat is None or self.assistant_message is None:

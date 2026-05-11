@@ -188,7 +188,7 @@ def _adapt_sandbox_event(conversation_id: str, event: Dict[str, Any]) -> Dict[st
             "id": str(event.get("event_id") or "") or f"error-{uuid4().hex[:8]}",
             "kind": "error",
             "status": "failed",
-            "message": str(data.get("message") or "Code Runtime error"),
+            "message": str(data.get("message") or "Agent OS runtime error"),
             "code": str(data.get("code") or "") or None,
             "details": data.get("details"),
         }

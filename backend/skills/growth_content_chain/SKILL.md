@@ -24,19 +24,21 @@
 - Business profile scope from the Growth workspace.
 
 ## Output format
-This skill uses **tool_intents** to dispatch the Growth Content Skill Graph worker.
+This skill uses **tool_intents** to dispatch the Growth Content Skill Graph worker through Choreo.
 
 Do not generate the platform drafts yourself in chat. The worker owns generation because it loads the repo-owned content graph assets from `backend/app/prompts/growth/content_skill_graph/`, creates a `content_chain` Growth artifact, and returns a `growth_content_chain` ext-app card with a formatted Markdown artifact.
+
+If the user asks to research, websearch, find sources, gather evidence, or use fresh market/customer data before drafting, do not pretend the Content Skill Graph browses on its own. First dispatch the relevant Growth research/search Choreo skill (`run_choreo_growth_radar_search` for market/source discovery, `run_choreo_growth_research` for company/prospect research). Dispatch `run_choreo_growth_content_chain` only after source material, a source URL, or a clear thesis is available.
 
 The final Markdown artifact should follow the sample chain style: front-matter-style topic/anchor/audience/run-order block, numbered platform sections, code-fenced publishable drafts, per-platform notes for scheduling/assets/response/risk/reuse, a response simulation section, litmus tests, and a ship-sequence table. If a generated draft contains its own code fence or ASCII diagram, preserve it inside the publishable draft; the renderer will use collision-safe outer fences.
 
 ## Available capability
 
-### generate_growth_content_chain
-Queue the Content Skill Graph worker to generate and simulate platform-native content artifacts.
+### run_choreo_growth_content_chain
+Queue the Content Skill Graph worker through Choreo to generate and simulate platform-native content artifacts.
 
 ```json
-{"tool_intents": [{"tool": "generate_growth_content_chain", "args": {"topic": "Adaptive intelligence is anti scaling law", "platforms": ["x", "linkedin", "newsletter"], "sourceTitle": "On the Slow Death of Scaling", "sourceUrl": "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=5877662", "additionalContext": "Substack should be generated as newsletter.", "simulate": true}}]}
+{"tool_intents": [{"tool": "run_choreo_growth_content_chain", "args": {"topic": "Adaptive intelligence is anti scaling law", "platforms": ["x", "linkedin", "newsletter"], "sourceTitle": "On the Slow Death of Scaling", "sourceUrl": "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=5877662", "additionalContext": "Substack should be generated as newsletter.", "simulate": true}}]}
 ```
 
 Arguments:
@@ -62,7 +64,7 @@ Example:
 ```
 I’ll queue the Content Skill Graph worker to turn that thesis into platform-native drafts and a reusable Growth artifact.
 
-{"tool_intents": [{"tool": "generate_growth_content_chain", "args": {"topic": "Adaptive intelligence is anti scaling law", "platforms": ["x", "linkedin", "newsletter", "youtube"], "sourceTitle": "On the Slow Death of Scaling", "sourceUrl": "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=5877662", "additionalContext": "Treat Substack as newsletter and keep public copy focused on Adapter Flywheel / adaptive execution runtime.", "simulate": true}}]}
+{"tool_intents": [{"tool": "run_choreo_growth_content_chain", "args": {"topic": "Adaptive intelligence is anti scaling law", "platforms": ["x", "linkedin", "newsletter", "youtube"], "sourceTitle": "On the Slow Death of Scaling", "sourceUrl": "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=5877662", "additionalContext": "Treat Substack as newsletter and keep public copy focused on Adapter Flywheel / adaptive execution runtime.", "simulate": true}}]}
 
 The worker will post progress in chat and save the final chain in Growth artifacts.
 ```

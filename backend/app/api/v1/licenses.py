@@ -22,6 +22,7 @@ Issuance flow
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -51,6 +52,8 @@ from app.services.api_key_factory import (
     hash_algorithm,
 )
 from app.services.byok_storage import (
+    delete_provider_keys,
+    retrieve_provider_keys,
     store_provider_keys,
 )
 from app.services.license_signing import (
@@ -174,6 +177,19 @@ class ByokOut(BaseModel):
     license_id: UUID
     secret_arn: str
     providers_set: list[str]
+
+
+class ByokProviderMetadata(BaseModel):
+    provider: str
+    configured: bool
+    key_hint: str | None = None
+    fingerprint: str | None = None
+
+
+class ByokMetadataOut(BaseModel):
+    license_id: UUID
+    providers: list[ByokProviderMetadata]
+    has_secret: bool
 
 
 class HeartbeatIn(BaseModel):
@@ -321,6 +337,22 @@ def _require_superadmin(current_user: dict[str, Any]) -> None:
             status_code=403,
             detail="Admin access required",
         )
+
+
+def _provider_key_metadata(provider_keys: dict[str, str]) -> list[ByokProviderMetadata]:
+    rows: list[ByokProviderMetadata] = []
+    for provider, key in sorted(provider_keys.items()):
+        raw = str(key or "")
+        fingerprint = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16] if raw else None
+        rows.append(
+            ByokProviderMetadata(
+                provider=provider,
+                configured=bool(raw),
+                key_hint=f"...{raw[-4:]}" if len(raw) >= 4 else None,
+                fingerprint=fingerprint,
+            )
+        )
+    return rows
 
 
 async def _get_license_for_user(
@@ -625,6 +657,77 @@ async def store_byok_keys(
         license_id=row.id,
         secret_arn=new_arn,
         providers_set=sorted(provider_keys.keys()),
+    )
+
+
+@router.get("/licenses/{license_id}/byok", response_model=ByokMetadataOut)
+async def get_byok_keys_metadata(
+    license_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict[str, Any] = Depends(deps.get_current_user),
+) -> ByokMetadataOut:
+    row = await _get_license_for_user(db, license_id, current_user)
+    if row.inference_mode != LicenseInferenceMode.BYO_KEYS.value:
+        raise HTTPException(
+            status_code=409,
+            detail="BYOK is only valid for inference_mode='byo_keys'",
+        )
+
+    provider_keys = retrieve_provider_keys(str(row.id), row.byok_secret_arn)
+    return ByokMetadataOut(
+        license_id=row.id,
+        providers=_provider_key_metadata(provider_keys),
+        has_secret=bool(row.byok_secret_arn),
+    )
+
+
+@router.delete("/licenses/{license_id}/byok/{provider}", response_model=ByokMetadataOut)
+async def delete_byok_provider_key(
+    license_id: UUID,
+    provider: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict[str, Any] = Depends(deps.get_current_user),
+) -> ByokMetadataOut:
+    row = await _get_license_for_user(db, license_id, current_user)
+    if row.inference_mode != LicenseInferenceMode.BYO_KEYS.value:
+        raise HTTPException(
+            status_code=409,
+            detail="BYOK is only valid for inference_mode='byo_keys'",
+        )
+
+    normalized_provider = str(provider or "").strip().lower()
+    if normalized_provider not in _KNOWN_PROVIDERS:
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    provider_keys = retrieve_provider_keys(str(row.id), row.byok_secret_arn)
+    if normalized_provider not in provider_keys:
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    provider_keys.pop(normalized_provider, None)
+    if provider_keys:
+        row.byok_secret_arn = store_provider_keys(
+            license_id=str(row.id),
+            provider_keys=provider_keys,
+            existing_arn=None,
+        )
+    else:
+        delete_provider_keys(row.byok_secret_arn)
+        row.byok_secret_arn = None
+
+    await _record_event(
+        db,
+        license_id=row.id,
+        event_type=LicenseEventType.BYOK_DELETED,
+        actor_user_id=_user_uuid(current_user),
+        payload={"provider": normalized_provider},
+    )
+    await db.commit()
+    await db.refresh(row)
+
+    return ByokMetadataOut(
+        license_id=row.id,
+        providers=_provider_key_metadata(provider_keys),
+        has_secret=bool(row.byok_secret_arn),
     )
 
 

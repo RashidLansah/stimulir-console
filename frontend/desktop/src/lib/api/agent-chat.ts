@@ -28,6 +28,7 @@ const GROWTH_CHAT_BASE = '/api/v1/growth';
 const FINANCE_CHAT_BASE = '/api/v1/finance-chat';
 const ENGINEERING_CHAT_BASE = '/api/v1/engineering-chat';
 const CHAT_SESSIONS_BASE = '/api/v1/chat-sessions';
+const CHAT_RUNS_BASE = '/api/v1/chat-runs';
 const CHAT_SESSION_RESTORE_TIMEOUT_MS = 4_000;
 const UUID_SESSION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -59,6 +60,46 @@ export interface SimpleChatResponse {
   trace_id?: string | null;
   provider?: string | null;
   quality_failures?: string[] | null;
+}
+
+export type ChatRunStatus =
+  | 'queued'
+  | 'running'
+  | 'stopping'
+  | 'stopped'
+  | 'cancelled'
+  | 'completed'
+  | 'failed';
+
+export interface ChatRun {
+  id: string;
+  session_key: string;
+  domain: 'finance' | 'growth' | 'engineering' | string;
+  mode: AgentMode;
+  status: ChatRunStatus;
+  queue_position: number;
+  business_profile_id?: string | null;
+  parent_run_id?: string | null;
+  branch_id?: string | null;
+  reply_to_message_id?: string | null;
+  edited_from_message_id?: string | null;
+  stop_requested: boolean;
+  error_message?: string | null;
+  latest_user_message?: string | null;
+  metadata?: Record<string, any> | null;
+  created_at?: string | null;
+  started_at?: string | null;
+  updated_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface ChatRunEvent {
+  id: string;
+  run_id: string;
+  seq: number;
+  event_type: string;
+  payload: Record<string, any>;
+  created_at?: string | null;
 }
 
 export function formatStrictErrorPayload(payload: Record<string, any>): string {
@@ -513,6 +554,72 @@ export const financeChatApi = {
 };
 
 // =============================================================================
+// DURABLE CHAT RUNS API
+// =============================================================================
+
+export const chatRunsApi = {
+  create: async (request: {
+    session_key: string;
+    domain: 'finance' | 'growth' | 'engineering' | string;
+    mode: AgentMode;
+    messages: SimpleChatMessage[];
+    context?: Record<string, any>;
+    metadata?: Record<string, any>;
+  }): Promise<ChatRun> => {
+    const res = await apiClient.post(CHAT_RUNS_BASE, request);
+    return res.data;
+  },
+
+  list: async (params?: {
+    session_key?: string;
+    status?: string;
+    limit?: number;
+  }): Promise<ChatRun[]> => {
+    const res = await apiClient.get(CHAT_RUNS_BASE, { params });
+    return res.data || [];
+  },
+
+  get: async (runId: string): Promise<ChatRun> => {
+    const res = await apiClient.get(`${CHAT_RUNS_BASE}/${encodeURIComponent(runId)}`);
+    return res.data;
+  },
+
+  stop: async (runId: string): Promise<ChatRun> => {
+    const res = await apiClient.post(`${CHAT_RUNS_BASE}/${encodeURIComponent(runId)}/stop`);
+    return res.data;
+  },
+
+  updateQueued: async (
+    runId: string,
+    request: {
+      messages?: SimpleChatMessage[];
+      context?: Record<string, any>;
+      metadata?: Record<string, any>;
+    },
+  ): Promise<ChatRun> => {
+    const res = await apiClient.patch(`${CHAT_RUNS_BASE}/${encodeURIComponent(runId)}`, request);
+    return res.data;
+  },
+
+  advance: async (runId: string): Promise<ChatRun> => {
+    const res = await apiClient.post(`${CHAT_RUNS_BASE}/${encodeURIComponent(runId)}/advance`);
+    return res.data;
+  },
+
+  deleteQueued: async (runId: string): Promise<ChatRun> => {
+    const res = await apiClient.delete(`${CHAT_RUNS_BASE}/${encodeURIComponent(runId)}`);
+    return res.data;
+  },
+
+  events: async (runId: string, afterSeq = 0): Promise<ChatRunEvent[]> => {
+    const res = await apiClient.get(`${CHAT_RUNS_BASE}/${encodeURIComponent(runId)}/events`, {
+      params: { after_seq: afterSeq },
+    });
+    return res.data || [];
+  },
+};
+
+// =============================================================================
 // SESSIONS API
 // =============================================================================
 
@@ -625,6 +732,54 @@ export const chatSessionsApi = {
       : `${CHAT_SESSIONS_BASE}/by-key/${encoded}/artifacts`;
     const res = await apiClient.post(path, payload);
     return res.data?.message;
+  },
+
+  editMessage: async (
+    sessionId: string,
+    messageId: string,
+    payload: { content: string }
+  ): Promise<{
+    session: ChatSession;
+    message?: ChatMessage | null;
+    branchId: string;
+    replyToMessageId?: string | null;
+    editedFromMessageId?: string | null;
+  }> => {
+    const encodedSession = encodeURIComponent(sessionId);
+    const encodedMessage = encodeURIComponent(messageId);
+    const path = isPersistedChatUuid(sessionId)
+      ? `${CHAT_SESSIONS_BASE}/frontend/${encodedSession}/messages/${encodedMessage}/edit`
+      : `${CHAT_SESSIONS_BASE}/by-key/${encodedSession}/messages/${encodedMessage}/edit`;
+    const res = await apiClient.post(path, payload);
+    return res.data;
+  },
+
+  regenerateMessage: async (
+    sessionId: string,
+    messageId: string,
+  ): Promise<{
+    session: ChatSession;
+    branchId: string;
+    replyToMessageId?: string | null;
+    regeneratedFromMessageId?: string | null;
+  }> => {
+    const encodedSession = encodeURIComponent(sessionId);
+    const encodedMessage = encodeURIComponent(messageId);
+    const path = isPersistedChatUuid(sessionId)
+      ? `${CHAT_SESSIONS_BASE}/frontend/${encodedSession}/messages/${encodedMessage}/regenerate`
+      : `${CHAT_SESSIONS_BASE}/by-key/${encodedSession}/messages/${encodedMessage}/regenerate`;
+    const res = await apiClient.post(path, {});
+    return res.data;
+  },
+
+  selectMessageVersion: async (sessionId: string, messageId: string): Promise<ChatSession> => {
+    const encodedSession = encodeURIComponent(sessionId);
+    const encodedMessage = encodeURIComponent(messageId);
+    const path = isPersistedChatUuid(sessionId)
+      ? `${CHAT_SESSIONS_BASE}/frontend/${encodedSession}/messages/${encodedMessage}/select-version`
+      : `${CHAT_SESSIONS_BASE}/by-key/${encodedSession}/messages/${encodedMessage}/select-version`;
+    const res = await apiClient.post(path);
+    return res.data;
   },
 
   /**

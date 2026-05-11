@@ -25,7 +25,7 @@
 This skill uses **tool_intents** to orchestrate the real growth capabilities that
 exist today. Do not invent unsupported worker names.
 
-Use the direct growth capability lane to:
+Use the Choreo-backed Growth capability lane to:
 1. Gather evidence from current signals and leads
 2. Dispatch Demand Radar when the user needs fresh discovery or market evidence
 3. Dispatch an existing experiment only when an experiment ID is already known
@@ -59,22 +59,22 @@ Arguments:
 - `enrichmentStatus` (string, optional): Filter by enrichment state
 - `limit` (integer, optional): Max number of results
 
-### run_growth_radar
-Dispatch Demand Radar when the user wants net-new discovery, fresh market evidence, or a broader scan.
+### run_choreo_growth_radar
+Dispatch Demand Radar through Choreo when the user wants net-new discovery, fresh market evidence, or a broader scan.
 
 ```json
-{"tool_intents": [{"tool": "run_growth_radar", "args": {"platforms": ["reddit", "hackernews"]}}]}
+{"tool_intents": [{"tool": "run_choreo_growth_radar", "args": {"platforms": ["reddit", "hackernews"]}}]}
 ```
 
 Arguments:
 - `topicIds` (array, optional): Specific topic IDs to scan
 - `platforms` (array, optional): Platform filters for the scan
 
-### run_growth_experiment
-Dispatch an already-defined experiment when the user asks to run or rerun it and an experiment ID is known.
+### run_choreo_growth_experiment
+Dispatch an already-defined experiment through Choreo when the user asks to run or rerun it and an experiment ID is known.
 
 ```json
-{"tool_intents": [{"tool": "run_growth_experiment", "args": {"experimentId": "00000000-0000-0000-0000-000000000000"}}]}
+{"tool_intents": [{"tool": "run_choreo_growth_experiment", "args": {"experimentId": "00000000-0000-0000-0000-000000000000"}}]}
 ```
 
 Arguments:
@@ -104,7 +104,7 @@ I'll use the current signal and lead evidence first. If the coverage looks thin,
 - Default timeframe to 6_months if not specified
 - Default geography to "global" if not specified
 - Gather current evidence first before claiming a market-size answer
-- Only use `run_growth_radar` or `run_growth_experiment` if those capabilities are available in the capability manifest for the current workspace
+- Only use `run_choreo_growth_radar` or `run_choreo_growth_experiment` if those capabilities are available in the capability manifest for the current workspace
 - The worker returns ext-app cards and progress cards — don't promise charts or sandbox visualizations that do not exist today
 - For simple questions like "how big is our pipeline", prefer the pipeline_tracker skill over market_simulation
 - Market simulation is for hypothetical/forward-looking scenarios; pipeline_tracker is for current state

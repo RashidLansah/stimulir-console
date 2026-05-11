@@ -1,4 +1,5 @@
 """Unit tests for finance/engineering prompt assembly behavior."""
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,6 +8,10 @@ from app.api.v1.finance_chat import _build_finance_assembled_prompt
 from app.api.v1.engineering_chat import (
     _build_engineering_assembled_prompt,
     _build_forced_engineering_tool_intent_instruction,
+    _build_workspace_forced_tool_intent_bridge_instruction,
+    _build_workspace_tool_intent_bridge_instruction,
+    _resolve_engineering_chat_mode_for_request,
+    _workspace_mode_allows_tool_intent_skill,
 )
 from app.services.persona_router import PersonaSelection
 
@@ -375,6 +380,50 @@ async def test_engineering_prompt_assembly_includes_orchestrator_contract(monkey
 
 
 @pytest.mark.asyncio
+async def test_engineering_workspace_prompt_assembly_keeps_code_runtime_for_gateway_tools(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\neng\n</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)
+
+    prompt = await _build_engineering_assembled_prompt(
+        db=AsyncMock(),
+        business_profile_id="bp-123",
+        user_prompt="List the engineering integrations connected for this workspace",
+        context={"operation_type": "integration_status", "tools_intended": ["github", "linear"]},
+        persona_selection=PersonaSelection(
+            mode="delivery_architect",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+        chat_mode="workspace",
+    )
+
+    assert "In Engineering workspace, the code-runtime lane is mandatory for every prompt" in prompt
+    assert "emit Stimulir capability gateway tool_intents from inside code-runtime" in prompt
+    assert "Use the direct capability lane" not in prompt
+
+
+def test_engineering_chat_mode_uses_workspace_thread_metadata_for_status_prompts():
+    mode = _resolve_engineering_chat_mode_for_request(
+        "List the engineering integrations connected for this workspace",
+        context={"thread_type": "month_workspace"},
+    )
+
+    assert mode == "workspace"
+
+
+def test_engineering_chat_mode_uses_workspace_query_param_for_status_prompts():
+    request = SimpleNamespace(query_params={"thread": "workspace"})
+    mode = _resolve_engineering_chat_mode_for_request(
+        "Check Google Workspace status for this workspace",
+        context={"thread_type": "task_thread"},
+        request=request,
+    )
+
+    assert mode == "workspace"
+
+
+@pytest.mark.asyncio
 async def test_engineering_prompt_assembly_fails_fast_when_assembly_errors(monkeypatch):
     assemble_mock = AsyncMock(side_effect=RuntimeError("assembly failed"))
     monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)
@@ -418,6 +467,27 @@ def test_engineering_forced_tool_intent_instruction_targets_linear_integration_q
     assert '"provider": "linear_mcp"' in instruction
 
 
+def test_engineering_forced_tool_intent_instruction_targets_generic_integration_queries():
+    instruction = _build_forced_engineering_tool_intent_instruction(
+        "List the engineering integrations connected for this workspace"
+    )
+
+    assert instruction is not None
+    assert "list_engineering_integrations" in instruction
+    assert '"args": {}' in instruction
+
+
+def test_engineering_forced_tool_intent_instruction_targets_google_workspace_status():
+    instruction = _build_forced_engineering_tool_intent_instruction(
+        "Check Google Workspace status for this workspace and show any reconnect/permission card if needed."
+    )
+
+    assert instruction is not None
+    assert "get_google_workspace_status" in instruction
+    assert '"args": {}' in instruction
+    assert "list_engineering_integrations" not in instruction
+
+
 def test_engineering_forced_tool_intent_instruction_targets_linear_issue_queries():
     instruction = _build_forced_engineering_tool_intent_instruction("show me the linear backlog")
 
@@ -430,3 +500,37 @@ def test_engineering_forced_tool_intent_instruction_targets_github_pr_queries():
 
     assert instruction is not None
     assert "list_pull_requests" in instruction
+
+
+def test_engineering_workspace_forced_tool_intent_bridge_blocks_shell_for_live_provider_state():
+    bridge = _build_workspace_forced_tool_intent_bridge_instruction()
+
+    assert "capability gateway" in bridge
+    assert "Do NOT call bash" in bridge
+    assert "Emit the forced JSON tool_intents block" in bridge
+
+
+def test_engineering_workspace_allows_capability_gateway_tool_intent_skills():
+    meta = {
+        "skill_id": "engineering_integrations",
+        "skill_name": "Engineering Integrations",
+        "output_format": "tool_intents",
+    }
+
+    assert _workspace_mode_allows_tool_intent_skill(
+        meta,
+        "List the engineering integrations connected for this workspace",
+    )
+    bridge = _build_workspace_tool_intent_bridge_instruction(meta)
+    assert "Stimulir capability gateway tools still own live" in bridge
+    assert "emit the required JSON tool_intents block" in bridge
+
+
+def test_engineering_workspace_does_not_enable_non_tool_intent_skill_bridge():
+    assert not _workspace_mode_allows_tool_intent_skill(
+        {"skill_id": "some_inline_skill", "output_format": "inline_widget"},
+        "show me a widget",
+    )
+    assert _build_workspace_tool_intent_bridge_instruction(
+        {"skill_id": "some_inline_skill", "output_format": "inline_widget"}
+    ) == ""

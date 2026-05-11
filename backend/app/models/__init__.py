@@ -22,6 +22,7 @@ from app.models.open_banking import OpenBankingConnection, OpenBankingOAuthState
 from app.models.prompt import Prompt, PromptType
 from app.models.agent_trace import (
     AgentChat,
+    AgentChatBranch,
     AgentMessage,
     AgentToolCall,
     AgentDebugLog,
@@ -175,6 +176,7 @@ from app.models.tutor import UserFeatureProficiency
 
 # choreo_orchestrate planner / worker / verifier persistence
 from app.models.choreo_orchestrate import ChoreoHandoffRow, ChoreoPlanRow
+from app.models.chat_run import ChatRun, ChatRunEvent
 
 # hybrie license-mint (license issuance, audit trail)
 from app.models.license import (

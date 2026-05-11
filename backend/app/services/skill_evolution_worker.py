@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import uuid
 from collections import Counter
@@ -45,6 +46,11 @@ MIN_EXECUTIONS_FOR_EVOLUTION = 5
 
 # How far back to look for reflected executions
 EVOLUTION_LOOKBACK_DAYS = 30
+
+
+def _skill_md_rewrite_enabled() -> bool:
+    raw = os.getenv("SKILL_EVOLUTION_ENABLE_MD_REWRITE", "")
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _extract_trigger_phrases(
@@ -366,6 +372,13 @@ async def evolve_skill_triggers(ctx, step):
     rewritten_skills: list[dict[str, Any]] = []
 
     for candidate in candidates:
+        if not _skill_md_rewrite_enabled():
+            logger.info(
+                "Skill evolution: SKILL.md self-rewrite disabled "
+                "(set SKILL_EVOLUTION_ENABLE_MD_REWRITE=1 to enable)"
+            )
+            break
+
         skill_id = candidate["skill_id"]
         metrics = candidate["metrics"]
 

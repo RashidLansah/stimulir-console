@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { ChatMessage } from './ChatMessage';
 import type { ChatMessage as ChatMessageType } from '@/lib/types/agent-chat';
+
+const mockUseChoreoPlan = vi.hoisted(() => vi.fn());
 
 vi.mock('./ThinkingBlock', () => ({
   ThinkingBlock: () => <div data-testid="thinking-block" />,
@@ -19,6 +21,25 @@ vi.mock('./ExtAppCardHost', () => ({
   ),
 }));
 
+vi.mock('@/lib/hooks/useChoreoPlan', () => ({
+  useChoreoPlan: (planId: string | null | undefined) => mockUseChoreoPlan(planId),
+}));
+
+function defaultChoreoPlanState(overrides: Record<string, unknown> = {}) {
+  return {
+    plan: null,
+    handoffsByTask: {},
+    statuses: {},
+    quiescent: false,
+    andon: false,
+    lastEvent: null,
+    loading: false,
+    error: null,
+    refresh: vi.fn(),
+    ...overrides,
+  };
+}
+
 function makeMessage(overrides: Partial<ChatMessageType> = {}): ChatMessageType {
   return {
     id: 'msg-1',
@@ -32,6 +53,11 @@ function makeMessage(overrides: Partial<ChatMessageType> = {}): ChatMessageType 
 }
 
 describe('ChatMessage', () => {
+  beforeEach(() => {
+    mockUseChoreoPlan.mockReset();
+    mockUseChoreoPlan.mockReturnValue(defaultChoreoPlanState());
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -109,18 +135,18 @@ describe('ChatMessage', () => {
         <ChatMessage
           message={makeMessage({
             skillName: 'Root Cause Analysis',
-            runtimeLabel: 'Code Runtime',
+            runtimeLabel: 'code-runtime',
             runtimeLane: 'code-runtime',
           })}
         />
       );
       expect(screen.queryByText('Root Cause Analysis')).toBeNull();
-      expect(screen.getByText('Code Runtime')).toBeTruthy();
+      expect(screen.getByText('code-runtime')).toBeTruthy();
     });
 
     it('renders a runtime badge when runtimeLabel is present', () => {
-      render(<ChatMessage message={makeMessage({ runtimeLabel: 'Code Runtime', runtimeLane: 'code-runtime' })} />);
-      expect(screen.getByText('Code Runtime')).toBeTruthy();
+      render(<ChatMessage message={makeMessage({ runtimeLabel: 'code-runtime', runtimeLane: 'code-runtime' })} />);
+      expect(screen.getByText('code-runtime')).toBeTruthy();
     });
   });
 
@@ -190,6 +216,28 @@ describe('ChatMessage', () => {
 
       expect(screen.getByText('Finance Task Status...')).toBeTruthy();
       expect(screen.queryByText('Calling ext-apps...')).toBeNull();
+    });
+
+    it('shows a long-running handoff hint after 30 seconds without an app card', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-02-10T12:01:00.000Z'));
+
+      render(
+        <ChatMessage
+          message={makeMessage({
+            status: 'streaming',
+            content: 'Preparing the model.',
+            skillName: 'Financial Modeling',
+            activity: 'Writing Response',
+            activityStartedAt: '2026-02-10T12:00:20.000Z',
+          })}
+          isStreaming
+          extAppCards={[]}
+        />
+      );
+
+      expect(screen.getByText(/Still preparing the skill handoff/)).toBeTruthy();
+      expect(screen.getByText(/Live → Choreo/)).toBeTruthy();
     });
 
     it('keeps reasoning anchored above content and shows activity below content', () => {
@@ -730,6 +778,202 @@ describe('ChatMessage', () => {
 
       expect(screen.getByTestId('ext-app-host').textContent).toContain('Content chain ready:inv-growth');
       expect(screen.queryByText('Result')).toBeNull();
+    });
+
+    it('keeps choreo supervisor ext-app cards collapsed until manually expanded', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            contentParts: [
+              {
+                type: 'tool_call',
+                toolCallId: 'choreo_supervisor:inv-choreo',
+                name: 'choreo_supervisor',
+                args: {},
+                status: 'completed',
+                result: {
+                  _invocationId: 'inv-choreo',
+                  _extAppCards: [
+                    {
+                      cardId: 'choreo-plan:plan-1',
+                      type: 'choreo_orchestrate_plan',
+                      status: 'complete',
+                      title: 'Engineering code-runtime task',
+                      payload: { planId: 'plan-1' },
+                    },
+                  ],
+                },
+              },
+            ],
+          })}
+        />
+      );
+
+      expect(screen.getByLabelText('Choreo status: Complete')).toBeTruthy();
+      expect(screen.queryByTestId('ext-app-host')).toBeNull();
+
+      fireEvent.click(screen.getByText('choreo_supervisor'));
+
+      expect(screen.getByTestId('ext-app-host').textContent).toContain('Engineering code-runtime task:inv-choreo');
+    });
+
+    it('uses the Choreo card status for the collapsed supervisor row', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            contentParts: [
+              {
+                type: 'tool_call',
+                toolCallId: 'choreo_supervisor:inv-choreo',
+                name: 'choreo_supervisor',
+                args: {},
+                status: 'completed',
+                result: {
+                  _invocationId: 'inv-choreo',
+                  _extAppCards: [
+                    {
+                      cardId: 'choreo-plan:plan-1',
+                      type: 'choreo_orchestrate_plan',
+                      status: 'in_progress',
+                      title: 'Engineering code-runtime task',
+                      payload: { planId: 'plan-1' },
+                    },
+                  ],
+                },
+              },
+            ],
+          })}
+        />
+      );
+
+      expect(screen.getByLabelText('Choreo status: Running')).toBeTruthy();
+      expect(screen.queryByLabelText('Choreo status: Complete')).toBeNull();
+    });
+
+    it('updates the collapsed Choreo supervisor row from live plan status without expansion', () => {
+      mockUseChoreoPlan.mockReturnValue(defaultChoreoPlanState({
+        plan: {
+          plan_id: 'plan-1',
+          session_id: 'session-1',
+          root_slug: 'engineering',
+          goal: 'Verify Choreo row status',
+          summary: 'Engineering code-runtime task',
+          andon: false,
+          handoffs: [],
+          statuses: {
+            'prepare-runtime': 'success',
+            'implement-with-pi': 'success',
+          },
+          plan: {
+            session_id: 'session-1',
+            root_slug: 'engineering',
+            goal: 'Verify Choreo row status',
+            summary: 'Engineering code-runtime task',
+            tasks: [
+              {
+                name: 'prepare-runtime',
+                type: 'worker',
+                scoped_goal: 'Prepare runtime',
+                depends_on: [],
+                acceptance: [],
+                args: {},
+                max_attempts: 1,
+                timeout_seconds: 60,
+              },
+              {
+                name: 'implement-with-pi',
+                type: 'worker',
+                scoped_goal: 'Implement with Pi',
+                depends_on: ['prepare-runtime'],
+                acceptance: [],
+                args: {},
+                max_attempts: 1,
+                timeout_seconds: 60,
+              },
+            ],
+          },
+        },
+        statuses: {
+          'prepare-runtime': 'success',
+          'implement-with-pi': 'success',
+        },
+        quiescent: true,
+      }));
+
+      render(
+        <ChatMessage
+          message={makeMessage({
+            contentParts: [
+              {
+                type: 'tool_call',
+                toolCallId: 'choreo_supervisor:inv-choreo',
+                name: 'choreo_supervisor',
+                args: {},
+                status: 'completed',
+                result: {
+                  _invocationId: 'inv-choreo',
+                  _extAppCards: [
+                    {
+                      cardId: 'choreo-plan:plan-1',
+                      type: 'choreo_orchestrate_plan',
+                      status: 'in_progress',
+                      title: 'Engineering code-runtime task',
+                      payload: { planId: 'plan-1' },
+                    },
+                  ],
+                },
+              },
+            ],
+          })}
+        />
+      );
+
+      expect(mockUseChoreoPlan).toHaveBeenCalledWith('plan-1');
+      expect(screen.getByLabelText('Choreo status: Complete')).toBeTruthy();
+      expect(screen.queryByLabelText('Choreo status: Running')).toBeNull();
+      expect(screen.queryByTestId('ext-app-host')).toBeNull();
+    });
+
+    it('hoists reasoning above Choreo and status parts even when reasoning arrives later', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            contentParts: [
+              {
+                type: 'tool_call',
+                toolCallId: 'choreo_supervisor:inv-choreo',
+                name: 'choreo_supervisor',
+                args: {},
+                status: 'completed',
+                result: {},
+              },
+              {
+                type: 'status',
+                label: 'Workspace FS Ready',
+                phase: 'completed',
+                detail: 'Agent OS workspace import completed',
+              },
+              {
+                type: 'reasoning',
+                text: 'I need to inspect the provider state.',
+                streaming: false,
+              },
+              {
+                type: 'text',
+                text: 'Final answer.',
+                streaming: false,
+              },
+            ],
+          })}
+        />
+      );
+
+      const reasoning = screen.getByText('Reasoning');
+      const choreo = screen.getByText('choreo_supervisor');
+      const status = screen.getByText('Workspace FS Ready');
+
+      expect(Boolean(reasoning.compareDocumentPosition(choreo) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+      expect(Boolean(reasoning.compareDocumentPosition(status) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
     });
 
     it('does not render the same tool call twice when content parts already include it', () => {

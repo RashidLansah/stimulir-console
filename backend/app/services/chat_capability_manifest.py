@@ -142,21 +142,56 @@ def render_capability_manifest(
             "prefer `ingest_bank_statement` using the pinned attachment's `document_id` when present, and include the pinned attachment's `file_url` as the fileUrl fallback. "
             "Do not refuse just because the statement arrived as a chat attachment; the capability is the supported path."
         )
-    if any(str(row.get("key") or "") == "generate_financial_model_workbook" for row in rows):
+    has_choreo_financial_model = any(
+        str(row.get("key") or "") == "run_choreo_financial_model_workbook"
+        for row in rows
+    )
+    has_direct_financial_model = any(
+        str(row.get("key") or "") == "generate_financial_model_workbook"
+        for row in rows
+    )
+    if has_choreo_financial_model:
+        lines.append(
+            "When the Financial Modeling skill has enough assumptions to create a forecast/model workbook, prefer `run_choreo_financial_model_workbook`. "
+            "This opens a Choreo orchestration card while the workbook harness runs asynchronously; do not call `generate_financial_model_workbook` directly from chat. "
+            "Use `sourcePromptRef: \"latest_user_message\"` instead of copying the full prompt, and put only compact structured values in `assumptions`; "
+            "do not serialize a full workbook JSON payload yourself."
+        )
+    elif has_direct_financial_model:
         lines.append(
             "When the Financial Modeling skill has enough assumptions to create a forecast/model workbook, prefer `generate_financial_model_workbook`. "
             "Use `sourcePromptRef: \"latest_user_message\"` instead of copying the full prompt, and put only compact structured values in `assumptions`; "
             "do not serialize a full workbook JSON payload yourself."
         )
-    if any(str(row.get("key") or "") == "generate_growth_content_chain" for row in rows):
+    if any(str(row.get("key") or "") == "run_choreo_engineering_task" for row in rows):
+        lines.append(
+            "When the engineering workspace needs coding, repo inspection, test execution, git/PR work, or another programmatic workspace task, "
+            "prefer `run_choreo_engineering_task`. Choreo supervises prepare/checkpoint/retry/verify/sync-back, while Agent OS + Pi remains the only coding executor. "
+            "Do not call developer-worker or direct runtime capabilities from chat."
+        )
+    if any(str(row.get("key") or "") == "run_choreo_growth_radar" for row in rows):
+        lines.append(
+            "When the growth workspace needs fresh Demand Radar evidence, prefer `run_choreo_growth_radar`. "
+            "For ad hoc keyword/platform searches, prefer `run_choreo_growth_radar_search`. "
+            "Do not call `run_growth_radar` or `run_growth_radar_search` directly from chat."
+        )
+    if any(str(row.get("key") or "") == "run_choreo_growth_content_chain" for row in rows):
         lines.append(
             "When the user asks the growth workspace to use the content engine, Content Skill Graph, Substack/newsletter, or multi-platform content chain, "
-            "prefer `generate_growth_content_chain`. Treat Substack as the `newsletter` platform and include all requested platforms in `platforms`."
+            "prefer `run_choreo_growth_content_chain`. Treat Substack as the `newsletter` platform and include all requested platforms in `platforms`; "
+            "do not call `generate_growth_content_chain` directly from chat. If the user asks to research, websearch, find sources, or gather fresh evidence before drafting, "
+            "use `run_choreo_growth_radar_search` or `run_choreo_growth_research` first; the Content Skill Graph should receive source material, a source URL, or a clear thesis."
         )
-    if any(str(row.get("key") or "") == "run_growth_research" for row in rows):
+    if any(str(row.get("key") or "") == "run_choreo_growth_research" for row in rows):
         lines.append(
             "When the user asks the growth workspace to research companies, prospects, accounts, ICP fit, or target-company lists, "
-            "prefer `run_growth_research`. Put discovery criteria in `query`, fit criteria in `icpContext`, specific names in `companies`, and URLs in `targetUrls`."
+            "prefer `run_choreo_growth_research`. Put discovery criteria in `query`, fit criteria in `icpContext`, specific names in `companies`, and URLs in `targetUrls`; "
+            "do not call `run_growth_research` directly from chat."
+        )
+    if any(str(row.get("key") or "") == "run_choreo_growth_experiment" for row in rows):
+        lines.append(
+            "When the growth workspace needs to run an experiment or market simulation harness for an existing experiment, "
+            "prefer `run_choreo_growth_experiment`; do not call `run_growth_experiment` directly from chat."
         )
     for row in rows:
         flags: list[str] = [str(row.get("kind") or "query")]

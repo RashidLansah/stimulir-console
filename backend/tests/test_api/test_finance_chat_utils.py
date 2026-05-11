@@ -109,7 +109,7 @@ def test_financial_model_followup_assumptions_require_workbook_after_start_fresh
 
     contract = _financial_modeling_setup_contract(assumptions, policy_context)
     assert "do not generate a workbook artifact in this turn" not in contract
-    assert "generate_financial_model_workbook" in contract
+    assert "run_choreo_financial_model_workbook" in contract
 
 
 def test_financial_model_start_fresh_selection_alone_does_not_require_workbook():

@@ -1,12 +1,13 @@
 """choreo_orchestrate REST API.
 
-Four endpoints, all authenticated and scoped to a business profile
+Five endpoints, all authenticated and scoped to a business profile
 the caller is a member of.
 
   POST   /plans                  publish a Plan and emit the Choreo event
   GET    /plans/{plan_id}        load plan + every handoff persisted
   GET    /plans/{plan_id}/events SSE stream of handoff events as they land
   POST   /plans/{plan_id}/andon  toggle the andon flag (pauses new spawns)
+  DELETE /plans/{plan_id}        purge a plan + handoffs after best-effort stop
 
 Multi-tenancy
 - POST requires plan.business_profile_id; user must be a ProfileMember
@@ -27,7 +28,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
@@ -92,6 +93,10 @@ class PlanListItem(BaseModel):
 class PlanListResponse(BaseModel):
     plans: list[PlanListItem]
     active_count: int
+    total_count: int
+    limit: int
+    offset: int
+    has_next: bool
 
 
 class HandoffOut(BaseModel):
@@ -127,6 +132,34 @@ class AndonRequest(BaseModel):
 class AndonResponse(BaseModel):
     plan_id: str
     andon: bool
+
+
+class PurgePlanResponse(BaseModel):
+    plan_id: str
+    purged: bool
+    stopped: bool = Field(
+        description="True when Andon was raised before deleting the run.",
+    )
+
+
+def _coerce_plan_statuses(raw: Any) -> dict[str, str]:
+    """Normalize persisted plan state across JSONB decoder variants."""
+    value = raw
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+    if not isinstance(value, dict):
+        return {}
+    return {str(key): str(status) for key, status in value.items()}
+
+
+def _plan_has_in_flight_status(statuses: dict[str, str], *, andon: bool) -> bool:
+    if andon:
+        return False
+    in_flight = {TaskRunStatus.PENDING.value, TaskRunStatus.RUNNING.value}
+    return any(status in in_flight for status in statuses.values())
 
 
 # =============================================================================
@@ -291,6 +324,7 @@ async def list_plans_endpoint(
     business_profile_id: UUID,
     active_only: bool = False,
     limit: int = 25,
+    offset: int = 0,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ) -> PlanListResponse:
@@ -299,7 +333,7 @@ async def list_plans_endpoint(
     orchestrator activity alongside the other worker lanes.
 
     `active_only=true` returns only plans whose state_json has at
-    least one pending / running task.
+    least one pending / running task and no raised andon stop.
     """
     user_id = _coerce_user_uuid(current_user)
     await _assert_user_in_profile(
@@ -309,27 +343,77 @@ async def list_plans_endpoint(
         not_found_status=status.HTTP_403_FORBIDDEN,
     )
     limit = max(1, min(int(limit or 25), 100))
+    offset = max(0, int(offset or 0))
 
     from app.models.choreo_orchestrate import ChoreoPlanRow
 
-    stmt = (
-        select(ChoreoPlanRow)
-        .where(ChoreoPlanRow.business_profile_id == business_profile_id)
-        .order_by(ChoreoPlanRow.updated_at.desc())
-        .limit(limit)
-    )
-    rows = (await db.execute(stmt)).scalars().all()
-
     items: list[PlanListItem] = []
-    active_count = 0
-    in_flight = {TaskRunStatus.PENDING.value, TaskRunStatus.RUNNING.value}
-    for row in rows:
-        statuses = row.state_json if isinstance(row.state_json, dict) else {}
-        is_active = any(s in in_flight for s in statuses.values())
-        if active_only and not is_active:
-            continue
-        if is_active:
-            active_count += 1
+
+    if active_only:
+        all_rows = (
+            await db.execute(
+                select(ChoreoPlanRow)
+                .where(ChoreoPlanRow.business_profile_id == business_profile_id)
+                .order_by(ChoreoPlanRow.updated_at.desc())
+            )
+        ).scalars().all()
+        active_rows: list[tuple[Any, dict[str, str], bool]] = []
+        for row in all_rows:
+            statuses = _coerce_plan_statuses(row.state_json)
+            is_active = _plan_has_in_flight_status(statuses, andon=bool(row.andon))
+            if is_active:
+                active_rows.append((row, statuses, is_active))
+
+        active_count = len(active_rows)
+        total_count = active_count
+        page_rows = active_rows[offset:offset + limit]
+    else:
+        total_count = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(ChoreoPlanRow)
+                    .where(ChoreoPlanRow.business_profile_id == business_profile_id)
+                )
+            ).scalar_one()
+            or 0
+        )
+        active_state_rows = (
+            await db.execute(
+                select(ChoreoPlanRow.state_json, ChoreoPlanRow.andon)
+                .where(ChoreoPlanRow.business_profile_id == business_profile_id)
+            )
+        ).all()
+        active_count = sum(
+            1
+            for state_json, andon in active_state_rows
+            if _plan_has_in_flight_status(
+                _coerce_plan_statuses(state_json),
+                andon=bool(andon),
+            )
+        )
+        rows = (
+            await db.execute(
+                select(ChoreoPlanRow)
+                .where(ChoreoPlanRow.business_profile_id == business_profile_id)
+                .order_by(ChoreoPlanRow.updated_at.desc())
+                .offset(offset)
+                .limit(limit)
+            )
+        ).scalars().all()
+        page_rows = [
+            (
+                row,
+                _coerce_plan_statuses(row.state_json),
+                _plan_has_in_flight_status(
+                    _coerce_plan_statuses(row.state_json),
+                    andon=bool(row.andon),
+                ),
+            )
+            for row in rows
+        ]
+
+    for row, statuses, is_active in page_rows:
         items.append(
             PlanListItem(
                 plan_id=str(row.id),
@@ -343,7 +427,14 @@ async def list_plans_endpoint(
                 is_active=is_active,
             )
         )
-    return PlanListResponse(plans=items, active_count=active_count)
+    return PlanListResponse(
+        plans=items,
+        active_count=active_count,
+        total_count=total_count,
+        limit=limit,
+        offset=offset,
+        has_next=(offset + limit) < total_count,
+    )
 
 
 @router.get("/plans/{plan_id}", response_model=PlanOut)
@@ -555,12 +646,12 @@ async def _handoff_event_stream(
         if andon:
             yield _format_sse("plan.andon_raised", {"plan_id": str(plan_id)})
 
-        if isinstance(state_json, dict) and state_json:
-            in_flight = {TaskRunStatus.PENDING.value, TaskRunStatus.RUNNING.value}
-            if not any(s in in_flight for s in state_json.values()):
+        normalized_state = _coerce_plan_statuses(state_json)
+        if normalized_state:
+            if not _plan_has_in_flight_status(normalized_state, andon=bool(andon)):
                 yield _format_sse(
                     "plan.quiescent",
-                    {"plan_id": str(plan_id), "statuses": state_json},
+                    {"plan_id": str(plan_id), "statuses": normalized_state},
                 )
                 # Brief grace window so a late-arriving handoff still
                 # reaches the client.
@@ -710,3 +801,69 @@ async def toggle_andon_endpoint(
         ) from exc
 
     return AndonResponse(plan_id=str(plan_id), andon=payload.andon)
+
+
+@router.delete("/plans/{plan_id}", response_model=PurgePlanResponse)
+async def purge_plan_endpoint(
+    plan_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+) -> PurgePlanResponse:
+    """Stop and purge a Choreo plan from the worker-status lane.
+
+    This is a cleanup operation for failed/dead runs. It first raises Andon so
+    any cooperative runner stops spawning follow-on work, then deletes the plan
+    row; handoff rows are removed by the database cascade. Cross-tenant access
+    returns 404 to avoid leaking plan existence.
+    """
+    user_id = _coerce_user_uuid(current_user)
+    repo = ChoreoOrchestrateRepository()
+
+    try:
+        plan_bp_id = await repo.get_plan_business_profile_id(db, plan_id)
+    except Exception as exc:
+        message = str(exc).lower()
+        if "no row" in message or "no result" in message:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"plan {plan_id} not found",
+            ) from exc
+        logger.exception("choreo_orchestrate: failed to resolve plan %s", plan_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="failed to load plan",
+        ) from exc
+
+    if plan_bp_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"plan {plan_id} not found",
+        )
+
+    await _assert_user_in_profile(
+        db,
+        business_profile_id=plan_bp_id,
+        user_id=user_id,
+        not_found_status=status.HTTP_404_NOT_FOUND,
+    )
+
+    try:
+        await repo.set_andon(db, plan_id, True)
+        await db.commit()
+        await repo.purge_plan(db, plan_id)
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        text = str(exc).lower()
+        if "no row" in text or "no result" in text:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"plan {plan_id} not found",
+            ) from exc
+        logger.exception("choreo_orchestrate: failed to purge plan %s", plan_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="failed to purge plan",
+        ) from exc
+
+    return PurgePlanResponse(plan_id=str(plan_id), purged=True, stopped=True)

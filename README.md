@@ -112,17 +112,17 @@ npm run dev
 - **Stimulir Browser:** WebSocket events (shared authentication)
 - **Supabase Auth:** Shared authentication between Browser and Console
 
-## 🧪 Code Runtime
+## code-runtime
 
-The engineering workspace includes a **Code Runtime** lane for live code execution and debugging:
+The engineering workspace uses an embedded **code-runtime** for live code execution and debugging:
 
-- **Code Runtime**: Isolated code execution via `code-runtime` backed by `claw-code-parity`
-- **Safe Execution:** Runs user code in a controlled, ephemeral container
-- **Language Support:** Python (with planned support for JavaScript/TypeScript)
-- **Session Management:** Audio and text sessions with file system access
-- **Integration:** Deeply integrated with the verification workflow for runtime task execution
+- **Agent OS + Pi:** The backend starts the in-repo `backend/agent-os-runtime` package and creates Pi sessions through Agent OS.
+- **HybrIE-powered model path:** Pi is configured per session to use the HybrIE OpenAI-compatible endpoint, defaulting to `MiniMaxAI/MiniMax-M2.5`.
+- **No standalone code-runtime container:** Existing Stimulir API/client names remain for compatibility, but execution is routed to the embedded runtime on `127.0.0.1:2478`.
+- **S3 workspace filesystem:** Session files mount through Agent OS S3 under a tenant/session prefix.
+- **Integration:** Deeply integrated with the verification workflow for runtime task execution.
 
-Code Runtime allows operators to execute scripts, validate data transformations, and interact with APIs directly from within the console interface during the verification process.
+Agent OS lets operators execute scripts, validate data transformations, and interact with APIs directly from within the console interface during the verification process.
 ## test
 
 ## 📋 Development Phases

@@ -141,19 +141,19 @@ async def bootstrap_engineering_ops_mcp_files(
             # Ensure directory exists
             await client.post(
                 f"{base_url}/v1/fs/mkdir",
-                params={"path": "/workspace/.stimulir"},
+                params={"path": "/workspace/.stimulir", "sessionId": sandbox_session_id},
                 headers=headers,
             )
             # Write files
             await client.put(
                 f"{base_url}/v1/fs/file",
-                params={"path": "/workspace/.stimulir/mcp.json"},
+                params={"path": "/workspace/.stimulir/mcp.json", "sessionId": sandbox_session_id},
                 content=mcp_json.encode("utf-8"),
                 headers={**headers, "Content-Type": "text/plain"},
             )
             await client.put(
                 f"{base_url}/v1/fs/file",
-                params={"path": "/workspace/.stimulir/mcp.README.txt"},
+                params={"path": "/workspace/.stimulir/mcp.README.txt", "sessionId": sandbox_session_id},
                 content=readme.encode("utf-8"),
                 headers={**headers, "Content-Type": "text/plain"},
             )

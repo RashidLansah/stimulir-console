@@ -21,6 +21,11 @@ ENV/
 log/
 *.log
 
+# Embedded TypeScript runtime build artifacts/dependencies are installed in the image.
+agent-os-runtime/node_modules/
+agent-os-runtime/dist/
+agent-os-runtime/.DS_Store
+
 # Environment files (will be passed via docker-compose)
 .env
 .env.local

@@ -216,6 +216,7 @@ async def test_handle_run_legal_contract_review_publishes_plan_and_emits_event()
         captured_event["data"] = data
         captured_event["idempotency_key"] = idempotency_key
 
+    fake_choreo.send = fake_send_event
     fake_choreo.send_event = fake_send_event
 
     fake_dispatch = AsyncMock(

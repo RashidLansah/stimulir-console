@@ -2752,11 +2752,11 @@ def _growth_company_research_pending_artifacts(
 
 def _growth_worker_capability_keys_for_task(task: GrowthWorkerTask) -> tuple[str, ...]:
     if task.task_type == GrowthTaskType.COMPANY_RESEARCH.value:
-        return ("run_growth_research",)
+        return ("run_choreo_growth_research",)
     if task.task_type == GrowthTaskType.ARTIFACT_GENERATION.value:
         config = dict(task.config or {})
         if _is_content_chain_task(task, config):
-            return ("generate_growth_content_chain",)
+            return ("run_choreo_growth_content_chain",)
     return ()
 
 
@@ -9816,16 +9816,16 @@ def _build_growth_orchestrator_contract(*, user_prompt: str, context: Dict[str, 
     if profile["search_heavy"]:
         dispatch_bias.extend(
             [
-                "run_growth_radar_search",
+                "run_choreo_growth_radar_search",
                 "search_growth_signals",
                 "list_growth_signals",
                 "list_growth_leads",
             ]
         )
     if profile["simulation_heavy"] or profile["fresh_discovery"]:
-        dispatch_bias.extend(["run_growth_radar_search", "run_growth_radar"])
+        dispatch_bias.extend(["run_choreo_growth_radar_search", "run_choreo_growth_radar"])
     if profile["experiment_heavy"]:
-        dispatch_bias.append("run_growth_experiment")
+        dispatch_bias.append("run_choreo_growth_experiment")
     if not dispatch_bias:
         dispatch_bias.extend(["search_growth_signals", "list_growth_leads"])
 
@@ -9837,13 +9837,13 @@ def _build_growth_orchestrator_contract(*, user_prompt: str, context: Dict[str, 
             "Specialist roster:",
             "- Signal Analyst: search_growth_signals, list_growth_signals, get_growth_signal, qualify_growth_signal, dismiss_growth_signal.",
             "- Pipeline Operator: list_growth_leads, get_growth_lead, create_growth_lead.",
-            "- Experiment Runner: run_growth_experiment when it is present in the scoped capability manifest.",
-            "- Market Simulator: combine signal and lead evidence first; use run_growth_radar_search for ad hoc market discovery and run_growth_radar for saved-topic scans when they are available in the scoped capability manifest.",
+            "- Experiment Runner: run_choreo_growth_experiment when it is present in the scoped capability manifest.",
+            "- Market Simulator: combine signal and lead evidence first; use run_choreo_growth_radar_search for ad hoc market discovery and run_choreo_growth_radar for saved-topic scans when they are available in the scoped capability manifest.",
             "Dispatch rules:",
             "- For search-heavy, evidence-heavy, or multi-step growth requests, emit tool_intents before giving a final recommendation.",
             "- When the user asks for current state, query first and answer second.",
             "- When the user explicitly asks to add a lead and gives enough identifying contact or company details, prefer create_growth_lead over manual-workaround prose.",
-            "- When the user asks for a simulation, forecast, or opportunity-sizing answer and evidence is thin, do not invent estimates. Use available capabilities, and prefer run_growth_radar_search for rich ad hoc search briefs.",
+            "- When the user asks for a simulation, forecast, or opportunity-sizing answer and evidence is thin, do not invent estimates. Use available capabilities, and prefer run_choreo_growth_radar_search for rich ad hoc search briefs.",
             "- For worker-backed capabilities, tell the user clearly that the worker has been dispatched, what it is doing, and what result will come back later.",
             (
                 "Current request profile: "

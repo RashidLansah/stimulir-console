@@ -732,13 +732,11 @@ export function AgentChat({
               onChange={(e) => setMessage(e.target.value)}
               onKeyDown={handleKeyDown}
               placeholder="Message..."
-              disabled={isStreaming}
               rows={1}
               className={cn(
                 "w-full px-4 py-3 bg-transparent text-sm resize-none rounded-t-2xl",
                 "focus:outline-none",
                 "placeholder:text-muted-foreground/60",
-                "disabled:opacity-50",
                 "max-h-48"
               )}
             />
@@ -797,27 +795,28 @@ export function AgentChat({
                   <ChevronDown className="w-3 h-3 opacity-60" />
                 </button>
 
-                {isStreaming ? (
+                {isStreaming && (
                   <button
                     onClick={cancelStreaming}
                     className="flex items-center justify-center w-8 h-8 bg-red-500 text-white rounded-lg hover:bg-red-600 transition-colors"
+                    title="Stop active run"
                   >
                     <X className="w-4 h-4" />
                   </button>
-                ) : (
-                  <button
-                    onClick={handleSend}
-                    disabled={!message.trim() || isLoading}
-                    className={cn(
-                      "flex items-center justify-center w-8 h-8 rounded-lg transition-all",
-                      message.trim()
-                        ? "bg-primary text-primary-foreground hover:bg-primary/90"
-                        : "bg-secondary text-muted-foreground"
-                    )}
-                  >
-                    <Send className="w-4 h-4" />
-                  </button>
                 )}
+                <button
+                  onClick={handleSend}
+                  disabled={!message.trim() || isLoading}
+                  className={cn(
+                    "flex items-center justify-center w-8 h-8 rounded-lg transition-all",
+                    message.trim()
+                      ? "bg-primary text-primary-foreground hover:bg-primary/90"
+                      : "bg-secondary text-muted-foreground"
+                  )}
+                  title={isStreaming ? 'Queue message' : 'Send message'}
+                >
+                  <Send className="w-4 h-4" />
+                </button>
               </div>
             </div>
           </div>

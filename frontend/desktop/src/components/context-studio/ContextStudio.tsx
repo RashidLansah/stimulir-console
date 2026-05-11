@@ -20,6 +20,7 @@ import {
   Plus,
   Radar,
   Send,
+  StopCircle,
   Terminal,
   Timer,
   UserPlus,
@@ -70,6 +71,7 @@ import { HoverTooltip } from '@/components/ui/hover-tooltip';
 import { PreviewIndicator } from '@/components/ui/preview-indicator';
 import { AgentInputForm } from '@/components/context/AgentInputForm';
 import { useAppDialog } from '@/components/ui/app-dialog';
+import type { ChatRun } from '@/lib/api/agent-chat';
 import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '@/lib/api/notion-tools';
 import { googleWorkspaceApi } from '@/lib/api/google-workspace';
 import { connectIntegrationViaCapability } from '@/lib/api/integrations';
@@ -1277,6 +1279,150 @@ function VoiceConfirmationCard({
   );
 }
 
+function latestQueuedPrompt(run: ChatRun): string {
+  const fromField = String(run.latest_user_message || '').trim();
+  if (fromField) return fromField;
+  const metadata = run.metadata && typeof run.metadata === 'object' ? run.metadata : {};
+  return String((metadata as Record<string, any>).latestUserMessage || '').trim();
+}
+
+function QueuedChatRunItem({
+  run,
+  onEdit,
+  onDelete,
+  onAdvance,
+}: {
+  run: ChatRun;
+  onEdit: (runId: string, nextPrompt: string) => Promise<void>;
+  onDelete: (runId: string) => Promise<void>;
+  onAdvance: (runId: string) => Promise<void>;
+}) {
+  const initialPrompt = latestQueuedPrompt(run);
+  const [draft, setDraft] = useState(initialPrompt);
+  const [busyAction, setBusyAction] = useState<'save' | 'delete' | 'advance' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft(initialPrompt);
+    setError(null);
+    setBusyAction(null);
+  }, [initialPrompt, run.id]);
+
+  const dirty = draft.trim() !== initialPrompt.trim();
+  const runAction = async (action: 'save' | 'delete' | 'advance') => {
+    if (busyAction) return;
+    setError(null);
+    setBusyAction(action);
+    try {
+      if (action === 'save') {
+        await onEdit(run.id, draft);
+      } else if (action === 'delete') {
+        await onDelete(run.id);
+      } else {
+        await onAdvance(run.id);
+      }
+    } catch (err: any) {
+      const detail = String(err?.response?.data?.detail || err?.message || 'Queued message could not be updated.');
+      setError(detail);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  return (
+    <div className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2">
+      <div className="flex items-start gap-2">
+        <span className="mt-1 rounded-md bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-1.5 py-0.5 font-mono text-[10px] text-[hsl(var(--chat-muted,30_10%_55%))]">
+          #{Math.max(1, Number(run.queue_position || 0) + 1)}
+        </span>
+        <textarea
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
+            event.preventDefault();
+            if (!draft.trim()) return;
+            void runAction(dirty ? 'save' : 'advance');
+          }}
+          rows={1}
+          className="min-h-8 flex-1 resize-none rounded-lg border border-transparent bg-transparent px-2 py-1 text-[12px] leading-relaxed text-foreground outline-none focus:border-[hsl(var(--chat-accent,27_55%_63%))]/35 focus:bg-[hsl(var(--chat-surface,0_0%_100%))]"
+          aria-label="Edit queued message"
+        />
+        <div className="flex flex-shrink-0 items-center gap-1">
+          {dirty ? (
+            <button
+              type="button"
+              onClick={() => void runAction('save')}
+              disabled={!draft.trim() || busyAction !== null}
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-medium text-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Check className="h-3 w-3" />
+              Save
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void runAction('advance')}
+              disabled={busyAction !== null}
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-2 text-[11px] font-medium text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <ChevronsUp className="h-3 w-3" />
+              Run next
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void runAction('delete')}
+            disabled={busyAction !== null}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-200 bg-red-50 text-red-600 disabled:cursor-not-allowed disabled:opacity-50"
+            aria-label="Delete queued message"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      </div>
+      {error ? (
+        <div className="mt-1 text-[11px] text-red-600">{error}</div>
+      ) : null}
+    </div>
+  );
+}
+
+function QueuedChatRunLane({
+  runs,
+  onEdit,
+  onDelete,
+  onAdvance,
+}: {
+  runs: ChatRun[];
+  onEdit: (runId: string, nextPrompt: string) => Promise<void>;
+  onDelete: (runId: string) => Promise<void>;
+  onAdvance: (runId: string) => Promise<void>;
+}) {
+  const visibleRuns = runs.filter((run) => String(run.status || '').toLowerCase() === 'queued');
+  if (visibleRuns.length === 0) return null;
+
+  return (
+    <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-4 py-3">
+      <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-[hsl(var(--chat-muted,30_10%_55%))]">
+        <span className="h-2 w-2 rounded-full bg-[hsl(var(--chat-accent,27_55%_63%))]" aria-hidden="true" />
+        Queued messages
+      </div>
+      <div className="space-y-2">
+        {visibleRuns.map((run) => (
+          <QueuedChatRunItem
+            key={run.id}
+            run={run}
+            onEdit={onEdit}
+            onDelete={onDelete}
+            onAdvance={onAdvance}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /* Shared: pinned context + input compositor (used in both split and chat-only modes) */
 function ChatInputArea({
   pinnedItems,
@@ -1289,6 +1435,12 @@ function ChatInputArea({
   setInput,
   handleSend,
   isLoading,
+  isStreaming,
+  onStopStreaming,
+  queuedChatRuns = [],
+  onEditQueuedChatRun,
+  onDeleteQueuedChatRun,
+  onAdvanceQueuedChatRun,
   developerWorkerEnabled,
   developerWorkerAttached,
   onEnsureDeveloperWorker,
@@ -1330,6 +1482,12 @@ function ChatInputArea({
   setInput: Dispatch<SetStateAction<string>>;
   handleSend: () => void;
   isLoading: boolean;
+  isStreaming: boolean;
+  onStopStreaming?: () => void;
+  queuedChatRuns?: ChatRun[];
+  onEditQueuedChatRun?: (runId: string, nextPrompt: string) => Promise<void>;
+  onDeleteQueuedChatRun?: (runId: string) => Promise<void>;
+  onAdvanceQueuedChatRun?: (runId: string) => Promise<void>;
   developerWorkerEnabled?: boolean;
   developerWorkerAttached?: boolean;
   onEnsureDeveloperWorker?: () => void;
@@ -1385,6 +1543,20 @@ function ChatInputArea({
     taskPickerBusinessProfileId &&
       String(taskPickerThreadType || '').trim() !== 'setup_thread'
   );
+  const hasComposerInput = Boolean(input.trim());
+  const composerAction: 'stop' | 'queue' | 'send' = isStreaming
+    ? hasComposerInput
+      ? 'queue'
+      : 'stop'
+    : 'send';
+  const sendDisabled =
+    composerAction === 'stop'
+      ? !onStopStreaming
+      : !hasComposerInput || (isLoading && !isStreaming);
+  const submitComposerMessage = () => {
+    if (!input.trim()) return;
+    handleSend();
+  };
   const canOpenTools = Boolean(
     taskPickerAvailable ||
       onAttachFile ||
@@ -2600,6 +2772,14 @@ function ChatInputArea({
                     )}
                   >
                     {/* Schedule flag badge */}
+                    {queuedChatRuns.length > 0 && onEditQueuedChatRun && onDeleteQueuedChatRun && onAdvanceQueuedChatRun ? (
+                      <QueuedChatRunLane
+                        runs={queuedChatRuns}
+                        onEdit={onEditQueuedChatRun}
+                        onDelete={onDeleteQueuedChatRun}
+                        onAdvance={onAdvanceQueuedChatRun}
+                      />
+                    ) : null}
                     {scheduleFlag ? (
                       <div className="flex items-center gap-2 px-4 pt-3 pb-1">
                         <span className="inline-flex items-center gap-1.5 rounded-lg bg-[hsl(var(--chat-accent,27_55%_63%))]/10 px-2.5 py-1 text-xs font-medium text-[hsl(var(--chat-accent,27_55%_63%))]">
@@ -2619,7 +2799,7 @@ function ChatInputArea({
                         </button>
                       </div>
                     ) : null}
-                    <div className={cn("flex items-end gap-3 px-4", scheduleFlag ? "pb-3 pt-1" : "py-3")}>
+                    <div className={cn("flex items-end gap-3 px-4", scheduleFlag || queuedChatRuns.length > 0 ? "pb-3 pt-1" : "py-3")}>
                     {canOpenTools ? (
                       <button
                         type="button"
@@ -2670,7 +2850,7 @@ function ChatInputArea({
 
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
-                  handleSend();
+                  submitComposerMessage();
                 }
               }}
               rows={1}
@@ -2700,17 +2880,29 @@ function ChatInputArea({
             </HoverTooltip>
             <button
               type="button"
-              onClick={handleSend}
-              disabled={isLoading || !input.trim()}
+              onClick={() => {
+                if (composerAction === 'stop') {
+                  onStopStreaming?.();
+                  return;
+                }
+                submitComposerMessage();
+              }}
+              disabled={sendDisabled}
+              aria-label={composerAction === 'stop' ? "Stop active chat run" : composerAction === 'queue' ? "Queue message" : "Send message"}
+              title={composerAction === 'stop' ? "Stop active run" : composerAction === 'queue' ? "Queue message" : "Send message"}
               className={cn(
                 'inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl transition-all',
-                input.trim()
+                composerAction === 'stop'
+                  ? 'border border-red-200 bg-red-50 text-red-600 hover:-translate-y-px hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50'
+                  : !sendDisabled
                   ? 'bg-[hsl(var(--chat-accent,27_55%_63%))] text-white shadow-[var(--chat-shadow-sm)] hover:shadow-[var(--chat-shadow-md)] hover:-translate-y-px active:translate-y-0'
                   : 'bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]/40 cursor-not-allowed'
               )}
             >
-              {isLoading ? (
+              {isLoading && !isStreaming ? (
                 <div className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+              ) : composerAction === 'stop' ? (
+                <StopCircle className="h-4 w-4" />
               ) : (
                 <Send className="h-4 w-4" />
               )}
@@ -4752,13 +4944,21 @@ export function ContextStudio({
     error,
     pendingActions,
     extAppCards,
+    queuedChatRuns,
     executeAction,
     dismissAction,
     sendMessage,
     createSession,
     loadSession,
+    cancelStreaming,
+    editQueuedChatRun,
+    deleteQueuedChatRun,
+    advanceQueuedChatRun,
     setExtAppCards,
     persistArtifact,
+    editMessageAndBranch,
+    regenerateMessageBranch,
+    selectMessageVersion,
   } = useAgentChat({
     mode: 'chat',
     transport: chat.transport,
@@ -5596,13 +5796,13 @@ export function ContextStudio({
 
   // Callback for inline widget sendPrompt() bridge — sends the prompt text as a new message
   const handleWidgetPrompt = useCallback(async (prompt: string) => {
-    if (!prompt.trim() || isStreaming) return;
+    if (!prompt.trim()) return;
     try {
       await sendContextPrompt(prompt.trim());
     } catch (err) {
       console.error('[ContextStudio] widget sendPrompt failed:', err);
     }
-  }, [sendContextPrompt, isStreaming]);
+  }, [sendContextPrompt]);
 
   const handleSuggestedPrompt = useCallback((promptChip: { prompt: string; action_type?: string }) => {
     const promptText = String(promptChip.prompt || '').trim();
@@ -5846,6 +6046,9 @@ export function ContextStudio({
             onSendPrompt={handleWidgetPrompt}
             onExtAppCardsChange={setExtAppCards}
             extAppCards={msg.role === 'assistant' ? extAppCards : undefined}
+            onEditMessage={editMessageAndBranch}
+            onRegenerateMessage={regenerateMessageBranch}
+            onSelectMessageVersion={selectMessageVersion}
           />
           {voiceAgentState.pendingConfirmation && index === latestAssistantDisplayIndex ? (
             <div className="mx-auto w-full max-w-3xl px-6 pb-2">
@@ -6216,6 +6419,12 @@ export function ContextStudio({
                       setInput={setInput}
                       handleSend={handleSend}
                       isLoading={isLoading}
+                      isStreaming={isStreaming}
+                      onStopStreaming={cancelStreaming}
+                      queuedChatRuns={queuedChatRuns}
+                      onEditQueuedChatRun={editQueuedChatRun}
+                      onDeleteQueuedChatRun={deleteQueuedChatRun}
+                      onAdvanceQueuedChatRun={advanceQueuedChatRun}
                       developerWorkerEnabled
                       developerWorkerAttached={developerWorkerAttached}
                       onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
@@ -6293,6 +6502,12 @@ export function ContextStudio({
                       setInput={setInput}
                       handleSend={handleSend}
                       isLoading={isLoading}
+                      isStreaming={isStreaming}
+                      onStopStreaming={cancelStreaming}
+                      queuedChatRuns={queuedChatRuns}
+                      onEditQueuedChatRun={editQueuedChatRun}
+                      onDeleteQueuedChatRun={deleteQueuedChatRun}
+                      onAdvanceQueuedChatRun={advanceQueuedChatRun}
                       developerWorkerEnabled
                       developerWorkerAttached={developerWorkerAttached}
                       onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
@@ -6346,6 +6561,12 @@ export function ContextStudio({
                       setInput={setInput}
                       handleSend={handleSend}
                       isLoading={isLoading}
+                      isStreaming={isStreaming}
+                      onStopStreaming={cancelStreaming}
+                      queuedChatRuns={queuedChatRuns}
+                      onEditQueuedChatRun={editQueuedChatRun}
+                      onDeleteQueuedChatRun={deleteQueuedChatRun}
+                      onAdvanceQueuedChatRun={advanceQueuedChatRun}
                       developerWorkerEnabled
                       developerWorkerAttached={developerWorkerAttached}
                       onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}

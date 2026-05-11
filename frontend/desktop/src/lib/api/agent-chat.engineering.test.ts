@@ -68,7 +68,7 @@ describe('simpleChatApi routing', () => {
   it('streams code runtime item.delta payloads as assistant chunks', async () => {
     const encoder = new TextEncoder();
     const frames = [
-      'data: {"type":"runtime_selected","runtime_lane":"code-runtime","runtime_label":"Code Runtime"}\n\n',
+      'data: {"type":"runtime_selected","runtime_lane":"code-runtime","runtime_label":"code-runtime"}\n\n',
       'data: {"type":"item.delta","data":{"item_id":"assistant","delta":"Inspecting the repo now."}}\n\n',
       'data: {"type":"done"}\n\n',
     ];

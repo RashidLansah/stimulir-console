@@ -134,8 +134,9 @@ variable "scheduler_desired_count" {
 }
 
 variable "code_runtime_desired_count" {
-  type    = number
-  default = 1
+  description = "Deprecated. Code execution now runs in the backend-embedded Agent OS runtime."
+  type        = number
+  default     = 0
 }
 
 variable "choreo_desired_count" {

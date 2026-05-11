@@ -27,6 +27,7 @@
     "adaptive intelligence content"
   ],
   "output_format": "tool_intents",
+  "primary_capability": "run_choreo_growth_content_chain",
   "requires_data": ["content_skill_graph", "growth_artifacts"],
   "inline": false
 }

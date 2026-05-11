@@ -1,0 +1,14 @@
+{
+  "name": "@stimulir/agent-os-pi",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "stimulir-pi-sdk-acp": "./dist/adapter.js"
+  },
+  "dependencies": {
+    "@mariozechner/pi-ai": "^0.60.0",
+    "@mariozechner/pi-coding-agent": "^0.60.0",
+    "@mariozechner/pi-agent-core": "^0.60.0"
+  }
+}

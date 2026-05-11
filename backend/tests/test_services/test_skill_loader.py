@@ -64,8 +64,6 @@ def test_restore_skill_from_context_rehydrates_known_skill(monkeypatch):
       "widget_type": "",
       "primary_capability": "",
       "primary_capability_args": {},
-      "auto_dispatch_on_empty_tool_intent": False,
-      "auto_dispatch_requires_artifact": False,
     }
 
 
@@ -209,6 +207,7 @@ def test_growth_content_chain_skill_is_registered_for_growth_ops():
     assert skill is not None
     assert skill["domain"] == "growth_ops"
     assert skill["output_format"] == "tool_intents"
+    assert skill["primary_capability"] == "run_choreo_growth_content_chain"
     assert "content engine" in skill["trigger_patterns"]
 
 
@@ -221,7 +220,26 @@ def test_company_research_skill_is_registered_for_growth_ops():
     assert skill is not None
     assert skill["domain"] == "growth_ops"
     assert skill["output_format"] == "tool_intents"
+    assert skill["primary_capability"] == "run_choreo_growth_research"
     assert "company research" in skill["trigger_patterns"]
+
+
+def test_hybrie_engineering_skills_are_registered():
+    skill_loader.reload_skills()
+    skills = {row["id"]: row for row in skill_loader.list_skills()}
+
+    integration = skills.get("hybrie_multimodal_integration")
+    calculator = skills.get("hybrie_usage_economics_calculator")
+
+    assert integration is not None
+    assert integration["domain"] == "engineering_ops"
+    assert integration["output_format"] == "prose"
+    assert "integrate hybrie" in integration["trigger_patterns"]
+
+    assert calculator is not None
+    assert calculator["domain"] == "engineering_ops"
+    assert calculator["output_format"] == "prose"
+    assert "token calculator" in calculator["trigger_patterns"]
 
 
 @pytest.mark.asyncio
@@ -250,3 +268,31 @@ async def test_match_skill_routes_company_research_requests_to_research_worker()
 
     assert skill is not None
     assert skill.id == "research_company"
+
+
+@pytest.mark.asyncio
+async def test_match_skill_routes_hybrie_integration_requests_to_multimodal_skill():
+    skill_loader.reload_skills()
+
+    skill = await match_skill(
+        "Can you integrate Hybrie with multimodal support and gRPC/P2P routing?",
+        domain="engineering_ops",
+        use_semantic=False,
+    )
+
+    assert skill is not None
+    assert skill.id == "hybrie_multimodal_integration"
+
+
+@pytest.mark.asyncio
+async def test_match_skill_routes_hybrie_cost_requests_to_economics_calculator():
+    skill_loader.reload_skills()
+
+    skill = await match_skill(
+        "Build a token calculator for Hybrie pricing and BYOK cost projection.",
+        domain="engineering_ops",
+        use_semantic=False,
+    )
+
+    assert skill is not None
+    assert skill.id == "hybrie_usage_economics_calculator"

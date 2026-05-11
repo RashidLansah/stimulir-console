@@ -36,6 +36,7 @@ def make_db_sink(
         async with get_async_session() as db:
             try:
                 await repo.persist_handoff(db, plan_id, handoff)
+                await repo.checkpoint_handoff_state(db, plan_id, handoff)
                 await db.commit()
             except Exception:
                 logger.exception(

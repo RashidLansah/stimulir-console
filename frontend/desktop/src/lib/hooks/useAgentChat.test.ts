@@ -215,6 +215,38 @@ describe('useAgentChat pinned attachments', () => {
     expect(capturedRequests[0].context.sandbox_workspace_path).toBe('/Users/test/workspace/repo');
   });
 
+  it('marks engineering month workspace sessions as code-runtime workspace turns', async () => {
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        transport: 'engineering',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.createSession('chat', {
+        topicId: 'workspace:engineering_ops:bp-1:2026-04',
+        metadata: {
+          domain: 'engineering_ops',
+          threadType: 'month_workspace',
+          operationType: 'engineering_delivery',
+          monthKey: '2026-04',
+        },
+      });
+    });
+
+    await act(async () => {
+      await result.current.sendMessage('List the engineering integrations connected for this workspace');
+    });
+
+    expect(capturedRequests.length).toBe(1);
+    expect(capturedRequests[0].context.domain).toBe('engineering_ops');
+    expect(capturedRequests[0].context.thread_type).toBe('month_workspace');
+    expect(capturedRequests[0].context.chat_mode).toBe('workspace');
+    expect(capturedRequests[0].context.thread).toBe('workspace');
+  });
+
   it('forces workspace code-runtime context from a cloud developer worker pin in finance', async () => {
     const { result } = renderHook(() =>
       useAgentChat({
@@ -569,7 +601,7 @@ describe('useAgentChat pinned attachments', () => {
 
   it('stores the selected runtime lane on the assistant message', async () => {
     streamEvents = [
-      { type: 'runtime_selected', runtime_lane: 'code-runtime', runtime_label: 'Code Runtime' },
+      { type: 'runtime_selected', runtime_lane: 'code-runtime', runtime_label: 'code-runtime' },
       { type: 'content', content: 'Inspecting the repo now.' },
     ];
 
@@ -587,18 +619,18 @@ describe('useAgentChat pinned attachments', () => {
 
     const assistant = result.current.messages.find((m) => m.role === 'assistant');
     expect(assistant?.runtimeLane).toBe('code-runtime');
-    expect(assistant?.runtimeLabel).toBe('Code Runtime');
+    expect(assistant?.runtimeLabel).toBe('code-runtime');
   });
 
   it('carries forward runtime checkpoint and active skill on continuation prompts', async () => {
     streamEvents = [
-      { type: 'runtime_selected', runtime_lane: 'code-runtime', runtime_label: 'Code Runtime' },
+      { type: 'runtime_selected', runtime_lane: 'code-runtime', runtime_label: 'code-runtime' },
       {
         type: 'runtime_checkpoint',
         checkpoint: {
           status: 'awaiting_input',
           runtimeLane: 'code-runtime',
-          runtimeLabel: 'Code Runtime',
+          runtimeLabel: 'code-runtime',
           runtimeSessionId: 'engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v2',
           repo_root: '/workspace/bp123/smart-form',
           requestId: 'req-123',
@@ -657,7 +689,7 @@ describe('useAgentChat pinned attachments', () => {
 
   it('keeps streamed prose visible when contentParts already contain reasoning metadata', async () => {
     streamEvents = [
-      { type: 'runtime_selected', runtime_lane: 'code-runtime', runtime_label: 'Code Runtime' },
+      { type: 'runtime_selected', runtime_lane: 'code-runtime', runtime_label: 'code-runtime' },
       { type: 'reasoning_start' },
       { type: 'item.delta', data: { item_id: 'assistant', delta: 'Inspecting the repo now.' } },
       { type: 'reasoning_done' },
@@ -1015,7 +1047,7 @@ describe('useAgentChat pinned attachments', () => {
           content: 'Persisted backend answer',
           status: 'complete',
           runtimeLane: 'code-runtime',
-          runtimeLabel: 'Code Runtime',
+          runtimeLabel: 'code-runtime',
           contentParts: [
             {
               type: 'text',

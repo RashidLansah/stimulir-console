@@ -202,6 +202,42 @@ async def test_extract_raises_on_router_failure():
 
 
 @pytest.mark.asyncio
+async def test_extract_retries_with_hybrie_supported_execution_mode():
+    calls = []
+
+    async def chat(request):
+        calls.append(request.metadata)
+        if len(calls) == 1:
+            return _failure_response(
+                json.dumps(
+                    {
+                        "error": {
+                            "type": "invalid_request",
+                            "field": "x-hybrie-execution-mode",
+                            "message": "execution mode 'cloud' is not allowed",
+                            "supported_execution_modes": ["local"],
+                        }
+                    }
+                )
+            )
+        return _success_response(json.dumps({"currency": "GBP", "timelineMonths": 24}))
+
+    fake_router = MagicMock()
+    fake_router.chat = chat
+
+    out = await extract_financial_model_assumptions(
+        source_prompt="Build a 24-month GBP model",
+        router=fake_router,
+    )
+
+    assert out == {"currency": "GBP", "timelineMonths": 24}
+    assert calls == [
+        {"choreo_role": "financial_model_extraction"},
+        {"choreo_role": "financial_model_extraction", "execution_mode": "local"},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_extract_raises_on_invalid_json_response():
     fake_router = MagicMock()
     fake_router.chat = AsyncMock(return_value=_success_response("here is the JSON: {nope"))

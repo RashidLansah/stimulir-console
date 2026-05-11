@@ -22,14 +22,15 @@ export type LicenseStatus =
   | 'suspended'
   | 'revoked'
   | 'expired';
-export type LicenseTier = 'starter' | 'growth' | 'scale' | 'enterprise';
+export type LicenseTier = 'starter' | 'pro' | 'enterprise' | 'growth' | 'scale';
 export type AllowedProvider = 'openai' | 'anthropic' | 'gemini';
-export type Capability = 'llm' | 'vision' | 'tts' | 'p2p';
+export type Capability = 'llm' | 'vision' | 'tts' | 'p2p' | 'embeddings' | 'artifacts' | 'widgets';
 
 export interface License {
   id: string;
   business_profile_id: string;
-  customer_label: string;
+  customer_user_id?: string;
+  customer_label?: string;
   inference_mode: InferenceMode;
   tier: LicenseTier;
   max_qps: number | null;
@@ -38,12 +39,21 @@ export interface License {
   capabilities: Capability[];
   status: LicenseStatus;
   jwt: string | null;
+  api_key_hash?: string;
+  api_key_hash_algorithm?: string;
   /** Plaintext only present in issuance / rotate-key responses. */
   api_key?: string | null;
+  inference_config?: Record<string, unknown>;
+  features?: string[];
+  grace_period_s?: number;
+  byok_overage_pct?: number;
+  free_tier_daily_requests?: number;
+  byok_secret_arn?: string | null;
   cloud_endpoint: string | null;
   routing_token: string | null;
   byo_cloud_base_url: string | null;
   stripe_customer_id: string | null;
+  customer_billing_id?: string | null;
   use_case: string | null;
   notes: string | null;
   created_at: string;
@@ -55,7 +65,27 @@ export interface License {
   image_tag?: string | null;
 }
 
+export interface LicenseCreateRequest {
+  business_profile_id: string;
+  tier: Extract<LicenseTier, 'starter' | 'pro' | 'enterprise'>;
+  inference_mode: InferenceMode;
+  duration_days?: number;
+  allowed_providers?: AllowedProvider[] | null;
+  features?: string[];
+  max_qps?: number | null;
+  grace_period_s?: number;
+  billing_id?: string | null;
+  monthly_request_quota?: number | null;
+  byok_overage_pct?: number;
+  free_tier_daily_requests?: number;
+  cloud_endpoint?: string | null;
+  rate_card_version?: string | null;
+  markup_input_pct?: number | null;
+  markup_output_pct?: number | null;
+}
+
 export interface IssueLicenseRequest {
+  business_profile_id?: string;
   customer_label: string;
   inference_mode: InferenceMode;
   tier?: LicenseTier;
@@ -80,29 +110,144 @@ export interface RotateLicenseKeyResponse {
   license: License;
   /** New plaintext api_key — show once. */
   api_key: string;
+  jwt?: string;
+  api_key_hash_algorithm?: string;
 }
 
-export async function listLicenses(): Promise<License[]> {
-  const { data } = await apiClient.get<{ items: License[] } | License[]>(
-    '/api/v1/licenses'
+export interface LicenseSecretResponse {
+  license: License;
+  api_key: string;
+  api_key_hash_algorithm: string;
+  jwt: string;
+}
+
+export interface ByokProviderMetadata {
+  provider: AllowedProvider;
+  configured: boolean;
+  key_hint: string | null;
+  fingerprint: string | null;
+}
+
+export interface ByokMetadata {
+  license_id: string;
+  providers: ByokProviderMetadata[];
+  has_secret: boolean;
+}
+
+export type ByokProviderKeys = Partial<Record<AllowedProvider, string>>;
+
+export interface StoreByokKeysResponse {
+  license_id: string;
+  secret_arn: string;
+  providers_set: AllowedProvider[];
+}
+
+function coerceProvider(value: string): AllowedProvider | null {
+  const provider = value.toLowerCase().trim();
+  return provider === 'openai' || provider === 'anthropic' || provider === 'gemini'
+    ? provider
+    : null;
+}
+
+function normalizeLicense(raw: any): License {
+  const inferenceConfig = raw?.inference_config && typeof raw.inference_config === 'object'
+    ? raw.inference_config as Record<string, unknown>
+    : {};
+  const providerValues = Array.isArray(raw?.allowed_providers)
+    ? raw.allowed_providers
+    : Array.isArray(inferenceConfig.allowed_providers)
+      ? inferenceConfig.allowed_providers
+      : [];
+  const allowedProviders = providerValues
+    .map((provider: unknown) => coerceProvider(String(provider || '')))
+    .filter(Boolean) as AllowedProvider[];
+  const features = Array.isArray(raw?.features)
+    ? raw.features.map((item: unknown) => String(item || '').trim()).filter(Boolean)
+    : [];
+  const configString = (key: string): string | null => {
+    const value = inferenceConfig[key];
+    return typeof value === 'string' && value ? value : null;
+  };
+
+  return {
+    ...raw,
+    id: String(raw?.id || ''),
+    business_profile_id: String(raw?.business_profile_id || ''),
+    customer_user_id: raw?.customer_user_id ? String(raw.customer_user_id) : undefined,
+    customer_label: raw?.customer_label || raw?.business_profile_id || raw?.id || '',
+    inference_mode: raw?.inference_mode,
+    tier: raw?.tier,
+    status: raw?.status,
+    max_qps: raw?.max_qps ?? null,
+    monthly_request_quota: raw?.monthly_request_quota ?? null,
+    allowed_providers: allowedProviders,
+    capabilities: (Array.isArray(raw?.capabilities) ? raw.capabilities : features) as Capability[],
+    features,
+    jwt: raw?.jwt || null,
+    inference_config: inferenceConfig,
+    cloud_endpoint: raw?.cloud_endpoint || configString('cloud_endpoint'),
+    routing_token: raw?.routing_token || configString('routing_token'),
+    byo_cloud_base_url: raw?.byo_cloud_base_url || null,
+    stripe_customer_id: raw?.stripe_customer_id || raw?.customer_billing_id || null,
+    customer_billing_id: raw?.customer_billing_id || raw?.stripe_customer_id || null,
+    use_case: raw?.use_case || null,
+    notes: raw?.notes || null,
+    created_at: raw?.created_at || '',
+    updated_at: raw?.updated_at || raw?.created_at || '',
+    expires_at: raw?.expires_at || null,
+    last_used_at: raw?.last_used_at || null,
+    revoked_at: raw?.revoked_at || null,
+  };
+}
+
+function normalizeSecretResponse(raw: any): LicenseSecretResponse {
+  return {
+    license: normalizeLicense(raw?.license || {}),
+    api_key: String(raw?.api_key || ''),
+    api_key_hash_algorithm: String(raw?.api_key_hash_algorithm || ''),
+    jwt: String(raw?.jwt || ''),
+  };
+}
+
+export async function listLicenses(params?: { business_profile_id?: string | null }): Promise<License[]> {
+  const { data } = await apiClient.get<{ items: any[] } | any[]>(
+    '/api/v1/licenses',
+    { params: params?.business_profile_id ? { business_profile_id: params.business_profile_id } : undefined },
   );
-  if (Array.isArray(data)) return data;
-  return data?.items || [];
+  const rows = Array.isArray(data) ? data : data?.items || [];
+  return rows.map(normalizeLicense);
 }
 
 export async function getLicense(licenseId: string): Promise<License> {
-  const { data } = await apiClient.get<License>(`/api/v1/licenses/${encodeURIComponent(licenseId)}`);
-  return data;
+  const { data } = await apiClient.get(`/api/v1/licenses/${encodeURIComponent(licenseId)}`);
+  return normalizeLicense(data);
+}
+
+export async function createLicense(payload: LicenseCreateRequest): Promise<License> {
+  const { data } = await apiClient.post('/api/v1/licenses', payload);
+  return normalizeLicense(data);
+}
+
+export async function approveLicense(licenseId: string): Promise<LicenseSecretResponse> {
+  const { data } = await apiClient.post(`/api/v1/licenses/${encodeURIComponent(licenseId)}/approve`, {});
+  return normalizeSecretResponse(data);
 }
 
 export async function issueLicense(
   payload: IssueLicenseRequest
 ): Promise<IssueLicenseResponse> {
-  const { data } = await apiClient.post<IssueLicenseResponse>(
-    '/api/v1/licenses',
-    payload
-  );
-  return data;
+  const backendPayload: LicenseCreateRequest = {
+    business_profile_id: String(payload.business_profile_id || ''),
+    tier: payload.tier === 'enterprise' ? 'enterprise' : payload.tier === 'starter' ? 'starter' : 'pro',
+    inference_mode: payload.inference_mode,
+    allowed_providers: payload.allowed_providers || undefined,
+    features: payload.capabilities || [],
+    max_qps: payload.max_qps ?? undefined,
+    monthly_request_quota: payload.monthly_request_quota ?? undefined,
+    billing_id: payload.stripe_customer_id || undefined,
+  };
+  const license = await createLicense(backendPayload);
+  return { license, api_key: '' };
 }
 
 export async function revokeLicense(licenseId: string, reason?: string): Promise<License> {
@@ -110,15 +255,41 @@ export async function revokeLicense(licenseId: string, reason?: string): Promise
     `/api/v1/licenses/${encodeURIComponent(licenseId)}/revoke`,
     { reason: reason || null }
   );
-  return data;
+  return normalizeLicense(data);
 }
 
 export async function rotateLicenseKey(
   licenseId: string
-): Promise<RotateLicenseKeyResponse> {
-  const { data } = await apiClient.post<RotateLicenseKeyResponse>(
+): Promise<LicenseSecretResponse> {
+  const { data } = await apiClient.post(
     `/api/v1/licenses/${encodeURIComponent(licenseId)}/rotate-key`,
     {}
+  );
+  return normalizeSecretResponse(data);
+}
+
+export async function getByokKeys(licenseId: string): Promise<ByokMetadata> {
+  const { data } = await apiClient.get<ByokMetadata>(`/api/v1/licenses/${encodeURIComponent(licenseId)}/byok`);
+  return data;
+}
+
+export async function storeByokKeys(
+  licenseId: string,
+  providerKeys: ByokProviderKeys,
+): Promise<StoreByokKeysResponse> {
+  const { data } = await apiClient.post<StoreByokKeysResponse>(
+    `/api/v1/licenses/${encodeURIComponent(licenseId)}/byok`,
+    providerKeys,
+  );
+  return data;
+}
+
+export async function deleteByokProviderKey(
+  licenseId: string,
+  provider: AllowedProvider,
+): Promise<ByokMetadata> {
+  const { data } = await apiClient.delete<ByokMetadata>(
+    `/api/v1/licenses/${encodeURIComponent(licenseId)}/byok/${encodeURIComponent(provider)}`,
   );
   return data;
 }

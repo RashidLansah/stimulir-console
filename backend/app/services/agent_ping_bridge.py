@@ -1397,7 +1397,7 @@ async def _handle_engineering_slack_mention(
                     completed_parts.append(event_text)
                     continue
                 if event_type == "runtime_selected":
-                    lane = str(event.get("runtime_label") or event.get("runtime_lane") or "Code Runtime").strip()
+                    lane = str(event.get("runtime_label") or event.get("runtime_lane") or "code-runtime").strip()
                     await send_progress("runtime_selected", f"Selected {lane} for the EngineeringOps session.")
                     continue
                 if event_type == "runtime_checkpoint":

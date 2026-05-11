@@ -43,6 +43,7 @@ jobs:
       TF_IN_AUTOMATION: "true"
       TF_STATE_BUCKET: stimulir-terraform-state-231127565109-eu-west-2
       TF_LOCK_TABLE: stimulir-terraform-locks
+      AGENT_OS_S3_BUCKET: stimulir-agent-os-231127565109-eu-west-2
       GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
       GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
 
@@ -111,6 +112,29 @@ jobs:
             aws dynamodb wait table-exists --table-name "${TF_LOCK_TABLE}" --region "${AWS_REGION}"
           fi
 
+      - name: Bootstrap Agent OS workspace bucket
+        run: |
+          set -euo pipefail
+
+          if ! aws s3api head-bucket --bucket "${AGENT_OS_S3_BUCKET}" 2>/dev/null; then
+            aws s3api create-bucket \
+              --bucket "${AGENT_OS_S3_BUCKET}" \
+              --region "${AWS_REGION}" \
+              --create-bucket-configuration "LocationConstraint=${AWS_REGION}"
+          fi
+
+          aws s3api put-public-access-block \
+            --bucket "${AGENT_OS_S3_BUCKET}" \
+            --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+
+          aws s3api put-bucket-versioning \
+            --bucket "${AGENT_OS_S3_BUCKET}" \
+            --versioning-configuration Status=Enabled
+
+          aws s3api put-bucket-encryption \
+            --bucket "${AGENT_OS_S3_BUCKET}" \
+            --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+
       - name: Login to Amazon ECR
         id: login-ecr
         shell: bash
@@ -159,15 +183,6 @@ jobs:
             echo "RELEASE_COMMIT=${GITHUB_SHA}"
           } >> "$GITHUB_ENV"
 
-      - name: Resolve code-runtime release tag
-        run: |
-          set -euo pipefail
-
-          CODE_RUNTIME_VERSION="$(python3 -c 'import json,re,urllib.parse,urllib.request; scope="repository:tosi-n/code-runtime:pull"; token_payload=json.load(urllib.request.urlopen("https://ghcr.io/token?" + urllib.parse.urlencode({"scope": scope}), timeout=20)); token=token_payload.get("token") or token_payload.get("access_token") or (_ for _ in ()).throw(SystemExit("could not resolve anonymous GHCR token for code-runtime")); payload=json.load(urllib.request.urlopen(urllib.request.Request("https://ghcr.io/v2/tosi-n/code-runtime/tags/list", headers={"Authorization": f"Bearer {token}"}), timeout=20)); pattern=re.compile(r"^(\d+)\.(\d+)\.(\d+)(-ci)?$"); tags=sorted(((int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) is None else -1, tag) for raw in payload.get("tags", []) for tag in [str(raw).strip()] for m in [pattern.fullmatch(tag)] if m), reverse=True) or (_ for _ in ()).throw(SystemExit("could not resolve latest code-runtime tag from GHCR")); print(tags[0][4], end="")')"
-
-          echo "CODE_RUNTIME_RELEASE_VERSION=${CODE_RUNTIME_VERSION}" >> "$GITHUB_ENV"
-          echo "Resolved CODE_RUNTIME_RELEASE_VERSION=${CODE_RUNTIME_VERSION}"
-
       - name: Build and push backend images
         env:
           REGISTRY: ${{ steps.login-ecr.outputs.registry }}
@@ -175,7 +190,6 @@ jobs:
           set -euo pipefail
           REPO_PREFIX="stimulir-${TARGET_ENV}"
           CHOREO_SOURCE_IMAGE="ghcr.io/tosi-n/choreo:0.1.2"
-          CODE_RUNTIME_SOURCE_IMAGE="ghcr.io/tosi-n/code-runtime:${CODE_RUNTIME_RELEASE_VERSION:?}"
 
           ensure_repository_exists() {
             local service_name="$1"
@@ -201,17 +215,6 @@ jobs:
               --repository-name "$REPO_PREFIX/$service_name" \
               --image-ids imageTag="$IMAGE_TAG" \
               >/dev/null 2>&1
-          }
-
-          delete_existing_image_tag() {
-            local service_name="$1"
-            if ! image_tag_exists "$service_name"; then
-              return 0
-            fi
-            aws ecr batch-delete-image \
-              --repository-name "$REPO_PREFIX/$service_name" \
-              --image-ids imageTag="$IMAGE_TAG" \
-              >/dev/null
           }
 
           build_and_push_one() {
@@ -286,16 +289,6 @@ jobs:
             docker tag "$CHOREO_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
             docker push "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
           fi
-
-          # Code Runtime is published from the standalone repo. Mirror the released GHCR image
-          # into env-specific ECR so ECS can keep using the single immutable `image_tag`.
-          if image_tag_exists "stimulir-code-runtime"; then
-            echo "Refreshing $REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG to match $CODE_RUNTIME_SOURCE_IMAGE"
-            delete_existing_image_tag "stimulir-code-runtime"
-          fi
-          docker pull --platform linux/amd64 "$CODE_RUNTIME_SOURCE_IMAGE"
-          docker tag "$CODE_RUNTIME_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG"
-          docker push "$REGISTRY/$REPO_PREFIX/stimulir-code-runtime:$IMAGE_TAG"
 
           # Browser service: execution engine now uses only the consolidated agent browser image.
           build_and_push_one "stimulir-agent-browser-service" docker/browser-service docker/browser-service/Dockerfile
@@ -388,18 +381,6 @@ jobs:
         run: |
           set -euo pipefail
           terraform -chdir="infra/terraform/env/${TARGET_ENV}" init -reconfigure
-          CODE_RUNTIME_REPO_ADDR='module.ecr.aws_ecr_repository.repos["stimulir-code-runtime"]'
-          CODE_RUNTIME_REPO_NAME="stimulir-${TARGET_ENV}/stimulir-code-runtime"
-          if aws ecr describe-repositories \
-            --repository-names "${CODE_RUNTIME_REPO_NAME}" \
-            >/dev/null 2>&1; then
-            if ! terraform -chdir="infra/terraform/env/${TARGET_ENV}" state show "${CODE_RUNTIME_REPO_ADDR}" >/dev/null 2>&1; then
-              echo "Importing existing ECR repository ${CODE_RUNTIME_REPO_NAME} into Terraform state"
-              terraform -chdir="infra/terraform/env/${TARGET_ENV}" import \
-                "${CODE_RUNTIME_REPO_ADDR}" \
-                "${CODE_RUNTIME_REPO_NAME}"
-            fi
-          fi
           EXTRA_ARGS=()
           if [ "${TARGET_ENV}" = "prod" ]; then
             EXTRA_ARGS+=(-var "execution_engine_enable_tool_sidecars=true")

@@ -43,6 +43,14 @@ from app.services.choreo_orchestrate.finance_dispatch import (
     build_financial_modeling_plan,
     dispatch_financial_modeling,
 )
+from app.services.choreo_orchestrate.growth_dispatch import (
+    build_growth_worker_plan,
+    dispatch_growth_worker,
+)
+from app.services.choreo_orchestrate.engineering_dispatch import (
+    build_engineering_task_plan,
+    dispatch_engineering_task,
+)
 from app.services.choreo_orchestrate.legal_dispatch import (
     build_compliance_check_plan,
     build_contract_review_plan,
@@ -95,10 +103,14 @@ __all__ = [
     "build_compliance_check_plan",
     "build_contract_review_plan",
     "build_financial_modeling_plan",
+    "build_engineering_task_plan",
+    "build_growth_worker_plan",
     "classify_failure",
     "dispatch_compliance_check",
     "dispatch_contract_review",
     "dispatch_financial_modeling",
+    "dispatch_engineering_task",
+    "dispatch_growth_worker",
     "fan_out",
     "make_db_sink",
     "make_logging_sink",

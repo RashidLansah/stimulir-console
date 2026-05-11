@@ -61,6 +61,18 @@ def test_workspace_mode_resolution_and_coding_intent_inference():
     assert infer_engineering_coding_intent("Inspect the repo root and orient me.") == "repo_orientation"
     assert (
         infer_engineering_coding_intent(
+            "List the engineering integrations connected for this workspace and show the result as an inline card."
+        )
+        == "connector_use"
+    )
+    assert (
+        infer_engineering_coding_intent(
+            "Check Google Workspace status for this workspace and show any reconnect/permission card if needed."
+        )
+        == "connector_use"
+    )
+    assert (
+        infer_engineering_coding_intent(
             "Open the Linear task STM-12, implement it in README.md only, show me the diff, commit only the README change, and open a draft PR."
         )
         == "implementation"

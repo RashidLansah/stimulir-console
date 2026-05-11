@@ -13,6 +13,7 @@
     "run a simulation", "model this", "calculate TAM"
   ],
   "output_format": "tool_intents",
+  "primary_capabilities": ["search_growth_signals", "list_growth_leads", "run_choreo_growth_radar", "run_choreo_growth_experiment"],
   "requires_data": ["growth_signals", "growth_leads", "growth_pipeline"],
   "inline": false
 }

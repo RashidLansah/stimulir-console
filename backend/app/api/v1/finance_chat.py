@@ -2614,8 +2614,8 @@ def _financial_modeling_setup_contract(user_prompt: str, conversation_context: s
         "or ask concise assumption questions when the user chose to start fresh.\n"
         "Baseline selection alone is not enough to generate a workbook. "
         "Only generate the workbook artifact once the baseline and material assumptions are sufficient: revenue targets, current cash, margin/COGS, OpEx/payroll, fundraise timing/amount, CAPEX or an explicit no-CAPEX statement, and explicit scenario assumptions when the workbook includes bull/bear scenarios. "
-        "If the current user message supplies those assumptions or model data, emit the `generate_financial_model_workbook` tool_intent with those values in structured `assumptions`; do not rely on sourcePromptRef alone and do not write workbook JSON by hand. "
-        "If any material assumption is missing, ask for the missing inputs and do not emit `generate_financial_model_workbook`. "
+        "If the current user message supplies those assumptions or model data, emit the `run_choreo_financial_model_workbook` tool_intent with those values in structured `assumptions`; do not rely on sourcePromptRef alone and do not write workbook JSON by hand. "
+        "If any material assumption is missing, ask for the missing inputs and do not emit `run_choreo_financial_model_workbook`. "
         "Use `sourcePromptRef: \"latest_user_message\"` so the runtime uses the exact user prompt without copying it into the visible stream. "
         "If data is missing or access is needed, emit the appropriate tool_intents/ext-app flow or ask the smallest useful question instead of fabricating inputs.\n"
         "</financial_modeling_setup_contract>"
@@ -4802,8 +4802,6 @@ async def finance_chat_stream(
                     "widget_type": _forced_skill.widget_type,
                     "primary_capability": _forced_skill.primary_capability,
                     "primary_capability_args": _forced_skill.primary_capability_args,
-                    "auto_dispatch_on_empty_tool_intent": _forced_skill.auto_dispatch_on_empty_tool_intent,
-                    "auto_dispatch_requires_artifact": _forced_skill.auto_dispatch_requires_artifact,
                 }
                 logger.info("[skill] Force-activated via pinned intent: %s", _forced_skill_id)
         if not _skill_block:
@@ -4853,7 +4851,7 @@ async def finance_chat_stream(
                     chat_system_prompt += (
                         "\n\n<financial_modeling_tool_intent_instruction>\n"
                         "IMPORTANT: Do not emit a raw workbook JSON <antArtifact> for financial_modeling. "
-                        "When assumptions are sufficient, emit `generate_financial_model_workbook` with `sourcePromptRef: \"latest_user_message\"` and compact structured values in `assumptions`. "
+                        "When assumptions are sufficient, emit `run_choreo_financial_model_workbook` with `sourcePromptRef: \"latest_user_message\"` and compact structured values in `assumptions`. "
                         "The `assumptions` object must contain the actual values you extracted from user-provided or tool-returned data; baseline-only args are invalid. "
                         "Do not copy the full user prompt into the JSON block, and do not include example numbers or invented scenario assumptions. "
                         "Adaptive preferences may guide workflow defaults only when the current user prompt and tool-returned data do not contradict them; never treat learned preferences as current financial facts. "

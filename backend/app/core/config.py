@@ -169,6 +169,15 @@ class Settings(BaseSettings):
     ADAPTIVE_EXECUTION_GENERATION_POLL_INTERVAL_SECONDS: int = 60
     ADAPTIVE_EXECUTION_FAILED_RETRY_TTL_HOURS: int = 24
     ADAPTIVE_EXECUTION_INTERNALIZATION_TTL_SECONDS: int = 21600
+    # Optional first-choice execution lane for Choreo verifier/subworker LLM
+    # calls. Leave empty to let HybrIE choose; the spawner retries once using
+    # HybrIE's advertised supported_execution_modes if the chosen lane is
+    # rejected.
+    CHOREO_ORCHESTRATE_LLM_EXECUTION_MODE: str = ""
+    # Optional model override for Choreo verifier/subworker LLM calls. Empty
+    # uses DEFAULT_AGENT_MODEL so internal verifier calls do not accidentally
+    # inherit the router's local-adapter base model when HybrIE selects cloud.
+    CHOREO_ORCHESTRATE_LLM_MODEL: str = ""
     SKILL_FEEDBACK_DISPATCHER_ENABLED: bool = True
     SKILL_FEEDBACK_DISPATCH_INTERVAL_SECONDS: int = 30
     PENDING_CONFIRMATION_RESOLUTION_ENABLED: bool = True
@@ -616,14 +625,29 @@ class Settings(BaseSettings):
     ENGINEERING_OPS_ENABLED: bool = True
     ENGINEERING_OPS_FILES_ENABLED: bool = False
     ENGINEERING_OPS_WORKSPACE_ROOT: str = ""
-    CODE_RUNTIME_BASE_URL: str = ""
+    AGENT_OS_RUNTIME_ENABLED: bool = True
+    AGENT_OS_RUNTIME_AUTOSTART: bool = True
+    AGENT_OS_RUNTIME_HOST: str = "127.0.0.1"
+    AGENT_OS_RUNTIME_PORT: int = 2478
+    AGENT_OS_RUNTIME_COMMAND: str = ""
+    AGENT_OS_RUNTIME_PROVIDER: str = "hybrie"
+    AGENT_OS_RUNTIME_MODEL: str = "MiniMaxAI/MiniMax-M2.5"
+    AGENT_OS_RUNTIME_THINKING_LEVEL: str = "off"
+    AGENT_OS_RUNTIME_HYBRIE_BASE_URL: str = ""
+    AGENT_OS_RUNTIME_HYBRIE_API_KEY: str = ""
+    AGENT_OS_RUNTIME_HYBRIE_EXECUTION_MODE: str = ""
+    STIMULIR_AGENT_OS_S3_BUCKET: str = "stimulir-agent-os-231127565109-eu-west-2"
+    STIMULIR_AGENT_OS_S3_PREFIX: str = "agent-os"
+    STIMULIR_AGENT_OS_S3_REGION: str = "eu-west-2"
+    CODE_RUNTIME_BASE_URL: str = "http://127.0.0.1:2478"
     CODE_RUNTIME_API_KEY: str = ""
-    CODE_RUNTIME_DEFAULT_AGENT: str = "opencode"
+    CODE_RUNTIME_DEFAULT_AGENT: str = "pi"
     CODE_RUNTIME_DEFAULT_MODEL: str = "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5"
     CODE_RUNTIME_DEFAULT_PERMISSION_MODE: str = "bypass"
-    CODE_RUNTIME_USE_REST_API: bool = True  # REST API is the default for code-runtime.
+    CODE_RUNTIME_USE_REST_API: bool = True  # REST API is the default for the embedded Agent OS runtime.
     CODE_RUNTIME_DEFAULT_AGENT_MODE: str = "build"
     CODE_RUNTIME_TIMEOUT_SECONDS: int = 90
+    CODE_RUNTIME_STREAM_TIMEOUT_SECONDS: int = 900
 
     # Per-event idle guard for chat streaming. Set > 0 to enable, 0 to disable.
     SANDBOX_CHAT_STREAM_IDLE_TIMEOUT_SECONDS: int = 0

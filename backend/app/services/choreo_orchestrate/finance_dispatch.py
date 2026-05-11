@@ -1,15 +1,10 @@
 """Helpers for dispatching finance_ops skills via choreo_orchestrate.
 
-Today the financial_modeling skill dispatches directly to
-generate_financial_model_workbook, which queues a Choreo function and
-returns immediately. The chat experience shows a spinner for ~5 minutes
-and dies on any transient hiccup with no postmortem.
-
-This module adds the planner / worker / verifier layer on top: a
-choreo_orchestrate Plan with build_workbook (worker, capability=
-generate_financial_model_workbook) and verify_workbook (verifier).
-The chat UI subscribes to the plan's handoff stream and renders
-incremental progress instead of the long spinner.
+The financial_modeling skill emits `run_choreo_financial_model_workbook`.
+This module publishes a choreo_orchestrate Plan with build-workbook
+(worker, capability=generate_financial_model_workbook) and verify-workbook
+(verifier). The chat UI subscribes to the plan's handoff stream and
+renders incremental progress instead of holding the chat turn open.
 """
 from __future__ import annotations
 
@@ -47,21 +42,39 @@ def build_financial_modeling_plan(
     sheets exist and assumption echoes match the inputs).
     """
     summary = _workbook_summary(args)
-    currency = str(args.get("currency") or "GBP").strip() or "GBP"
+    currency = str(args.get("currency") or "").strip()
     raw_timeline = args.get("timelineMonths")
     if raw_timeline is None:
         raw_timeline = args.get("timeline_months")
-    if raw_timeline is None:
-        raw_timeline = 12
+    timeline_months: int | None = None
     try:
-        timeline_months = int(raw_timeline)
+        if raw_timeline is not None:
+            timeline_months = int(raw_timeline)
     except (TypeError, ValueError):
-        timeline_months = 12
-    timeline_months = max(1, min(timeline_months, 60))
+        timeline_months = None
+    if timeline_months is not None:
+        timeline_months = max(1, min(timeline_months, 60))
+
+    timeline_phrase = (
+        f"over {timeline_months} months"
+        if timeline_months is not None
+        else "using the projection timeline supplied in args or sourcePrompt"
+    )
+    currency_phrase = f" in {currency}" if currency else ""
+    timeline_acceptance = (
+        f"Timeline = {timeline_months} months"
+        if timeline_months is not None
+        else "Timeline matches the explicit user/source assumptions"
+    )
+    currency_acceptance = (
+        f"Currency = {currency}"
+        if currency
+        else "Currency matches the explicit user/source assumptions"
+    )
 
     worker_goal = (
-        f"Build a financial model workbook titled '{summary}' over "
-        f"{timeline_months} months in {currency}. Use the assumptions "
+        f"Build a financial model workbook titled '{summary}' {timeline_phrase}"
+        f"{currency_phrase}. Use the assumptions "
         "block in args.assumptions and the user prompt in args.sourcePrompt "
         "to populate revenue, cost, and cash sheets. The capability "
         "generate_financial_model_workbook owns the artifact compilation; "
@@ -70,11 +83,13 @@ def build_financial_modeling_plan(
     verifier_goal = (
         f"Verify the financial model workbook for '{summary}'. Inspect "
         "the artifact payload returned by build-workbook: check that the "
-        "expected sheets exist, the timeline matches "
-        f"{timeline_months} months, and the input assumptions are echoed "
-        "without silent mutation. Emit a verdict (live-doc-verified, "
-        "evidence-block-verified, format-only, verifier-blocked, or "
-        "verifier-failed) with concrete execution evidence."
+        f"expected sheets exist, {timeline_acceptance.lower()}, and the "
+        "input assumptions are echoed "
+        "without silent mutation. Start the response with exactly one verdict "
+        "line using the shared verifier enum, for example "
+        "`Verdict: live-ui-verified`. Allowed values: live-ui-verified, "
+        "unit-test-verified, type-check-only, verifier-blocked, verifier-failed. "
+        "Then include concrete execution evidence."
     )
 
     return Plan(
@@ -92,8 +107,8 @@ def build_financial_modeling_plan(
                 args={k: v for k, v in args.items() if not k.startswith("_")},
                 acceptance=[
                     "Workbook artifact emitted with the expected sheet set",
-                    f"Timeline = {timeline_months} months",
-                    f"Currency = {currency}",
+                    timeline_acceptance,
+                    currency_acceptance,
                 ],
                 max_attempts=2,
                 timeout_seconds=900,

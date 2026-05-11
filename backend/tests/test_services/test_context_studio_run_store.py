@@ -17,7 +17,7 @@ def test_internal_chat_session_key_round_trip() -> None:
 def test_transcript_accumulator_persists_ordered_parts_and_ext_app_tool_results() -> None:
     accumulator = ContextStudioTranscriptAccumulator()
 
-    accumulator.apply_payload({"type": "runtime_selected", "runtime_lane": "code-runtime", "runtime_label": "Code Runtime"})
+    accumulator.apply_payload({"type": "runtime_selected", "runtime_lane": "code-runtime", "runtime_label": "code-runtime"})
     accumulator.apply_payload(
         {
             "type": "runtime_checkpoint",
@@ -80,7 +80,7 @@ def test_transcript_accumulator_persists_ordered_parts_and_ext_app_tool_results(
     checkpoint = payload["runtimeCheckpoint"]
 
     assert payload["runtimeLane"] == "code-runtime"
-    assert payload["runtimeLabel"] == "Code Runtime"
+    assert payload["runtimeLabel"] == "code-runtime"
     assert checkpoint["runtimeSessionId"] == "finance:workspace"
     assert checkpoint["status"] == "completed"
     assert checkpoint["chat_mode"] == "workspace"
@@ -115,10 +115,43 @@ def test_transcript_accumulator_does_not_leave_empty_reasoning_placeholders() ->
     assert payload["reasoning"] is None
 
 
+def test_transcript_accumulator_persists_widget_block_artifacts() -> None:
+    accumulator = ContextStudioTranscriptAccumulator()
+
+    accumulator.apply_payload(
+        {
+            "type": "widget_block",
+            "artifact": {
+                "identifier": "finance-task-status-apr2026",
+                "title": "April 2026 Finance Task Status",
+                "type": "text/html",
+                "content": "<section>Exportable finance dashboard</section>",
+            },
+        }
+    )
+    accumulator.apply_payload({"type": "done"})
+
+    payload = accumulator.to_message_payload()
+    assert payload["contentParts"] == [
+        {
+            "type": "widget",
+            "html": "<section>Exportable finance dashboard</section>",
+            "streaming": False,
+            "widgetId": "finance-task-status-apr2026",
+        }
+    ]
+    assert payload["artifacts"][0]["identifier"] == "finance-task-status-apr2026"
+
+    visible_content = accumulator.build_visible_content()
+    assert "<antArtifact" in visible_content
+    assert "April 2026 Finance Task Status" in visible_content
+    assert "Exportable finance dashboard" in visible_content
+
+
 def test_transcript_accumulator_builds_pending_checkpoint_states() -> None:
     accumulator = ContextStudioTranscriptAccumulator()
 
-    accumulator.apply_payload({"type": "runtime_selected", "runtime_lane": "code-runtime", "runtime_label": "Code Runtime"})
+    accumulator.apply_payload({"type": "runtime_selected", "runtime_lane": "code-runtime", "runtime_label": "code-runtime"})
     accumulator.apply_payload(
         {
             "type": "agent_input_request",

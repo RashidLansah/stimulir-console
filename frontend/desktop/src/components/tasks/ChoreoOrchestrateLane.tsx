@@ -8,10 +8,8 @@
  * Lives in its own file so the 3.3k-line WorkerStatusPanel.tsx only
  * needs a single-line render integration.
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Loader2, Workflow } from 'lucide-react';
-import { useAuth } from '@/lib/auth/auth-context';
-import { useBusiness } from '@/lib/business-context';
+import { useMemo, useState } from 'react';
+import { ChevronDown, ChevronRight, Loader2, Trash2, Workflow } from 'lucide-react';
 import choreoApi, {
   type FailureMode,
   type PlanListItem,
@@ -19,9 +17,11 @@ import choreoApi, {
   type VerifierVerdict,
 } from '@/lib/api/choreo-orchestrate';
 import { useChoreoPlan } from '@/lib/hooks/useChoreoPlan';
+import { useChoreoPlans } from '@/lib/hooks/useChoreoPlans';
 import { cn } from '@/lib/utils';
 
 const POLL_INTERVAL_MS = 5_000;
+const PAGE_SIZE = 8;
 
 const STATUS_BADGE: Record<TaskRunStatus, string> = {
   pending: 'bg-secondary text-muted-foreground',
@@ -51,51 +51,96 @@ const VERDICT_BADGE: Partial<Record<VerifierVerdict, string>> = {
   'verifier-failed': 'bg-rose-50 text-rose-700',
 };
 
-function PlanRowExpanded({ planId }: { planId: string }) {
+function PurgeRunButton({ onPurge, purging }: { onPurge: () => void; purging: boolean }) {
+  return (
+    <button
+      type="button"
+      onClick={onPurge}
+      disabled={purging}
+      className="inline-flex items-center gap-1 rounded-full border border-rose-200 px-2 py-1 text-[10px] font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-60"
+    >
+      {purging ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
+      {purging ? 'Purging…' : 'Stop & purge'}
+    </button>
+  );
+}
+
+function PlanRowExpanded({
+  planId,
+  onPurge,
+  purging,
+  purgeError,
+}: {
+  planId: string;
+  onPurge: () => void;
+  purging: boolean;
+  purgeError: string | null;
+}) {
   const { plan, statuses, handoffsByTask, quiescent } = useChoreoPlan(planId);
   if (!plan) {
     return (
-      <div className="flex items-center gap-1.5 px-3 py-2 text-[11px] text-muted-foreground">
-        <Loader2 className="h-3 w-3 animate-spin" />
-        <span>Loading task graph…</span>
+      <div className="space-y-2 px-3 py-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            <span>Loading task graph…</span>
+          </span>
+          <PurgeRunButton onPurge={onPurge} purging={purging} />
+        </div>
+        {purgeError ? (
+          <p className="text-[10px] text-rose-700">{purgeError}</p>
+        ) : null}
       </div>
     );
   }
   return (
-    <ul className="space-y-1 px-3 py-2">
-      {plan.plan.tasks.map((task) => {
-        const taskStatus = (statuses[task.name] || 'pending') as TaskRunStatus;
-        const attempts = handoffsByTask[task.name] || [];
-        const last = attempts.length ? attempts[attempts.length - 1] : null;
-        return (
-          <li key={task.name} className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className="font-mono text-[10px] text-muted-foreground">{task.type}</span>
-            <span className="font-medium text-foreground">{task.name}</span>
-            <span className={cn('rounded-full px-1.5 py-0.5 text-[10px] font-medium', STATUS_BADGE[taskStatus])}>
-              {taskStatus}
-            </span>
-            {last?.verdict ? (
-              <span className={cn('rounded-full px-1.5 py-0.5 text-[10px] font-medium', VERDICT_BADGE[last.verdict] || 'bg-slate-100 text-slate-700')}>
-                {last.verdict}
+    <div className="space-y-2 px-3 py-2">
+      <ul className="space-y-1">
+        {plan.plan.tasks.map((task) => {
+          const taskStatus = (statuses[task.name] || 'pending') as TaskRunStatus;
+          const attempts = handoffsByTask[task.name] || [];
+          const last = attempts.length ? attempts[attempts.length - 1] : null;
+          return (
+            <li key={task.name} className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="font-mono text-[10px] text-muted-foreground">{task.type}</span>
+              <span className="font-medium text-foreground">{task.name}</span>
+              <span className={cn('rounded-full px-1.5 py-0.5 text-[10px] font-medium', STATUS_BADGE[taskStatus])}>
+                {taskStatus}
               </span>
-            ) : null}
-            {last?.failure_mode ? (
-              <span className={cn('rounded-full px-1.5 py-0.5 text-[10px] font-medium', FAILURE_BADGE[last.failure_mode])}>
-                {last.failure_mode}
-              </span>
-            ) : null}
-          </li>
-        );
-      })}
-      {quiescent ? (
-        <li className="pt-1 text-[10px] text-emerald-600">plan quiescent</li>
+              {last?.verdict ? (
+                <span className={cn('rounded-full px-1.5 py-0.5 text-[10px] font-medium', VERDICT_BADGE[last.verdict] || 'bg-slate-100 text-slate-700')}>
+                  {last.verdict}
+                </span>
+              ) : null}
+              {last?.failure_mode ? (
+                <span className={cn('rounded-full px-1.5 py-0.5 text-[10px] font-medium', FAILURE_BADGE[last.failure_mode])}>
+                  {last.failure_mode}
+                </span>
+              ) : null}
+            </li>
+          );
+        })}
+        {quiescent ? (
+          <li className="pt-1 text-[10px] text-emerald-600">plan quiescent</li>
+        ) : null}
+      </ul>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2">
+        <span className="text-[10px] text-muted-foreground">
+          Stop signal is best-effort; purge removes this run from the worker lane.
+        </span>
+        <PurgeRunButton onPurge={onPurge} purging={purging} />
+      </div>
+      {purgeError ? (
+        <p className="text-[10px] text-rose-700">{purgeError}</p>
       ) : null}
-    </ul>
+    </div>
   );
 }
 
-function PlanRow({ plan }: { plan: PlanListItem }) {
+function PlanRow({ plan, onPurged }: { plan: PlanListItem; onPurged: () => Promise<void> }) {
   const [open, setOpen] = useState(false);
+  const [purging, setPurging] = useState(false);
+  const [purgeError, setPurgeError] = useState<string | null>(null);
   const taskNames = Object.keys(plan.statuses || {});
   const total = taskNames.length;
   const terminal = taskNames.filter((n) => {
@@ -113,6 +158,22 @@ function PlanRow({ plan }: { plan: PlanListItem }) {
     const d = new Date(plan.updated_at);
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }, [plan.updated_at]);
+
+  const handlePurge = async () => {
+    if (purging) return;
+    setPurgeError(null);
+    setPurging(true);
+    try {
+      await choreoApi.purge(plan.plan_id);
+      await onPurged();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to purge Choreo run.';
+      setPurgeError(message);
+    } finally {
+      setPurging(false);
+    }
+  };
+
   return (
     <li className="rounded-lg border border-border bg-background">
       <button
@@ -154,50 +215,36 @@ function PlanRow({ plan }: { plan: PlanListItem }) {
           </div>
         </div>
       </button>
-      {open ? <PlanRowExpanded planId={plan.plan_id} /> : null}
+      {open ? (
+        <PlanRowExpanded
+          planId={plan.plan_id}
+          onPurge={handlePurge}
+          purging={purging}
+          purgeError={purgeError}
+        />
+      ) : null}
     </li>
   );
 }
 
 export function ChoreoOrchestrateLane() {
-  const { session } = useAuth();
-  const { activeProfile } = useBusiness();
-  const [plans, setPlans] = useState<PlanListItem[]>([]);
-  const [activeCount, setActiveCount] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const inFlightRef = useRef(false);
-
-  useEffect(() => {
-    if (!session?.access_token || !activeProfile?.id) return;
-    let cancelled = false;
-
-    const fetchPlans = async () => {
-      if (inFlightRef.current) return;
-      inFlightRef.current = true;
-      try {
-        const data = await choreoApi.list(activeProfile.id, { limit: 10 });
-        if (cancelled) return;
-        setPlans(data.plans);
-        setActiveCount(data.active_count);
-        setError(null);
-      } catch (err: unknown) {
-        if (cancelled) return;
-        const message = err instanceof Error ? err.message : 'failed to load plans';
-        setError(message);
-      } finally {
-        inFlightRef.current = false;
-        if (!cancelled) setLoading(false);
-      }
-    };
-
-    fetchPlans();
-    const handle = setInterval(fetchPlans, POLL_INTERVAL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(handle);
-    };
-  }, [session?.access_token, activeProfile?.id]);
+  const [page, setPage] = useState(0);
+  const offset = page * PAGE_SIZE;
+  const { plans, activeCount, totalCount, hasNext, loading, error, refresh } = useChoreoPlans({
+    limit: PAGE_SIZE,
+    offset,
+    pollMs: POLL_INTERVAL_MS,
+  });
+  const hasPrevious = page > 0;
+  const pageStart = totalCount > 0 ? offset + 1 : 0;
+  const pageEnd = Math.min(offset + plans.length, totalCount);
+  const handlePurged = async () => {
+    if (plans.length <= 1 && page > 0) {
+      setPage((value) => Math.max(0, value - 1));
+      return;
+    }
+    await refresh();
+  };
 
   return (
     <section className="space-y-2">
@@ -217,11 +264,38 @@ export function ChoreoOrchestrateLane() {
       ) : plans.length === 0 ? (
         <p className="px-2 py-1 text-[11px] text-muted-foreground">No plans yet for this profile.</p>
       ) : (
-        <ul className="space-y-1.5">
-          {plans.map((plan) => (
-            <PlanRow key={plan.plan_id} plan={plan} />
-          ))}
-        </ul>
+        <div className="space-y-2">
+          <ul className="space-y-1.5">
+            {plans.map((plan) => (
+              <PlanRow key={plan.plan_id} plan={plan} onPurged={handlePurged} />
+            ))}
+          </ul>
+          {(totalCount > PAGE_SIZE || page > 0) ? (
+            <div className="flex items-center justify-between gap-2 px-1 text-[10px] text-muted-foreground">
+              <span>
+                {pageStart}-{pageEnd} of {totalCount}
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setPage((value) => Math.max(0, value - 1))}
+                  disabled={!hasPrevious}
+                  className="rounded-full border border-border px-2 py-1 font-medium text-foreground hover:bg-secondary/60 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Prev
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPage((value) => value + 1)}
+                  disabled={!hasNext}
+                  className="rounded-full border border-border px-2 py-1 font-medium text-foreground hover:bg-secondary/60 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
       )}
     </section>
   );

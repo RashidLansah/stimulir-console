@@ -17,10 +17,12 @@ Tasks whose `task.capability` is NOT a registered gateway handler will
 fail with `UnknownCapability`. Legal-style worker tasks (which carry
 SKILL ids like `contract_review`) won't work with this spawner today;
 they'd need an LLM-backed Spawner registered as a fallback. Intentional
-omission for now since the only chat-side dispatch is finance.
+omission for now since chat-side dispatch currently routes through
+capability-backed finance and growth plans.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any
 from uuid import UUID
@@ -28,6 +30,7 @@ from uuid import UUID
 from sqlalchemy import select
 
 from app.api.business_scope import BusinessScope
+from app.core.config import settings
 from app.core.database import get_async_session
 from app.models.task import BusinessProfile
 from app.services.choreo_orchestrate import (
@@ -92,8 +95,18 @@ async def _gateway_dispatcher(capability_key: str, args: dict[str, Any]) -> dict
             f"choreo gateway dispatcher: invalid business_profile_id {bp_raw!r}"
         ) from exc
 
-    # Strip remaining _choreo_* internal trace args before handing off.
-    clean_args = {k: v for k, v in args.items() if not k.startswith("_choreo_")}
+    # Strip trace args before handing off, but keep verifier payloads that are
+    # the Choreo data plane between dependent tasks.
+    verifier_payload_keys = {
+        "_choreo_verifies",
+        "_choreo_verified_handoffs",
+        "_choreo_verified_artifacts",
+    }
+    clean_args = {
+        k: v
+        for k, v in args.items()
+        if not k.startswith("_choreo_") or k in verifier_payload_keys
+    }
 
     async with get_async_session() as db:
         result = await db.execute(
@@ -104,6 +117,7 @@ async def _gateway_dispatcher(capability_key: str, args: dict[str, Any]) -> dict
             raise RuntimeError(
                 f"choreo gateway dispatcher: business_profile_id {bp_id} not found"
             )
+        await db.commit()
 
         authorized_scope = BusinessScope(
             business_profile_id=bp_id,
@@ -121,7 +135,8 @@ async def _gateway_dispatcher(capability_key: str, args: dict[str, Any]) -> dict
             await db.commit()
             return handler_result if isinstance(handler_result, dict) else {"success": True, "data": handler_result}
         except Exception:
-            await db.rollback()
+            with contextlib.suppress(Exception):
+                await db.rollback()
             raise
 
 
@@ -170,7 +185,18 @@ def _spawner_factory(_ctx: Any, plan: Plan) -> _RoutingSpawner:
         dispatcher=_gateway_dispatcher,
         default_args={_BUSINESS_PROFILE_ARG_KEY: str(plan.business_profile_id)},
     )
-    llm = LLMSpawner()
+    llm_metadata: dict[str, Any] = {}
+    llm_execution_mode = str(
+        getattr(settings, "CHOREO_ORCHESTRATE_LLM_EXECUTION_MODE", "") or ""
+    ).strip()
+    if llm_execution_mode:
+        llm_metadata["execution_mode"] = llm_execution_mode
+    llm_model = (
+        str(getattr(settings, "CHOREO_ORCHESTRATE_LLM_MODEL", "") or "").strip()
+        or str(getattr(settings, "DEFAULT_AGENT_MODEL", "") or "").strip()
+        or None
+    )
+    llm = LLMSpawner(metadata=llm_metadata, model_hint=llm_model)
     return _RoutingSpawner(gateway=gateway, llm=llm)
 
 

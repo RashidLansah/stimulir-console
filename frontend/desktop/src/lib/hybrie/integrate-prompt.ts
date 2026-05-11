@@ -6,9 +6,8 @@
  * `setInput()` path (see `ContextStudio.handleSuggestedPrompt`). The body
  * encodes the entire conversation contract so the LLM behind the chat
  * thread can drive the conversation without a separate system-prompt
- * injection. When all five fields are gathered the LLM hands the customer
- * off to `/ops/engineering/licenses/new` (the wizard surface), which is
- * the durable submit boundary.
+ * injection. License issuance remains a manual Hybrie ops/admin step; the
+ * chat produces an operator-ready request and usage projection.
  */
 import type { OpsEmptyStatePrompt } from '@/lib/api/ops-bootstrap';
 
@@ -17,21 +16,20 @@ export const INTEGRATE_HYBRIE_PROMPT_KEY = 'integrate-hybrie';
 export const INTEGRATE_HYBRIE_PROMPT_LABEL = 'Integrate Hybrie';
 
 export const INTEGRATE_HYBRIE_PROMPT_TEXT = [
-  "I'd like to integrate Hybrie. Walk me through the license setup conversationally — don't show me a form.",
+  "I'd like to integrate Hybrie. Walk me through the integration conversationally — don't show me a form.",
+  '',
+  'Use the Hybrie multimodal integration and Hybrie usage economics skills where relevant.',
   '',
   'Please gather these from me one or two at a time, explaining trade-offs honestly:',
-  '1. My main use case (chat, VLM, code, TTS, etc.) — this informs the recommended tier.',
-  '2. My preferred inference mode and explain the cost trade-offs:',
-  '   - byo_keys: I pay providers directly (most expensive but no Hybrie markup, 0%)',
-  '   - byo_cloud: I run my own private cloud with local-first hybrid routing (~5% over 1M req/mo)',
-  '   - hybrie_cloud: Hybrie manages cloud, local-first routing, wholesale + 8/12% markup (input/output) — cheapest, simplest',
-  '3. If I pick byo_keys, which providers (OpenAI, Anthropic, Gemini) to enable.',
-  '4. Capabilities I need (LLM, vision, TTS, P2P).',
-  '5. Expected scale (max QPS, monthly request quota) and my Stripe customer_id from org settings.',
+  '1. My product/tool surface and the artifacts or widgets Hybrie will power.',
+  '2. Modalities needed: text, code, tool calls, vision/images, audio/TTS/STT, embeddings, video, files, and any tenant-owned adapters.',
+  '3. Routing mode and cost model: BYOK, BYOC, Hybrie native cloud, local open-weight inference, or adaptive local/cloud compute.',
+  '4. Provider mix to compare, including OpenAI, Anthropic, Gemini/OpenRouter and open-weight cloud options when cloud fallback is needed.',
+  '5. Expected users, requests, token volume, latency/seconds budget, concurrency, and data/IP isolation requirements.',
   '',
-  'Be conversational, not formy. Once you have all five, summarize the request and',
-  'link me to /ops/engineering/licenses/new with the gathered fields — the wizard there is',
-  'the durable submit surface that will issue the license and reveal my api_key once.',
+  'Be conversational, not formy. Do not issue a license in chat and do not send me to a license wizard.',
+  'When the inputs are clear, summarize an operator-ready manual license request, integration checklist,',
+  'and pricing projection that Hybrie ops/admin can use to issue the license and runtime credentials manually.',
 ].join('\n');
 
 export const INTEGRATE_HYBRIE_PROMPT: OpsEmptyStatePrompt = {

@@ -1,0 +1,5 @@
+node_modules/
+dist/
+!stimulir-agent-os-pi-adapter/dist/
+!stimulir-agent-os-pi-adapter/dist/adapter.js
+.DS_Store

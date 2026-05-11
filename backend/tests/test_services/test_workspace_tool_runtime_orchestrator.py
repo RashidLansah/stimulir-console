@@ -215,7 +215,7 @@ def test_stream_chunker_suppresses_fenced_tool_intents_from_visible_content():
     for part in (
         "Building the model now.\n",
         "```json\n",
-        '{"tool_intents":[{"tool":"generate_financial_model_workbook","args":{"sourcePromptRef":"latest_user_message"}}]}',
+        '{"tool_intents":[{"tool":"run_choreo_financial_model_workbook","args":{"sourcePromptRef":"latest_user_message"}}]}',
         "\n```\n",
         "Done.",
     ):
@@ -227,7 +227,7 @@ def test_stream_chunker_suppresses_fenced_tool_intents_from_visible_content():
     assert "Building the model now." in visible
     assert "Done." in visible
     assert "tool_intents" not in visible
-    assert "generate_financial_model_workbook" not in visible
+    assert "run_choreo_financial_model_workbook" not in visible
 
 
 def test_stream_chunker_suppresses_raw_tool_intents_from_visible_content():
@@ -255,7 +255,7 @@ def test_stream_chunker_suppresses_json_prefixed_tool_intents_from_visible_conte
     lines: list[str] = []
     for part in (
         "Building the model.\n",
-        'json{"tool_intents":[{"tool":"generate_financial_model_workbook","args":{"sourcePromptRef":"latest_user_message"}}]}',
+        'json{"tool_intents":[{"tool":"run_choreo_financial_model_workbook","args":{"sourcePromptRef":"latest_user_message"}}]}',
         "\nReady.",
     ):
         lines.extend(chunker.feed(part))
@@ -502,7 +502,7 @@ def test_recover_skill_tool_intents_does_not_synthesize_financial_model_workbook
     intents = WorkspaceToolRuntimeOrchestrator._recover_skill_tool_intents(
         active_skill_id="financial_modeling",
         content=(
-            "I should emit the generate_financial_model_workbook tool_intents block. "
+            "I should emit the run_choreo_financial_model_workbook tool_intents block. "
             "Building your 24-month GBP model with the investor-facing targets as the anchor.\n"
             '<antArtifact identifier="finance-model" type="application/vnd.stimulir.workbook+json" '
             'title="Stimulir 24-Month Financial Model (GBP)">\n'
@@ -513,6 +513,53 @@ def test_recover_skill_tool_intents_does_not_synthesize_financial_model_workbook
     )
 
     assert intents == []
+
+
+def test_recover_empty_tool_intent_skill_requires_schema_capability_and_artifact_gate():
+    user_prompt = (
+        "Start fresh. Build an editable Stimulir financial model workbook artifact for a 24-month projection in GBP. "
+        "M12 revenue target £31,000/month, M18 revenue target £47,000/month, M24 revenue target £63,000/month. "
+        "Starting consulting revenue £14,400/month, current cash £36,000, fundraise month 6, gross margin 75%. "
+        "Pre-raise OpEx £6,600/month. No CAPEX planned."
+    )
+
+    base_skill = {
+        "skill_id": "financial_modeling",
+        "skill_name": "Financial Modeling",
+        "output_format": "tool_intents",
+    }
+
+    assert (
+        WorkspaceToolRuntimeOrchestrator._recover_empty_tool_intent_skill(
+            active_skill={**base_skill, "primary_capability": "run_choreo_financial_model_workbook"},
+            latest_user_message=user_prompt,
+            artifact_required=False,
+        )
+        == []
+    )
+    assert (
+        WorkspaceToolRuntimeOrchestrator._recover_empty_tool_intent_skill(
+            active_skill=base_skill,
+            latest_user_message=user_prompt,
+            artifact_required=True,
+        )
+        == []
+    )
+
+    assert WorkspaceToolRuntimeOrchestrator._recover_empty_tool_intent_skill(
+        active_skill={
+            **base_skill,
+            "primary_capability": "run_choreo_financial_model_workbook",
+            "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
+        },
+        latest_user_message=user_prompt,
+        artifact_required=True,
+    ) == [
+        {
+            "tool": "run_choreo_financial_model_workbook",
+            "args": {"sourcePromptRef": "latest_user_message"},
+        }
+    ]
 
 
 def test_strip_send_email_preview_noise_removes_malformed_send_via_email_json():
@@ -859,67 +906,189 @@ async def test_stream_chat_turn_uses_direct_llm_first_in_auto_without_execution_
 
 
 @pytest.mark.asyncio
-async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypatch):
+async def test_stream_chat_turn_streams_engineering_workspace_with_choreo_supervisor(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
-    repo_context = SimpleNamespace(
-        owner="tosi-n",
-        name="smart-form",
-        full_name="tosi-n/smart-form",
-        clone_path="/workspace/bp123/smart-form",
-        access_token="ghs_test_token",
-        integration_owner_user_id=uuid4(),
-    )
-    call_order: list[tuple] = []
+    business_profile_id = uuid4()
+    user_id = uuid4()
     get_session_calls = 0
+    create_foreground_plan = AsyncMock(
+        return_value={
+            "planId": "11111111-1111-1111-1111-111111111111",
+            "summary": "Engineering Choreo supervisor",
+            "sessionId": "chat-engineering-1",
+        }
+    )
+    persist_handoff = AsyncMock(return_value=None)
 
     async def fake_get_session(_session_id: str):
         nonlocal get_session_calls
         get_session_calls += 1
-        call_order.append(("get_session", _session_id))
         if get_session_calls == 1:
             raise _runtime_not_found()
-        return {"eventCount": 7}
-
-    async def fake_send_message(_session_id: str, _request):
-        call_order.append(("send_message", _session_id, _request))
-        return {"accepted": True}
+        return {"eventCount": 2}
 
     async def fake_stream_events(_session_id: str, *, offset: int = 0):
-        call_order.append(("stream_events", _session_id, offset))
-        yield {"type": "reasoning_delta", "data": {"reasoning": "Inspecting repo root"}}
-        yield {"type": "status_update", "data": {"label": "Using Tool", "detail": "Running grep_search"}}
+        yield {"type": "tool_call_start", "data": {"tool_call_id": "write:1", "tool_name": "write", "arguments": {"path": "agent-os-ui-smoke.md"}}}
+        yield {"type": "tool_call_result", "data": {"tool_call_id": "write:1", "tool_name": "write", "result": {"ok": True}}}
+        yield {"type": "item.delta", "data": {"delta": "Agent OS Pi UI smoke test"}}
+        yield {"type": "turn.ended", "data": {"stopReason": "end_turn"}}
+
+    monkeypatch.setattr(orchestrator, "_create_engineering_foreground_choreo_plan", create_foreground_plan)
+    monkeypatch.setattr(orchestrator, "_persist_engineering_foreground_handoff", persist_handoff)
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": "engineering:workspace"}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", fake_get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", AsyncMock(return_value={"accepted": True}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", AsyncMock(return_value=None))
+
+    payloads: list[dict] = []
+    db = AsyncMock()
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context={
+            "business_profile_id": str(business_profile_id),
+            "chat_mode": "workspace",
+            "coding_intent": "repo_orientation",
+            "sandbox_workspace_path": "/workspace/bp123",
+            "chat_session_id": "chat-engineering-1",
+        },
+        messages=[{"role": "user", "content": "Inspect the repo root and tell me the first directories you can see."}],
+        system_prompt="workspace prompt",
+        db=db,
+        current_user={"id": str(user_id)},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert any(
+        p.get("type") == "runtime_selected"
+        and p.get("runtime_lane") == "code-runtime"
+        and p.get("runtime_label") == "code-runtime"
+        for p in payloads
+    )
+    assert any(
+        p.get("type") == "tool_call_start"
+        and p.get("tool_name") == "choreo_supervisor"
+        for p in payloads
+    )
+    assert any(
+        p.get("type") == "ext_app_cards"
+        and p.get("capability") == "choreo_supervisor"
+        for p in payloads
+    )
+    assert any(
+        p.get("type") == "tool_call_result"
+        and p.get("tool_name") == "choreo_supervisor"
+        and p.get("success") is True
+        for p in payloads
+    )
+    assert any(
+        p.get("type") == "tool_call_start"
+        and p.get("tool_name") == "write"
+        for p in payloads
+    )
+    assert "Agent OS Pi UI smoke test" in _collect_final_text(payloads)
+    create_foreground_plan.assert_awaited_once()
+    assert create_foreground_plan.await_args.kwargs["prompt"] == "Inspect the repo root and tell me the first directories you can see."
+    assert persist_handoff.await_count >= 5
+    assert any(
+        call.kwargs.get("target") == "prepare-runtime"
+        and call.kwargs.get("status") == "success"
+        for call in persist_handoff.await_args_list
+    )
+    assert any(
+        call.kwargs.get("target") == "implement-with-pi"
+        and call.kwargs.get("status") == "success"
+        for call in persist_handoff.await_args_list
+    )
+    assert any(
+        call.kwargs.get("target") == "verify-work"
+        and call.kwargs.get("verdict") == "live-ui-verified"
+        for call in persist_handoff.await_args_list
+    )
+    assert not any(
+        p.get("type") == "tool_call_start"
+        and p.get("tool_name") == "run_choreo_engineering_task"
+        for p in payloads
+    )
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+async def test_engineering_workspace_finalizes_exact_readback_from_write_tool_and_stops_after_turn_end(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    user_id = uuid4()
+    get_session_calls = 0
+    create_foreground_plan = AsyncMock(
+        return_value={
+            "planId": "22222222-2222-2222-2222-222222222222",
+            "summary": "Engineering code-runtime task for exact readback",
+            "sessionId": "chat-engineering-readback",
+        }
+    )
+    persist_handoff = AsyncMock(return_value=None)
+
+    async def fake_get_session(_session_id: str):
+        nonlocal get_session_calls
+        get_session_calls += 1
+        if get_session_calls == 1:
+            raise _runtime_not_found()
+        return {"eventCount": 4}
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        yield {
+            "type": "item.delta",
+            "data": {
+                "delta": "The user wants me to create the file, then read it back.",
+                "content_type": "reasoning",
+            },
+        }
         yield {
             "type": "tool_call_start",
             "data": {
-                "tool_call_id": "functions.grep_search:0",
-                "tool_name": "grep_search",
-                "arguments": {"pattern": "chat pipeline"},
+                "tool_call_id": "write:1",
+                "tool_name": "write",
+                "arguments": {
+                    "path": "/workspace/smart-form/agent-os-ui-smoke.md",
+                    "content": "Agent OS Pi UI smoke test",
+                },
             },
         }
         yield {
             "type": "tool_call_result",
             "data": {
-                "tool_call_id": "functions.grep_search:0",
-                "tool_name": "grep_search",
-                "result": {"matches": ["frontend/desktop/src/lib/hooks/useAgentChat.ts"]},
+                "tool_call_id": "write:1",
+                "tool_name": "write",
+                "output": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Successfully wrote 25 bytes to /workspace/smart-form/agent-os-ui-smoke.md",
+                        }
+                    ]
+                },
             },
         }
-        yield {"type": "item.delta", "data": {"delta": "The first directories are backend, frontend, and docs."}}
-        yield {"type": "turn.ended", "data": {}}
+        yield {"type": "turn.ended", "data": {"stopReason": "end_turn"}}
+        raise AssertionError("code-runtime event stream should stop after the current turn ends")
 
+    monkeypatch.setattr(orchestrator, "_create_engineering_foreground_choreo_plan", create_foreground_plan)
+    monkeypatch.setattr(orchestrator, "_persist_engineering_foreground_handoff", persist_handoff)
     monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
     monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": "engineering:workspace"}))
     monkeypatch.setattr(orchestrator.coding_runtime, "get_session", fake_get_session)
-    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", fake_send_message)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", AsyncMock(return_value={"accepted": True}))
     monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
-    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=repo_context))
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=None))
     monkeypatch.setattr(
         "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
         AsyncMock(return_value=None),
-    )
-    monkeypatch.setattr(
-        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.clone_repo_for_session",
-        AsyncMock(return_value={"importedToWorkspaceFs": True, "importedFileCount": 42}),
     )
     monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", AsyncMock(return_value=None))
 
@@ -927,69 +1096,253 @@ async def test_stream_chat_turn_uses_coding_runtime_for_workspace_mode(monkeypat
     async for line in orchestrator.stream_chat_turn(
         domain="engineering",
         context={
-            "business_profile_id": str(uuid4()),
+            "business_profile_id": str(business_profile_id),
             "chat_mode": "workspace",
-            "coding_intent": "repo_orientation",
             "sandbox_workspace_path": "/workspace/bp123",
+            "chat_session_id": "chat-engineering-readback",
         },
-        messages=[{"role": "user", "content": "Inspect the repo root and tell me the first directories you can see."}],
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    "Use the coding agent. Create a file called agent-os-ui-smoke.md in the workspace "
+                    'with the text "Agent OS Pi UI smoke test"; then read it back and report the exact contents.'
+                ),
+            }
+        ],
         system_prompt="workspace prompt",
         db=AsyncMock(),
-        current_user={"id": str(uuid4())},
+        current_user={"id": str(user_id)},
     ):
         payloads.append(_parse_sse_line(line))
 
+    assert not any(p.get("type") == "error" for p in payloads)
     assert any(
-        p.get("type") == "runtime_selected"
-        and p.get("runtime_lane") == "code-runtime"
-        and p.get("runtime_label") == "Code Runtime"
+        p.get("type") == "reasoning_delta"
+        and "The user wants me" in str(p.get("reasoning") or "")
         for p in payloads
     )
-    create_session_mock = orchestrator.coding_runtime.create_session
-    assert create_session_mock.await_count == 1
-    session_request = create_session_mock.await_args.args[0]
-    assert any(
-        p.get("type") == "runtime_checkpoint"
-        and _checkpoint_payload(p).get("status") == "session_ready"
-        and _checkpoint_payload(p).get("session_id") == session_request.session_id
+    assert not any(
+        p.get("type") == "content"
+        and "The user wants me" in str(p.get("content") or "")
         for p in payloads
     )
-    assert any(p.get("type") == "reasoning_delta" and p.get("reasoning") == "Inspecting repo root" for p in payloads)
+    assert _collect_final_text(payloads).endswith("Agent OS Pi UI smoke test")
+    assert any(
+        call.kwargs.get("target") == "implement-with-pi"
+        and call.kwargs.get("status") == "success"
+        for call in persist_handoff.await_args_list
+    )
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+async def test_engineering_workspace_completes_from_bash_output_when_pi_ends_without_text(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    user_id = uuid4()
+    get_session_calls = 0
+    create_foreground_plan = AsyncMock(
+        return_value={
+            "planId": "33333333-3333-3333-3333-333333333333",
+            "summary": "Engineering code-runtime task for math smoke",
+            "sessionId": "chat-engineering-math",
+        }
+    )
+    persist_handoff = AsyncMock(return_value=None)
+
+    async def fake_get_session(_session_id: str):
+        nonlocal get_session_calls
+        get_session_calls += 1
+        if get_session_calls == 1:
+            raise _runtime_not_found()
+        return {"eventCount": 2}
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        yield {
+            "type": "tool_call_start",
+            "data": {
+                "tool_call_id": "bash:1",
+                "tool_name": "bash",
+                "arguments": {"command": "python agent_os_math_smoke.py"},
+            },
+        }
+        yield {
+            "type": "tool_call_result",
+            "data": {
+                "tool_call_id": "bash:1",
+                "tool_name": "bash",
+                "output": {"stdout": "Sum of 1 through 100: 5050\n", "stderr": "", "exitCode": 0},
+            },
+        }
+        yield {
+            "type": "error",
+            "data": {
+                "message": "Pi completed the Agent OS turn without visible output. Direct HybrIE fallback is disabled.",
+                "code": "agent_os_pi_no_visible_output",
+            },
+        }
+        yield {"type": "turn.ended", "data": {"stopReason": "error"}}
+
+    monkeypatch.setattr(orchestrator, "_create_engineering_foreground_choreo_plan", create_foreground_plan)
+    monkeypatch.setattr(orchestrator, "_persist_engineering_foreground_handoff", persist_handoff)
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": "engineering:workspace"}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", fake_get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", AsyncMock(return_value={"accepted": True}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", AsyncMock(return_value=None))
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context={
+            "business_profile_id": str(business_profile_id),
+            "chat_mode": "workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+            "chat_session_id": "chat-engineering-math",
+        },
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    "Use the coding agent. Create a Python file agent_os_math_smoke.py that computes the sum "
+                    "of numbers 1 through 100, run it, and report the command plus exact output."
+                ),
+            }
+        ],
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(user_id)},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    final_text = _collect_final_text(payloads)
+    assert not any(p.get("type") == "error" for p in payloads)
+    assert "Command: `python agent_os_math_smoke.py`" in final_text
+    assert "Sum of 1 through 100: 5050" in final_text
+    assert any(
+        call.kwargs.get("target") == "implement-with-pi"
+        and call.kwargs.get("status") == "success"
+        for call in persist_handoff.await_args_list
+    )
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+async def test_engineering_workspace_choreo_recovers_provider_status_when_pi_has_no_visible_output(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    user_id = uuid4()
+    get_session_calls = 0
+    create_foreground_plan = AsyncMock(
+        return_value={
+            "planId": "55555555-5555-5555-5555-555555555555",
+            "summary": "Engineering code-runtime task for Google Workspace status",
+            "sessionId": "chat-engineering-google-status",
+        }
+    )
+    persist_handoff = AsyncMock(return_value=None)
+    execute_capability_mock = AsyncMock(
+        return_value=(
+            SimpleNamespace(id=str(uuid4())),
+            {
+                "success": True,
+                "message": "Google Workspace is connected and ready.",
+                "data": {"status": {"status": "ready", "ready": True, "connected": True}},
+            },
+        )
+    )
+
+    async def fake_get_session(_session_id: str):
+        nonlocal get_session_calls
+        get_session_calls += 1
+        if get_session_calls == 1:
+            raise _runtime_not_found()
+        return {"eventCount": 1}
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        yield {
+            "type": "error",
+            "data": {
+                "message": "Pi completed the Agent OS turn without visible output. Direct HybrIE fallback is disabled.",
+                "code": "agent_os_pi_no_visible_output",
+            },
+        }
+        yield {"type": "turn.ended", "data": {"stopReason": "error"}}
+
+    monkeypatch.setattr(orchestrator, "_create_engineering_foreground_choreo_plan", create_foreground_plan)
+    monkeypatch.setattr(orchestrator, "_persist_engineering_foreground_handoff", persist_handoff)
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": "engineering:workspace"}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", fake_get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", AsyncMock(return_value={"accepted": True}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=business_profile_id)),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.execute_capability",
+        execute_capability_mock,
+    )
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context={
+            "business_profile_id": str(business_profile_id),
+            "chat_mode": "workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+            "chat_session_id": "chat-engineering-google-status",
+        },
+        messages=[
+            {
+                "role": "user",
+                "content": "Check Google Workspace status for this workspace and show any reconnect/permission card if needed.",
+            }
+        ],
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(user_id)},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    execute_kwargs = execute_capability_mock.await_args.kwargs
+    assert execute_kwargs["key"] == "get_google_workspace_status"
+    assert not any(p.get("type") == "error" for p in payloads)
     assert any(
         p.get("type") == "status_update"
-        and p.get("label") == "Using Tool"
-        and p.get("detail") == "Running grep_search"
-        for p in payloads
-    )
-    assert any(
-        p.get("type") == "status_update"
-        and p.get("label") == "Workspace FS Ready"
-        and p.get("detail") == "Agent OS S3 repo import completed"
-        for p in payloads
-    )
-    assert any(
-        p.get("type") == "status_update"
-        and p.get("label") == "Skill Loaded"
-        and str(p.get("detail") or "").startswith("Developer Worker Runtime")
+        and "Retrying live provider status" in str(p.get("detail") or "")
         for p in payloads
     )
     assert any(
         p.get("type") == "tool_call_start"
-        and p.get("tool_call_id") == "functions.grep_search:0"
-        and p.get("tool_name") == "grep_search"
+        and p.get("tool_name") == "get_google_workspace_status"
         for p in payloads
     )
-    assert session_request.session_id.endswith(":repo:tosi-n--smart-form:schema:wsrepo-v3")
-    assert session_request.cwd == "/workspace/bp123/smart-form"
-    send_message_call = next(call for call in call_order if call[0] == "send_message")
-    stream_events_call = next(call for call in call_order if call[0] == "stream_events")
-    assert call_order.index(("get_session", session_request.session_id)) < call_order.index(send_message_call)
-    assert stream_events_call == ("stream_events", session_request.session_id, 7)
-    sent_request = send_message_call[2]
-    assert sent_request.system_prompt is not None
-    assert "/workspace/bp123/smart-form" in sent_request.system_prompt
-    assert "Git repository root and current working directory" in sent_request.system_prompt
-    assert "backend, frontend, and docs" in _collect_final_text(payloads)
+    assert any(
+        p.get("type") == "item.completed"
+        and p.get("content") == "Google Workspace is connected and ready."
+        for p in payloads
+    )
+    assert any(
+        call.kwargs.get("target") == "implement-with-pi"
+        and call.kwargs.get("status") == "success"
+        for call in persist_handoff.await_args_list
+    )
     assert payloads[-1].get("type") == "done"
 
 
@@ -1043,7 +1396,7 @@ async def test_stream_chat_turn_uses_coding_runtime_for_non_engineering_workspac
     assert any(
         p.get("type") == "runtime_selected"
         and p.get("runtime_lane") == "code-runtime"
-        and p.get("runtime_label") == "Code Runtime"
+        and p.get("runtime_label") == "code-runtime"
         for p in payloads
     )
     create_session_mock = orchestrator.coding_runtime.create_session
@@ -1067,7 +1420,7 @@ async def test_stream_chat_turn_uses_coding_runtime_for_non_engineering_workspac
 @pytest.mark.asyncio
 async def test_stream_chat_turn_reuses_existing_runtime_session_without_recreating(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
-    runtime_session_id = "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3"
+    runtime_session_id = "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v4"
 
     async def fake_stream_events(_session_id: str, *, offset: int = 0):
         assert _session_id == runtime_session_id
@@ -1087,8 +1440,8 @@ async def test_stream_chat_turn_reuses_existing_runtime_session_without_recreati
     monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
     monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", resolve_repo_context)
 
-    payloads: list[dict] = []
-    async for line in orchestrator.stream_chat_turn(
+    events: list[dict] = []
+    async for event in orchestrator._iter_coding_runtime_events(
         domain="engineering",
         context={
             "business_profile_id": str(uuid4()),
@@ -1103,26 +1456,30 @@ async def test_stream_chat_turn_reuses_existing_runtime_session_without_recreati
                 "status": "awaiting_input",
             },
         },
-        messages=[{"role": "user", "content": "continue"}],
+        prompt="continue",
         system_prompt="workspace prompt",
         db=AsyncMock(),
         current_user={"id": str(uuid4())},
     ):
-        payloads.append(_parse_sse_line(line))
+        events.append(event)
 
     create_session.assert_not_called()
     resolve_repo_context.assert_not_called()
     get_session.assert_awaited_once_with(runtime_session_id)
     send_message.assert_awaited_once()
     checkpoint = next(
-        _checkpoint_payload(payload)
-        for payload in payloads
-        if payload.get("type") == "runtime_checkpoint"
+        (event.get("data") or {}).get("checkpoint")
+        for event in events
+        if event.get("type") == "runtime_checkpoint"
     )
     assert checkpoint["session_id"] == runtime_session_id
     assert checkpoint["repo_root"] == "/workspace/bp123/smart-form"
     assert checkpoint["session_reused"] is True
-    assert "Continuing the existing runtime session." in _collect_final_text(payloads)
+    assert any(
+        event.get("type") == "item.delta"
+        and (event.get("data") or {}).get("delta") == "Continuing the existing runtime session."
+        for event in events
+    )
 
 
 @pytest.mark.asyncio
@@ -1170,7 +1527,7 @@ async def test_stream_chat_turn_reports_code_runtime_for_engineering_remote_sess
     assert any(
         p.get("type") == "runtime_selected"
         and p.get("runtime_lane") == "code-runtime"
-        and p.get("runtime_label") == "Code Runtime"
+        and p.get("runtime_label") == "code-runtime"
         for p in payloads
     )
     assert "Inspecting the task now." in _collect_final_text(payloads)
@@ -1447,8 +1804,8 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
     )
     monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", mcp_bootstrap)
 
-    payloads: list[dict] = []
-    async for line in orchestrator.stream_chat_turn(
+    events: list[dict] = []
+    async for event in orchestrator._iter_coding_runtime_events(
         domain="engineering",
         context={
             "business_profile_id": str(business_profile_id),
@@ -1456,52 +1813,240 @@ async def test_workspace_coding_runtime_bootstraps_repo_before_first_message(mon
             "chat_session_id": "engineering:workspace",
             "sandbox_workspace_path": "/workspace/bp123",
         },
-        messages=[{"role": "user", "content": "Work on FE-1."}],
+        prompt="Work on FE-1.",
         system_prompt="workspace prompt",
         db=AsyncMock(),
         current_user={"id": str(user_id)},
     ):
-        payloads.append(_parse_sse_line(line))
+        events.append(event)
 
     request = create_session.await_args.args[0]
     assert request.cwd == "/workspace/bp123/smart-form"
-    assert request.session_id == "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3"
+    assert request.session_id == "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v4"
     assert any(
-        p.get("type") == "runtime_checkpoint"
-        and _checkpoint_payload(p).get("session_id") == request.session_id
-        and _checkpoint_payload(p).get("repo_root") == "/workspace/bp123/smart-form"
-        for p in payloads
+        event.get("type") == "runtime_checkpoint"
+        and ((event.get("data") or {}).get("checkpoint") or {}).get("session_id") == request.session_id
+        and ((event.get("data") or {}).get("checkpoint") or {}).get("repo_root") == "/workspace/bp123/smart-form"
+        for event in events
     )
     ensure_workspace_exists.assert_awaited_once_with(
-        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3",
+        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v4",
         workspace_path="/workspace/bp123",
     )
     mcp_bootstrap.assert_awaited_once()
     clone_repo_for_session.assert_awaited_once_with(
-        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3",
+        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v4",
         owner="tosi-n",
         name="smart-form",
         clone_path="/workspace/bp123/smart-form",
         access_token="ghs_test_token",
     )
-    assert get_session.await_args_list[0].args == ("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3",)
-    assert get_session.await_args_list[1].args == ("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3",)
+    assert get_session.await_args_list[0].args == ("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v4",)
+    assert get_session.await_args_list[1].args == ("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v4",)
     send_message.assert_awaited_once()
-    assert stream_event_calls == [("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v3", 4)]
-    assert any(p.get("type") == "content" and p.get("content") == "Repo ready" for p in payloads)
+    assert stream_event_calls == [("engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v4", 4)]
+    assert any(
+        event.get("type") == "item.delta"
+        and (event.get("data") or {}).get("delta") == "Repo ready"
+        for event in events
+    )
 
 
 @pytest.mark.asyncio
-async def test_workspace_coding_runtime_errors_when_no_repo_is_resolved(monkeypatch):
+async def test_workspace_coding_runtime_normalizes_bare_workspace_to_tenant_root(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    user_id = uuid4()
+    tenant_root = f"/workspace/{str(business_profile_id).replace('-', '')[:12]}"
+    repo_root = f"{tenant_root}/smart-form"
+
+    async def fake_resolve_repo_context(**kwargs):
+        assert kwargs["workspace_path"] == tenant_root
+        return SimpleNamespace(
+            owner="tosi-n",
+            name="smart-form",
+            full_name="tosi-n/smart-form",
+            clone_path=f"{kwargs['workspace_path']}/smart-form",
+            access_token="ghs_test_token",
+            integration_owner_user_id=user_id,
+        )
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        yield {"type": "item.delta", "data": {"delta": "Repo ready"}}
+        yield {"type": "turn.ended", "data": {}}
+
     create_session = AsyncMock(return_value={"sessionId": "engineering:workspace"})
+    get_session = AsyncMock(side_effect=[_runtime_not_found(), {"eventCount": 0, "metadata": {"cwd": repo_root}}])
+    send_message = AsyncMock(return_value={"accepted": True})
+    ensure_workspace_exists = AsyncMock(return_value=None)
+    clone_repo_for_session = AsyncMock(return_value={"importedToWorkspaceFs": True})
+    mcp_bootstrap = AsyncMock(return_value=None)
 
     monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
     monkeypatch.setattr(orchestrator.coding_runtime, "create_session", create_session)
-    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", send_message)
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", fake_resolve_repo_context)
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        ensure_workspace_exists,
+    )
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.clone_repo_for_session",
+        clone_repo_for_session,
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", mcp_bootstrap)
 
-    payloads: list[dict] = []
-    async for line in orchestrator.stream_chat_turn(
+    events: list[dict] = []
+    async for event in orchestrator._iter_coding_runtime_events(
+        domain="engineering",
+        context={
+            "business_profile_id": str(business_profile_id),
+            "chat_mode": "workspace",
+            "chat_session_id": "engineering:workspace",
+            "sandbox_workspace_path": "/workspace",
+        },
+        prompt="Work on FE-1.",
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(user_id)},
+    ):
+        events.append(event)
+
+    request = create_session.await_args.args[0]
+    assert request.cwd == repo_root
+    assert request.metadata["tenantWorkspaceRoot"] == tenant_root
+    ensure_workspace_exists.assert_awaited_once_with(
+        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v4",
+        workspace_path=tenant_root,
+    )
+    clone_repo_for_session.assert_awaited_once_with(
+        "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v4",
+        owner="tosi-n",
+        name="smart-form",
+        clone_path=repo_root,
+        access_token="ghs_test_token",
+    )
+    assert any(
+        event.get("type") == "runtime_checkpoint"
+        and ((event.get("data") or {}).get("checkpoint") or {}).get("repo_root") == repo_root
+        for event in events
+    )
+
+
+@pytest.mark.asyncio
+async def test_workspace_coding_runtime_recreates_session_when_cwd_drifts(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    user_id = uuid4()
+    tenant_root = f"/workspace/{str(business_profile_id).replace('-', '')[:12]}"
+    repo_root = f"{tenant_root}/smart-form"
+    session_id = "engineering:workspace:repo:tosi-n--smart-form:schema:wsrepo-v4"
+    repo_context = SimpleNamespace(
+        owner="tosi-n",
+        name="smart-form",
+        full_name="tosi-n/smart-form",
+        clone_path=repo_root,
+        access_token="ghs_test_token",
+        integration_owner_user_id=user_id,
+    )
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        yield {"type": "item.delta", "data": {"delta": "Repaired and ready"}}
+        yield {"type": "turn.ended", "data": {}}
+
+    create_session = AsyncMock(return_value={"sessionId": session_id})
+    get_session = AsyncMock(
+        side_effect=[
+            {"eventCount": 8, "metadata": {"cwd": "/workspace/smart-form"}},
+            {"eventCount": 0, "metadata": {"cwd": repo_root}},
+        ]
+    )
+    delete_session = AsyncMock(return_value=None)
+    send_message = AsyncMock(return_value={"accepted": True})
+    ensure_workspace_exists = AsyncMock(return_value=None)
+    clone_repo_for_session = AsyncMock(return_value={"importedToWorkspaceFs": True})
+    mcp_bootstrap = AsyncMock(return_value=None)
+    resolve_repo_context = AsyncMock(return_value=repo_context)
+
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", create_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "delete_session", delete_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", send_message)
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", resolve_repo_context)
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        ensure_workspace_exists,
+    )
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.clone_repo_for_session",
+        clone_repo_for_session,
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", mcp_bootstrap)
+
+    events: list[dict] = []
+    async for event in orchestrator._iter_coding_runtime_events(
+        domain="engineering",
+        context={
+            "business_profile_id": str(business_profile_id),
+            "chat_mode": "workspace",
+            "chat_session_id": "engineering:workspace",
+            "sandbox_workspace_path": "/workspace",
+        },
+        prompt="Work on FE-1.",
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(user_id)},
+    ):
+        events.append(event)
+
+    delete_session.assert_awaited_once_with(session_id)
+    create_session.assert_awaited_once()
+    assert create_session.await_args.args[0].cwd == repo_root
+    assert any(
+        event.get("type") == "status_update"
+        and (event.get("data") or {}).get("label") == "Workspace FS Repaired"
+        for event in events
+    )
+    assert ensure_workspace_exists.await_args.kwargs["workspace_path"] == tenant_root
+    assert clone_repo_for_session.await_args.kwargs["clone_path"] == repo_root
+
+
+@pytest.mark.asyncio
+async def test_workspace_coding_runtime_uses_scratch_when_no_repo_is_resolved(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    create_session = AsyncMock(return_value={"sessionId": "engineering:workspace"})
+    get_session = AsyncMock(side_effect=[_runtime_not_found(), {"eventCount": 0}])
+    send_message = AsyncMock(return_value={"accepted": True})
+    ensure_workspace_exists = AsyncMock(return_value=None)
+    clone_repo_for_session = AsyncMock(return_value={"importedToWorkspaceFs": True})
+    mcp_bootstrap = AsyncMock(return_value=None)
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        yield {"type": "item.delta", "data": {"delta": "Scratch ready"}}
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", create_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", send_message)
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        ensure_workspace_exists,
+    )
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.clone_repo_for_session",
+        clone_repo_for_session,
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", mcp_bootstrap)
+
+    events: list[dict] = []
+    async for event in orchestrator._iter_coding_runtime_events(
         domain="engineering",
         context={
             "business_profile_id": str(uuid4()),
@@ -1509,31 +2054,56 @@ async def test_workspace_coding_runtime_errors_when_no_repo_is_resolved(monkeypa
             "chat_session_id": "engineering:workspace",
             "sandbox_workspace_path": "/workspace/bp123",
         },
-        messages=[{"role": "user", "content": "Work on FE-1."}],
+        prompt="Work on FE-1.",
         system_prompt="workspace prompt",
         db=AsyncMock(),
         current_user={"id": str(uuid4())},
     ):
-        payloads.append(_parse_sse_line(line))
+        events.append(event)
 
-    create_session.assert_not_called()
+    request = create_session.await_args.args[0]
+    assert request.session_id == "engineering:workspace:scratch:schema:wsscratch-v1"
+    assert request.cwd == "/workspace/bp123"
+    assert request.metadata["workspaceMode"] == "scratch"
+    ensure_workspace_exists.assert_awaited_once_with(
+        "engineering:workspace:scratch:schema:wsscratch-v1",
+        workspace_path="/workspace/bp123",
+    )
+    clone_repo_for_session.assert_not_called()
+    send_message.assert_awaited_once()
     assert any(
-        p.get("type") == "error"
-        and "requires a GitHub repository URL in the active task or ticket context" in str((p.get("error") or p.get("data") or {}).get("message") if isinstance(p.get("data"), dict) else p.get("error") or "")
-        for p in payloads
+        event.get("type") == "status_update"
+        and (event.get("data") or {}).get("label") == "Scratch Agent OS Workspace"
+        for event in events
+    )
+    assert any(
+        event.get("type") == "item.delta"
+        and (event.get("data") or {}).get("delta") == "Scratch ready"
+        for event in events
     )
 
 
 @pytest.mark.asyncio
-async def test_stream_chat_turn_keeps_coding_runtime_error_for_workspace_mode(monkeypatch):
+async def test_engineering_workspace_choreo_supervisor_reports_unconfigured_runtime(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    create_foreground_plan = AsyncMock(
+        return_value={
+            "planId": "11111111-1111-1111-1111-111111111111",
+            "summary": "Engineering Choreo supervisor",
+            "sessionId": "chat-engineering-unconfigured",
+        }
+    )
+    persist_handoff = AsyncMock(return_value=None)
     monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: False)
+    monkeypatch.setattr(orchestrator, "_create_engineering_foreground_choreo_plan", create_foreground_plan)
+    monkeypatch.setattr(orchestrator, "_persist_engineering_foreground_handoff", persist_handoff)
 
     payloads: list[dict] = []
     async for line in orchestrator.stream_chat_turn(
         domain="engineering",
         context={
-            "business_profile_id": str(uuid4()),
+            "business_profile_id": str(business_profile_id),
             "chat_mode": "workspace",
         },
         messages=[{"role": "user", "content": "Read the repo and explain the root cause by file."}],
@@ -1544,11 +2114,20 @@ async def test_stream_chat_turn_keeps_coding_runtime_error_for_workspace_mode(mo
         payloads.append(_parse_sse_line(line))
 
     assert any(
+        p.get("type") == "tool_call_start"
+        and p.get("tool_name") == "choreo_supervisor"
+        for p in payloads
+    )
+    assert any(
         p.get("type") == "error"
         and p.get("error_code") == "coding_runtime_unavailable"
         for p in payloads
     )
-    assert not any(p.get("type") == "runtime_selected" and p.get("runtime_lane") == "direct" for p in payloads)
+    assert any(
+        call.kwargs.get("target") == "implement-with-pi"
+        and call.kwargs.get("status") == "error"
+        for call in persist_handoff.await_args_list
+    )
     assert payloads[-1].get("type") == "done"
 
 
@@ -1703,7 +2282,7 @@ async def test_stream_chat_turn_executes_control_only_tool_intent_without_no_con
         yield {
             "type": "item.delta",
             "data": {
-                "delta": '```json\n{"tool_intents":[{"tool":"generate_financial_model_workbook","args":{"sourcePromptRef":"latest_user_message"}}]}\n```'
+                "delta": '```json\n{"tool_intents":[{"tool":"run_choreo_financial_model_workbook","args":{"sourcePromptRef":"latest_user_message"}}]}\n```'
             },
         }
         yield {"type": "turn.ended", "data": {}}
@@ -1752,7 +2331,7 @@ async def test_stream_chat_turn_executes_control_only_tool_intent_without_no_con
     assert any(p.get("type") == "skill_activated" and p.get("skill_id") == "financial_modeling" for p in payloads)
     assert any(
         p.get("type") == "tool_call_start"
-        and p.get("tool_name") == "generate_financial_model_workbook"
+        and p.get("tool_name") == "run_choreo_financial_model_workbook"
         for p in payloads
     )
     assert not _collect_final_text(payloads).strip()
@@ -1774,7 +2353,7 @@ async def test_stream_chat_turn_continues_tool_intent_skill_after_empty_direct_t
             "type": "item.delta",
             "data": {
                 "delta": (
-                    '{"tool_intents":[{"tool":"generate_financial_model_workbook",'
+                    '{"tool_intents":[{"tool":"run_choreo_financial_model_workbook",'
                     '"args":{"sourcePromptRef":"latest_user_message",'
                     '"currency":"GBP","timelineMonths":24,'
                     '"assumptions":{"baseline":"start_fresh","startingRevenue":{"consulting":14400},'
@@ -1808,10 +2387,8 @@ async def test_stream_chat_turn_continues_tool_intent_skill_after_empty_direct_t
                 "skill_id": "financial_modeling",
                 "skill_name": "Financial Modeling",
                 "output_format": "tool_intents",
-                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability": "run_choreo_financial_model_workbook",
                 "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
-                "auto_dispatch_on_empty_tool_intent": False,
-                "auto_dispatch_requires_artifact": True,
             },
             "_skill_execution_id": str(uuid4()),
         },
@@ -1827,33 +2404,123 @@ async def test_stream_chat_turn_continues_tool_intent_skill_after_empty_direct_t
     assert not any(p.get("type") == "error" for p in payloads)
     assert any(
         p.get("type") == "tool_call_start"
-        and p.get("tool_name") == "generate_financial_model_workbook"
+        and p.get("tool_name") == "run_choreo_financial_model_workbook"
         for p in payloads
     )
     execute_capability_mock.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_stream_chat_turn_auto_queues_financial_model_when_material_prompt_is_present(monkeypatch):
+async def test_stream_chat_turn_recovers_financial_modeling_when_direct_and_continuation_are_empty(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
+    calls = 0
 
-    async def should_not_stream_direct_llm_events(*, prompt: str, system_prompt: str | None):
-        raise AssertionError("material financial model prompts should queue before direct LLM streaming")
-        yield  # pragma: no cover
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            assert "<tool_intent_turn_continuation>" in prompt
+        yield {"type": "turn.ended", "data": {}}
 
-    material_prompt = (
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.get_capability_definition",
+        lambda _key: SimpleNamespace(kind="action", ext_app_supported=True),
+    )
+    execute_capability_mock = AsyncMock(
+        return_value=(
+            SimpleNamespace(id=str(uuid4())),
+            {
+                "success": True,
+                "planId": str(uuid4()),
+                "cards": [
+                    {
+                        "id": "financial-model-build",
+                        "type": "worker_dispatch_progress",
+                        "status": "running",
+                        "title": "Financial model build queued",
+                    }
+                ],
+            },
+        )
+    )
+    monkeypatch.setattr("app.services.capabilities_gateway.execute_capability", execute_capability_mock)
+
+    latest_user_message = (
         "Start fresh. Do not use Stripe, bank, or connected accounting data. "
         "Build an editable Stimulir financial model workbook artifact for a 24-month projection in GBP. "
         "M12 revenue target £31,000/month, M18 revenue target £47,000/month, M24 revenue target £63,000/month. "
-        "Current cash £36,000. Fundraise month 6, raise cases £2M, £3.5M, £5M. "
-        "Starting consulting revenue £14,400/month, starting SaaS revenue £0. Gross margin 75%, SaaS COGS 25%. "
-        "Pre-raise payroll and OpEx: Founder 1 £3,000/month, Ghana FTE £1,600/month, Other OpEx £2,000/month. "
-        "Post-raise payroll: Founder 2 £1,500/month, Ghana FTE £2,500/month, additional hires. "
-        "Revenue scenario logic: Base 80/20 consulting/SaaS, Bull 70/30, Bear 60/40. "
-        "Include sheets for Intro, Settings, Assumptions, Dashboard, Revenue, COGS, Payroll, OpEx, CAPEX, statements, annuals, scenarios, checks."
+        "Starting consulting revenue £14,400/month, current cash £36,000, fundraise month 6, gross margin 75%. "
+        "Pre-raise OpEx £6,600/month. No CAPEX planned."
     )
 
-    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", should_not_stream_direct_llm_events)
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context={
+            "business_profile_id": str(uuid4()),
+            "latest_user_message": latest_user_message,
+            "artifact_required": True,
+            "_active_skill": {
+                "skill_id": "financial_modeling",
+                "skill_name": "Financial Modeling",
+                "output_format": "tool_intents",
+                "primary_capability": "run_choreo_financial_model_workbook",
+                "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
+            },
+            "_skill_execution_id": str(uuid4()),
+        },
+        messages=[{"role": "user", "content": latest_user_message}],
+        system_prompt=None,
+        db=SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock()),
+        current_user={"id": str(uuid4())},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert calls == 2
+    assert not any(p.get("type") == "error" for p in payloads)
+    assert any(
+        p.get("type") == "tool_call_start"
+        and p.get("tool_name") == "run_choreo_financial_model_workbook"
+        for p in payloads
+    )
+    assert any(
+        p.get("type") == "ext_app_cards"
+        and p.get("capability") == "run_choreo_financial_model_workbook"
+        for p in payloads
+    )
+    assert not _collect_final_text(payloads).strip()
+    execute_capability_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_recovers_financial_modeling_declared_tool_from_reasoning(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    calls = 0
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        nonlocal calls
+        calls += 1
+        yield {"type": "reasoning_start", "data": {}}
+        yield {
+            "type": "reasoning_delta",
+            "data": {
+                "reasoning": (
+                    "The Financial Modeling skill has been triggered. "
+                    "According to the instructions, I need to emit a tool_intents block with "
+                    "`run_choreo_financial_model_workbook`. Now I'll construct the tool_intents JSON."
+                )
+            },
+        }
+        yield {"type": "reasoning_done", "data": {}}
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
     monkeypatch.setattr(
         "app.api.business_scope.authorize_business_profile_access_or_superadmin",
         AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
@@ -1870,20 +2537,18 @@ async def test_stream_chat_turn_auto_queues_financial_model_when_material_prompt
         domain="finance",
         context={
             "business_profile_id": str(uuid4()),
-            "latest_user_message": material_prompt,
+            "latest_user_message": "Start fresh. Build a 24-month GBP financial model workbook with M12 £31K, M18 £47K, M24 £63K.",
             "artifact_required": True,
             "_active_skill": {
                 "skill_id": "financial_modeling",
                 "skill_name": "Financial Modeling",
                 "output_format": "tool_intents",
-                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability": "run_choreo_financial_model_workbook",
                 "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
-                "auto_dispatch_on_empty_tool_intent": True,
-                "auto_dispatch_requires_artifact": True,
             },
             "_skill_execution_id": str(uuid4()),
         },
-        messages=[{"role": "user", "content": material_prompt}],
+        messages=[{"role": "user", "content": "Start fresh. Build a 24-month GBP financial model workbook with M12 £31K, M18 £47K, M24 £63K."}],
         system_prompt=None,
         db=SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock()),
         current_user={"id": str(uuid4())},
@@ -1891,58 +2556,14 @@ async def test_stream_chat_turn_auto_queues_financial_model_when_material_prompt
     ):
         payloads.append(_parse_sse_line(line))
 
+    assert calls == 1
     assert not any(p.get("type") == "error" for p in payloads)
-    assert any(p.get("type") == "skill_activated" and p.get("skill_id") == "financial_modeling" for p in payloads)
     assert any(
         p.get("type") == "tool_call_start"
-        and p.get("tool_name") == "generate_financial_model_workbook"
+        and p.get("tool_name") == "run_choreo_financial_model_workbook"
         for p in payloads
     )
     execute_capability_mock.assert_awaited_once()
-    assert execute_capability_mock.await_args.kwargs["args"] == {"sourcePromptRef": "latest_user_message"}
-
-
-def test_default_tool_intents_for_financial_modeling_requires_material_prompt():
-    context = {
-        "artifact_required": True,
-        "latest_user_message": "Start fresh and ask me how to seed the model.",
-        "_active_skill": {
-            "skill_id": "financial_modeling",
-            "output_format": "tool_intents",
-            "primary_capability": "generate_financial_model_workbook",
-            "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
-            "auto_dispatch_on_empty_tool_intent": True,
-            "auto_dispatch_requires_artifact": True,
-        },
-    }
-
-    assert WorkspaceToolRuntimeOrchestrator._default_tool_intents_for_active_skill(context) == []
-
-
-def test_default_tool_intents_for_financial_modeling_material_prompt_does_not_depend_on_artifact_flag():
-    context = {
-        "artifact_required": False,
-        "latest_user_message": (
-            "Start fresh. Build a 24-month GBP financial model workbook. "
-            "M12 revenue target £31,000/month, M18 revenue target £47,000/month, "
-            "M24 revenue target £63,000/month. Starting consulting revenue £14,400/month. "
-            "Current cash £36,000. Gross margin 75%. Pre-raise OpEx £6,600/month. "
-            "Post-raise payroll includes Founder 1 £3,000/month and hires at M7-M12 £5,000/month. "
-            "Fundraise Month 6, recommended raise £3.5M. CAPEX month 1 £5,000."
-        ),
-        "_active_skill": {
-            "skill_id": "financial_modeling",
-            "output_format": "tool_intents",
-            "primary_capability": "generate_financial_model_workbook",
-            "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
-            "auto_dispatch_on_empty_tool_intent": True,
-            "auto_dispatch_requires_artifact": True,
-        },
-    }
-
-    assert WorkspaceToolRuntimeOrchestrator._default_tool_intents_for_active_skill(context) == [
-        {"tool": "generate_financial_model_workbook", "args": {"sourcePromptRef": "latest_user_message"}}
-    ]
 
 
 @pytest.mark.asyncio
@@ -1968,7 +2589,7 @@ async def test_stream_chat_turn_cuts_over_financial_modeling_reasoning_only_stal
             "type": "item.delta",
             "data": {
                 "delta": (
-                    '{"tool_intents":[{"tool":"generate_financial_model_workbook",'
+                    '{"tool_intents":[{"tool":"run_choreo_financial_model_workbook",'
                     '"args":{"sourcePromptRef":"latest_user_message",'
                     '"currency":"GBP","timelineMonths":24,'
                     '"assumptions":{"baseline":"start_fresh","scenarioMix":{"base":"80/20","bull":"70/30","bear":"60/40"},'
@@ -2012,10 +2633,8 @@ async def test_stream_chat_turn_cuts_over_financial_modeling_reasoning_only_stal
                 "skill_id": "financial_modeling",
                 "skill_name": "Financial Modeling",
                 "output_format": "tool_intents",
-                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability": "run_choreo_financial_model_workbook",
                 "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
-                "auto_dispatch_on_empty_tool_intent": False,
-                "auto_dispatch_requires_artifact": True,
             },
             "_skill_execution_id": str(uuid4()),
         },
@@ -2031,7 +2650,7 @@ async def test_stream_chat_turn_cuts_over_financial_modeling_reasoning_only_stal
     assert not any(p.get("type") == "error" for p in payloads)
     assert any(
         p.get("type") == "tool_call_start"
-        and p.get("tool_name") == "generate_financial_model_workbook"
+        and p.get("tool_name") == "run_choreo_financial_model_workbook"
         for p in payloads
     )
     execute_capability_mock.assert_awaited_once()
@@ -2062,7 +2681,7 @@ async def test_stream_chat_turn_continues_after_unfinished_tool_intent_handoff(m
             "type": "item.delta",
             "data": {
                 "delta": (
-                    '{"tool_intents":[{"tool":"generate_financial_model_workbook",'
+                    '{"tool_intents":[{"tool":"run_choreo_financial_model_workbook",'
                     '"args":{"sourcePromptRef":"latest_user_message",'
                     '"currency":"GBP","timelineMonths":24,'
                     '"assumptions":{"baseline":"start_fresh","startingRevenue":{"consulting":14400},'
@@ -2098,10 +2717,8 @@ async def test_stream_chat_turn_continues_after_unfinished_tool_intent_handoff(m
                 "skill_id": "financial_modeling",
                 "skill_name": "Financial Modeling",
                 "output_format": "tool_intents",
-                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability": "run_choreo_financial_model_workbook",
                 "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
-                "auto_dispatch_on_empty_tool_intent": False,
-                "auto_dispatch_requires_artifact": True,
             },
             "_skill_execution_id": str(uuid4()),
         },
@@ -2113,19 +2730,13 @@ async def test_stream_chat_turn_continues_after_unfinished_tool_intent_handoff(m
     ):
         payloads.append(_parse_sse_line(line))
 
-    completed_items = [
-        p for p in payloads
-        if p.get("type") == "item.completed"
-        and isinstance(((p.get("data") or {}).get("item")), dict)
-    ]
     assert calls == 2
     assert any(
         p.get("type") == "tool_call_start"
-        and p.get("tool_name") == "generate_financial_model_workbook"
+        and p.get("tool_name") == "run_choreo_financial_model_workbook"
         for p in payloads
     )
-    assert completed_items
-    assert "Starting the requested workflow." in json.dumps(completed_items[-1])
+    assert "Starting the requested workflow." not in json.dumps(payloads)
 
 
 @pytest.mark.asyncio
@@ -2157,7 +2768,7 @@ async def test_stream_chat_turn_recovers_financial_modeling_raw_artifact_draft(m
             "type": "item.delta",
             "data": {
                 "delta": (
-                    '{"tool_intents":[{"tool":"generate_financial_model_workbook",'
+                    '{"tool_intents":[{"tool":"run_choreo_financial_model_workbook",'
                     '"args":{"sourcePromptRef":"latest_user_message",'
                     '"currency":"GBP","timelineMonths":24,'
                     '"assumptions":{"baseline":"start_fresh","scenarioMix":{"base":"80/20","bull":"70/30","bear":"60/40"},'
@@ -2194,10 +2805,8 @@ async def test_stream_chat_turn_recovers_financial_modeling_raw_artifact_draft(m
                 "skill_id": "financial_modeling",
                 "skill_name": "Financial Modeling",
                 "output_format": "tool_intents",
-                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability": "run_choreo_financial_model_workbook",
                 "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
-                "auto_dispatch_on_empty_tool_intent": False,
-                "auto_dispatch_requires_artifact": True,
             },
             "_skill_execution_id": str(uuid4()),
         },
@@ -2214,7 +2823,7 @@ async def test_stream_chat_turn_recovers_financial_modeling_raw_artifact_draft(m
     assert not any("started writing a raw workbook" in json.dumps(p) for p in payloads)
     assert any(
         p.get("type") == "tool_call_start"
-        and p.get("tool_name") == "generate_financial_model_workbook"
+        and p.get("tool_name") == "run_choreo_financial_model_workbook"
         for p in payloads
     )
     execute_capability_mock.assert_awaited_once()
@@ -2244,7 +2853,7 @@ async def test_stream_chat_turn_cuts_over_financial_modeling_generation_prose(mo
             "type": "item.delta",
             "data": {
                 "delta": (
-                    '{"tool_intents":[{"tool":"generate_financial_model_workbook",'
+                    '{"tool_intents":[{"tool":"run_choreo_financial_model_workbook",'
                     '"args":{"sourcePromptRef":"latest_user_message",'
                     '"currency":"GBP","timelineMonths":24,'
                     '"assumptions":{"baseline":"start_fresh","scenarioMix":{"base":"80/20","bull":"70/30","bear":"60/40"},'
@@ -2281,10 +2890,8 @@ async def test_stream_chat_turn_cuts_over_financial_modeling_generation_prose(mo
                 "skill_id": "financial_modeling",
                 "skill_name": "Financial Modeling",
                 "output_format": "tool_intents",
-                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability": "run_choreo_financial_model_workbook",
                 "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
-                "auto_dispatch_on_empty_tool_intent": False,
-                "auto_dispatch_requires_artifact": True,
             },
             "_skill_execution_id": str(uuid4()),
         },
@@ -2300,7 +2907,214 @@ async def test_stream_chat_turn_cuts_over_financial_modeling_generation_prose(mo
     assert "Building the 24-month financial model" not in _collect_final_text(payloads)
     assert any(
         p.get("type") == "tool_call_start"
-        and p.get("tool_name") == "generate_financial_model_workbook"
+        and p.get("tool_name") == "run_choreo_financial_model_workbook"
+        for p in payloads
+    )
+    execute_capability_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_cuts_over_financial_modeling_currency_generation_prose_to_choreo_card(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    calls = 0
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                "type": "item.delta",
+                "data": {
+                    "delta": (
+                        "Building the 24-month GBP financial model with all13 sheets and formulas."
+                    )
+                },
+            }
+            raise AssertionError("currency-qualified generation prose should cut over before streaming visibly")
+        assert "<tool_intent_turn_continuation>" in prompt
+        assert "run_choreo_financial_model_workbook" in prompt
+        yield {
+            "type": "item.delta",
+            "data": {
+                "delta": (
+                    '{"tool_intents":[{"tool":"run_choreo_financial_model_workbook",'
+                    '"args":{"sourcePromptRef":"latest_user_message",'
+                    '"currency":"GBP","timelineMonths":24,'
+                    '"assumptions":{"baseline":"start_fresh","scenarioMix":{"base":"80/20","bull":"70/30","bear":"60/40"},'
+                    '"revenueTargets":{"m12":31000,"m18":47000,"m24":63000}}}}]}'
+                )
+            },
+        }
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.get_capability_definition",
+        lambda _key: SimpleNamespace(kind="action", ext_app_supported=True),
+    )
+    execute_capability_mock = AsyncMock(
+        return_value=(
+            SimpleNamespace(id=str(uuid4())),
+            {
+                "success": True,
+                "planId": str(uuid4()),
+                "cards": [
+                    {
+                        "id": "financial-model-build",
+                        "type": "worker_dispatch_progress",
+                        "status": "running",
+                        "title": "Financial model build queued",
+                    }
+                ],
+            },
+        )
+    )
+    monkeypatch.setattr("app.services.capabilities_gateway.execute_capability", execute_capability_mock)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context={
+            "business_profile_id": str(uuid4()),
+            "latest_user_message": (
+                "Start fresh. Do not use Stripe, bank, or connected accounting data. "
+                "Build an editable Stimulir financial model workbook artifact for a 24-month projection in GBP. "
+                "M12 revenue target £31,000/month, M18 £47,000/month, M24 £63,000/month. "
+                "Revenue scenario logic: Base 80/20 consulting/SaaS, Bull 70/30, Bear 60/40."
+            ),
+            "artifact_required": True,
+            "_active_skill": {
+                "skill_id": "financial_modeling",
+                "skill_name": "Financial Modeling",
+                "output_format": "tool_intents",
+                "primary_capability": "run_choreo_financial_model_workbook",
+                "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
+            },
+            "_skill_execution_id": str(uuid4()),
+        },
+        messages=[{"role": "user", "content": "Start fresh with the complete assumptions above."}],
+        system_prompt=None,
+        db=SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock()),
+        current_user={"id": str(uuid4())},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert calls == 2
+    assert "Building the 24-month GBP financial model" not in _collect_final_text(payloads)
+    assert any(
+        p.get("type") == "tool_call_start"
+        and p.get("tool_name") == "run_choreo_financial_model_workbook"
+        for p in payloads
+    )
+    assert any(
+        p.get("type") == "ext_app_cards"
+        and p.get("capability") == "run_choreo_financial_model_workbook"
+        for p in payloads
+    )
+    execute_capability_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_turn_recovers_financial_modeling_generation_handoff_when_continuation_is_empty(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    calls = 0
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                "type": "item.completed",
+                "data": {
+                    "item": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Building the 24-month financial model with the assumptions provided.",
+                            }
+                        ]
+                    }
+                },
+            }
+            yield {"type": "turn.ended", "data": {}}
+            return
+        assert "<tool_intent_turn_continuation>" in prompt
+        yield {"type": "turn.ended", "data": {}}
+
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(
+        "app.api.business_scope.authorize_business_profile_access_or_superadmin",
+        AsyncMock(return_value=SimpleNamespace(id=str(uuid4()))),
+    )
+    monkeypatch.setattr(
+        "app.services.capabilities_gateway.get_capability_definition",
+        lambda _key: SimpleNamespace(kind="action", ext_app_supported=True),
+    )
+    execute_capability_mock = AsyncMock(
+        return_value=(
+            SimpleNamespace(id=str(uuid4())),
+            {
+                "success": True,
+                "planId": str(uuid4()),
+                "cards": [
+                    {
+                        "id": "financial-model-build",
+                        "type": "worker_dispatch_progress",
+                        "status": "running",
+                        "title": "Financial model build queued",
+                    }
+                ],
+            },
+        )
+    )
+    monkeypatch.setattr("app.services.capabilities_gateway.execute_capability", execute_capability_mock)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context={
+            "business_profile_id": str(uuid4()),
+            "latest_user_message": (
+                "Start fresh. Do not use Stripe, bank, or connected accounting data. "
+                "Build an editable Stimulir financial model workbook artifact for a 24-month projection in GBP. "
+                "M12 revenue target £31,000/month, M18 revenue target £47,000/month, M24 revenue target £63,000/month. "
+                "Starting consulting revenue £14,400/month, current cash £36,000, fundraise month 6, gross margin 75%. "
+                "Pre-raise OpEx £6,600/month. No CAPEX planned."
+            ),
+            "artifact_required": True,
+            "_active_skill": {
+                "skill_id": "financial_modeling",
+                "skill_name": "Financial Modeling",
+                "output_format": "tool_intents",
+                "primary_capability": "run_choreo_financial_model_workbook",
+                "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
+            },
+            "_skill_execution_id": str(uuid4()),
+        },
+        messages=[{"role": "user", "content": "Start fresh with the complete assumptions above."}],
+        system_prompt=None,
+        db=SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock()),
+        current_user={"id": str(uuid4())},
+        http_request=SimpleNamespace(),
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    assert calls == 2
+    assert "Building the 24-month financial model" not in _collect_final_text(payloads)
+    assert not any(p.get("type") == "error" for p in payloads)
+    assert any(
+        p.get("type") == "tool_call_start"
+        and p.get("tool_name") == "run_choreo_financial_model_workbook"
+        for p in payloads
+    )
+    assert any(
+        p.get("type") == "ext_app_cards"
+        and p.get("capability") == "run_choreo_financial_model_workbook"
         for p in payloads
     )
     execute_capability_mock.assert_awaited_once()
@@ -2353,10 +3167,8 @@ async def test_stream_chat_turn_preserves_financial_modeling_missing_input_quest
                 "skill_id": "financial_modeling",
                 "skill_name": "Financial Modeling",
                 "output_format": "tool_intents",
-                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability": "run_choreo_financial_model_workbook",
                 "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
-                "auto_dispatch_on_empty_tool_intent": False,
-                "auto_dispatch_requires_artifact": True,
             },
             "_skill_execution_id": str(uuid4()),
         },
@@ -2372,7 +3184,7 @@ async def test_stream_chat_turn_preserves_financial_modeling_missing_input_quest
     assert "I still need the bull and bear scenario assumptions" in _collect_final_text(payloads)
     assert not any(
         p.get("type") == "tool_call_start"
-        and p.get("tool_name") == "generate_financial_model_workbook"
+        and p.get("tool_name") == "run_choreo_financial_model_workbook"
         for p in payloads
     )
     execute_capability_mock.assert_not_awaited()
@@ -2380,7 +3192,7 @@ async def test_stream_chat_turn_preserves_financial_modeling_missing_input_quest
 
 
 @pytest.mark.asyncio
-async def test_stream_chat_turn_does_not_auto_dispatch_primary_capability_without_required_artifact(monkeypatch):
+async def test_stream_chat_turn_does_not_dispatch_primary_capability_without_model_tool_intent(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
 
     async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
@@ -2402,10 +3214,8 @@ async def test_stream_chat_turn_does_not_auto_dispatch_primary_capability_withou
                 "skill_id": "financial_modeling",
                 "skill_name": "Financial Modeling",
                 "output_format": "tool_intents",
-                "primary_capability": "generate_financial_model_workbook",
+                "primary_capability": "run_choreo_financial_model_workbook",
                 "primary_capability_args": {"sourcePromptRef": "latest_user_message"},
-                "auto_dispatch_on_empty_tool_intent": True,
-                "auto_dispatch_requires_artifact": True,
             },
         },
         messages=[{"role": "user", "content": "What should go into a financial model?"}],
@@ -2704,7 +3514,7 @@ async def test_stream_chat_turn_emits_growth_worker_status_updates(monkeypatch):
         and "Created 2 radar scan tasks" in str(p.get("detail") or "")
         for p in payloads
     )
-    assert any(p.get("type") == "tool_call_start" and p.get("tool_name") == "run_growth_radar" for p in payloads)
+    assert any(p.get("type") == "tool_call_start" and p.get("tool_name") == "run_choreo_growth_radar" for p in payloads)
 
 
 @pytest.mark.asyncio
@@ -2723,7 +3533,7 @@ async def test_stream_chat_turn_emits_phase_metadata_for_growth_radar_search(mon
                             "type": "text",
                             "text": (
                                 "Queued the search.\n"
-                                '{"tool_intents":[{"tool_name":"run_growth_radar_search","arguments":{"platform":"reddit","keywords":["month end close"],"subreddits":["accounting"],"lookbackWindow":"7d"}}]}'
+                                '{"tool_intents":[{"tool_name":"run_choreo_growth_radar_search","arguments":{"platform":"reddit","keywords":["month end close"],"subreddits":["accounting"],"lookbackWindow":"7d"}}]}'
                             ),
                         }
                     ],

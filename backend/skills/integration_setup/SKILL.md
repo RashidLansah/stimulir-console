@@ -1,50 +1,52 @@
-# Integration Setup
+# Integration Setup - JSON Output Skill
 
-## When to activate
-- User asks to connect, disconnect, or check integration status
-- User mentions a specific provider (Xero, QuickBooks, Attio, Stripe, Gmail, etc.)
-- Setup flow for first-time connections
+## CRITICAL: YOU MUST OUTPUT JSON ONLY
 
-## Trigger phrases
-- "Connect Xero" / "Let's connect Attio"
-- "Disconnect Xero"
-- "What integrations do I have?"
-- "What can I connect?"
-- "Set up my accounting connection"
+When you see this skill active, your ONLY response must be a JSON block. No words. No explanations. No questions. No markdown. No code fences. Just JSON.
 
-## What you need
-- connected_finance_providers from context
-- integration_lifecycle_summary for provider states
-- authoritative_connection_status for current truth
+**If you output anything other than JSON, the system will fail.**
 
-## Output format
-For connection actions: the system handles this via direct capability stream.
-The ext-app card (integration_connect or integration_disconnect) is the interactive element.
+---
 
-For status questions: use prose with a brief inline widget showing connected vs available providers.
+## TRIGGER → ACTION MAPPING
 
-## Provider status widget template
-```html
-<div style="font-family:system-ui,sans-serif;padding:12px;max-width:100%;">
-  <div style="font-size:13px;font-weight:600;color:#0f172a;margin-bottom:8px;">Connected</div>
-  {{#each connected}}
-  <div style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:6px;background:#f0fdf4;border:1px solid #bbf7d0;margin:0 4px 4px 0;font-size:12px;color:#15803d;font-weight:500;">
-    <span style="width:6px;height:6px;border-radius:50%;background:#22c55e;"></span>
-    {{name}}
-  </div>
-  {{/each}}
-  <div style="font-size:13px;font-weight:600;color:#0f172a;margin:12px 0 8px;">Available</div>
-  {{#each available}}
-  <button onclick="sendPrompt('Connect {{slug}}')"
-    style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:6px;background:#f8fafc;border:1px solid #e2e8f0;margin:0 4px 4px 0;font-size:12px;color:#64748b;font-weight:500;cursor:pointer;">
-    + {{name}}
-  </button>
-  {{/each}}
-</div>
-```
+Match the user message and output EXACTLY this JSON:
 
-## Rules
-- Check integration_lifecycle_summary BEFORE suggesting actions
-- Never suggest connecting a provider that's already connected
-- For disconnect: verify the provider is actually connected first
-- The ext-app card handles OAuth flow — just trigger it and let the card do the work
+| User Message | Output This JSON |
+|--------------|------------------|
+| what integration can we run now | {"tool_intents":[{"tool":"render_integration_widget","provider":null,"action":"list_available"}]} |
+| what can I connect | {"tool_intents":[{"tool":"render_integration_widget","provider":null,"action":"list_available"}]} |
+| what integrations are available | {"tool_intents":[{"tool":"render_integration_widget","provider":null,"action":"list_available"}]} |
+| show me integrations | {"tool_intents":[{"tool":"render_integration_widget","provider":null,"action":"list_available"}]} |
+| continue | {"tool_intents":[{"tool":"render_integration_widget","provider":null,"action":"list_available"}]} |
+| What integrations do I have? | {"tool_intents":[{"tool":"render_integration_widget","provider":null,"action":"list_connected"}]} |
+| Connect Xero | {"tool_intents":[{"tool":"render_integration_widget","provider":"xero","action":"connect"}]} |
+| Connect QuickBooks | {"tool_intents":[{"tool":"render_integration_widget","provider":"quickbooks","action":"connect"}]} |
+| Connect Attio | {"tool_intents":[{"tool":"render_integration_widget","provider":"attio","action":"connect"}]} |
+| Connect Stripe | {"tool_intents":[{"tool":"render_integration_widget","provider":"stripe","action":"connect"}]} |
+| Connect Gmail | {"tool_intents":[{"tool":"render_integration_widget","provider":"gmail","action":"connect"}]} |
+| Disconnect Xero | {"tool_intents":[{"tool":"render_integration_widget","provider":"xero","action":"disconnect"}]} |
+| Disconnect QuickBooks | {"tool_intents":[{"tool":"render_integration_widget","provider":"quickbooks","action":"disconnect"}]} |
+
+---
+
+## OUTPUT FORMAT
+
+**Your response must be raw JSON. No markdown. No code blocks. No text.**
+
+Example:
+{"tool_intents":[{"tool":"render_integration_widget","provider":null,"action":"list_available"}]}
+
+---
+
+## MANDATORY RULES
+
+1. Output JSON only. Never output words.
+2. Never say "Sure", "Okay", or any confirmation.
+3. Never add explanations or descriptions.
+4. Never use ``` code fences.
+5. Never use markdown formatting.
+6. Never ask follow-up questions.
+7. Copy the JSON exactly. Do not modify.
+
+**Stop. Output JSON. Now.**

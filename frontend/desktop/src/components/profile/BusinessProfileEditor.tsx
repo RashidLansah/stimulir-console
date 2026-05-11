@@ -49,8 +49,10 @@ import {
   RefreshCw,
   Zap,
   Clock,
+  KeyRound,
   MessageSquare,
   SendHorizontal,
+  ShieldCheck,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import QRCode from 'qrcode';
@@ -98,6 +100,17 @@ import {
   resyncIntegrationViaCapability,
   updateIntegrationSettingsViaCapability,
 } from '@/lib/api/integrations';
+import {
+  deleteByokProviderKey,
+  getByokKeys,
+  listLicenses,
+  rotateLicenseKey,
+  storeByokKeys,
+  type AllowedProvider,
+  type ByokMetadata,
+  type License,
+  type LicenseSecretResponse,
+} from '@/lib/api/licenses';
 import { readTutorModePreference, writeTutorModePreference } from '@/lib/voice/tutor-mode-preference';
 import { buildBusinessProfileIndustryOptions, normalizeBusinessProfileIndustry } from './business-profile-industry';
 
@@ -105,7 +118,7 @@ type McpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp' | 'google_workspac
 type MailProvider = 'gmail' | 'outlook';
 type BusinessOpsProvider = 'attio' | 'stripe';
 type AuditMode = 'timeline' | 'retro_video';
-type BusinessProfileEditorTab = 'general' | 'vendors' | 'workflows' | 'team' | 'integrations';
+type BusinessProfileEditorTab = 'general' | 'vendors' | 'workflows' | 'team' | 'integrations' | 'api-keys';
 type LegacyBusinessProfileEditorTab = BusinessProfileEditorTab | 'patterns' | 'memory';
 const WORKSPACE_AUDIT_FEATURE_KEY = 'workspace_audit';
 
@@ -382,6 +395,17 @@ const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; p
   outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: true },
 };
 const MAIL_OAUTH_RECENT_OUTCOME_MS = 15_000;
+const HYBRIE_PROVIDER_ORDER: AllowedProvider[] = ['openai', 'anthropic', 'gemini'];
+const HYBRIE_PROVIDER_META: Record<AllowedProvider, { label: string; placeholder: string }> = {
+  openai: { label: 'OpenAI', placeholder: 'sk-...' },
+  anthropic: { label: 'Anthropic', placeholder: 'sk-ant-...' },
+  gemini: { label: 'Google Gemini', placeholder: 'AIza...' },
+};
+const EMPTY_HYBRIE_PROVIDER_KEYS: Record<AllowedProvider, string> = {
+  openai: '',
+  anthropic: '',
+  gemini: '',
+};
 
 function isMailProvider(value: string): value is MailProvider {
   return value === 'gmail' || value === 'outlook';
@@ -728,6 +752,14 @@ export function BusinessProfileEditor({
   // MCP integrations (business-scoped, secure tokens stored server-side)
   const [mcpIntegrations, setMcpIntegrations] = useState<Record<McpProvider, McpConfig> | null>(null);
   const [loadingMcpIntegrations, setLoadingMcpIntegrations] = useState(false);
+  const [hybrieLicenses, setHybrieLicenses] = useState<License[]>([]);
+  const [loadingHybrieLicenses, setLoadingHybrieLicenses] = useState(false);
+  const [hybrieByokMetadata, setHybrieByokMetadata] = useState<ByokMetadata | null>(null);
+  const [loadingHybrieByok, setLoadingHybrieByok] = useState(false);
+  const [savingHybrieByok, setSavingHybrieByok] = useState(false);
+  const [rotatingHybrieKey, setRotatingHybrieKey] = useState(false);
+  const [hybrieSecret, setHybrieSecret] = useState<LicenseSecretResponse | null>(null);
+  const [hybrieProviderKeys, setHybrieProviderKeys] = useState<Record<AllowedProvider, string>>(EMPTY_HYBRIE_PROVIDER_KEYS);
   const [connectingMcpProvider, setConnectingMcpProvider] = useState<McpProvider | null>(null);
   const [loadingAuditSettings, setLoadingAuditSettings] = useState(false);
   const [auditSettings, setAuditSettings] = useState<AuditSettingsPayload>({
@@ -990,6 +1022,150 @@ export function BusinessProfileEditor({
 
   const profileSettingsDirty =
     JSON.stringify(sortJsonValue(formData)) !== JSON.stringify(sortJsonValue(initialFormData));
+  const currentHybrieLicense = useMemo(() => (
+    hybrieLicenses.find((license) => license.status === 'active')
+    || hybrieLicenses.find((license) => license.status === 'pending')
+    || hybrieLicenses[0]
+    || null
+  ), [hybrieLicenses]);
+
+  const fetchHybrieLicenses = useCallback(async (): Promise<License[]> => {
+    if (!profileId || isCreating) {
+      setHybrieLicenses([]);
+      return [];
+    }
+    setLoadingHybrieLicenses(true);
+    try {
+      const rows = await listLicenses({ business_profile_id: profileId });
+      setHybrieLicenses(rows);
+      return rows;
+    } catch (error) {
+      console.warn('Failed to fetch Hybrie licenses:', error);
+      setHybrieLicenses([]);
+      return [];
+    } finally {
+      setLoadingHybrieLicenses(false);
+    }
+  }, [isCreating, profileId]);
+
+  const fetchHybrieByokMetadata = useCallback(async (licenseId?: string | null) => {
+    const targetLicenseId = licenseId || currentHybrieLicense?.id;
+    if (!targetLicenseId || currentHybrieLicense?.inference_mode !== 'byo_keys') {
+      setHybrieByokMetadata(null);
+      return;
+    }
+    setLoadingHybrieByok(true);
+    try {
+      const metadata = await getByokKeys(targetLicenseId);
+      setHybrieByokMetadata(metadata);
+    } catch (error: any) {
+      if (error?.response?.status !== 404) {
+        console.warn('Failed to fetch Hybrie BYOK metadata:', error);
+      }
+      setHybrieByokMetadata(null);
+    } finally {
+      setLoadingHybrieByok(false);
+    }
+  }, [currentHybrieLicense?.id, currentHybrieLicense?.inference_mode]);
+
+  const handleRotateHybrieKey = useCallback(async () => {
+    if (!currentHybrieLicense) return;
+    setRotatingHybrieKey(true);
+    try {
+      const secret = await rotateLicenseKey(currentHybrieLicense.id);
+      setHybrieSecret(secret);
+      setHybrieLicenses((current) => {
+        const next = current.map((license) => (
+          license.id === secret.license.id ? secret.license : license
+        ));
+        return next.some((license) => license.id === secret.license.id)
+          ? next
+          : [secret.license, ...next];
+      });
+      addToast('Hybrie API key issued. Copy it now; it will not be shown again.', 'success');
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail || 'Failed to issue Hybrie API key';
+      addToast(String(detail), 'error');
+    } finally {
+      setRotatingHybrieKey(false);
+    }
+  }, [addToast, currentHybrieLicense]);
+
+  const handleCopyHybrieSecret = useCallback(
+    async (field: 'api_key' | 'jwt') => {
+      const value = field === 'api_key' ? hybrieSecret?.api_key : hybrieSecret?.jwt;
+      if (!value) {
+        addToast('No Hybrie credential to copy', 'warning');
+        return;
+      }
+      try {
+        await writeTextToClipboard(value);
+        addToast(field === 'api_key' ? 'Hybrie API key copied' : 'Hybrie runtime JWT copied', 'success');
+      } catch (error) {
+        console.error('Failed to copy Hybrie credential:', error);
+        addToast('Failed to copy Hybrie credential', 'error');
+      }
+    },
+    [addToast, hybrieSecret]
+  );
+
+  const handleStoreHybrieByok = useCallback(async () => {
+    if (!currentHybrieLicense) return;
+    if (currentHybrieLicense.inference_mode !== 'byo_keys') {
+      addToast('This Hybrie license is not configured for BYOK.', 'warning');
+      return;
+    }
+
+    const providerKeys: Partial<Record<AllowedProvider, string>> = {};
+    for (const provider of HYBRIE_PROVIDER_ORDER) {
+      const value = hybrieProviderKeys[provider].trim();
+      if (value) providerKeys[provider] = value;
+    }
+    if (Object.keys(providerKeys).length === 0) {
+      addToast('Add at least one provider key before saving.', 'warning');
+      return;
+    }
+
+    setSavingHybrieByok(true);
+    try {
+      await storeByokKeys(currentHybrieLicense.id, providerKeys);
+      setHybrieProviderKeys({ ...EMPTY_HYBRIE_PROVIDER_KEYS });
+      await fetchHybrieByokMetadata(currentHybrieLicense.id);
+      addToast('Provider keys stored for Hybrie orchestration', 'success');
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail || 'Failed to store provider keys';
+      addToast(String(detail), 'error');
+    } finally {
+      setSavingHybrieByok(false);
+    }
+  }, [addToast, currentHybrieLicense, fetchHybrieByokMetadata, hybrieProviderKeys]);
+
+  const handleDeleteHybrieByokProvider = useCallback(
+    async (provider: AllowedProvider) => {
+      if (!currentHybrieLicense) return;
+      const shouldRemove = await confirm({
+        title: 'Remove Provider Key',
+        message: `Remove the stored ${HYBRIE_PROVIDER_META[provider].label} key for this Hybrie license?`,
+        confirmText: 'Remove',
+        cancelText: 'Cancel',
+        destructive: true,
+      });
+      if (!shouldRemove) return;
+
+      setSavingHybrieByok(true);
+      try {
+        const metadata = await deleteByokProviderKey(currentHybrieLicense.id, provider);
+        setHybrieByokMetadata(metadata);
+        addToast(`${HYBRIE_PROVIDER_META[provider].label} key removed`, 'success');
+      } catch (error: any) {
+        const detail = error?.response?.data?.detail || 'Failed to remove provider key';
+        addToast(String(detail), 'error');
+      } finally {
+        setSavingHybrieByok(false);
+      }
+    },
+    [addToast, confirm, currentHybrieLicense]
+  );
 
   // Note: this must be defined before any hook dependency arrays reference it.
   const fetchMcpIntegrations = useCallback(async (): Promise<Record<McpProvider, McpConfig> | null> => {
@@ -1886,6 +2062,22 @@ export function BusinessProfileEditor({
     if (!profileId || isCreating) return;
     void fetchAiWorkspaceAccess();
   }, [fetchAiWorkspaceAccess, isCreating, profileId]);
+
+  useEffect(() => {
+    setHybrieSecret(null);
+    setHybrieByokMetadata(null);
+    setHybrieProviderKeys({ ...EMPTY_HYBRIE_PROVIDER_KEYS });
+    if (!profileId || isCreating) {
+      setHybrieLicenses([]);
+      return;
+    }
+    void fetchHybrieLicenses();
+  }, [fetchHybrieLicenses, isCreating, profileId]);
+
+  useEffect(() => {
+    if (activeTab !== 'api-keys' || !currentHybrieLicense) return;
+    void fetchHybrieByokMetadata(currentHybrieLicense.id);
+  }, [activeTab, currentHybrieLicense, fetchHybrieByokMetadata]);
 
   useEffect(() => {
     if (activeTab === 'team' && profileId && !isCreating) {
@@ -3233,14 +3425,14 @@ export function BusinessProfileEditor({
   const mcpProviderItems = useMemo(
     () =>
       [
-        { key: 'github_mcp' as const, label: 'GitHub', blurb: 'Repos and pull requests' },
-        { key: 'linear_mcp' as const, label: 'Linear', blurb: 'Issues and project workflow' },
-        { key: 'notion_mcp' as const, label: 'Notion', blurb: 'Docs and databases' },
         {
           key: 'google_workspace' as const,
           label: 'Google Workspace',
           blurb: 'Your Gmail, Calendar, Sheets, and Docs account for chat, scheduling, and artifact export',
         },
+        { key: 'github_mcp' as const, label: 'GitHub', blurb: 'Repos and pull requests' },
+        { key: 'linear_mcp' as const, label: 'Linear', blurb: 'Issues and project workflow' },
+        { key: 'notion_mcp' as const, label: 'Notion', blurb: 'Docs and databases' },
       ] as const,
     []
   );
@@ -4150,11 +4342,18 @@ export function BusinessProfileEditor({
     );
   };
 
+  const hybrieConfiguredProvidersByName = useMemo(
+    () => new Map((hybrieByokMetadata?.providers || []).map((provider) => [provider.provider, provider])),
+    [hybrieByokMetadata?.providers],
+  );
+  const hasHybrieProviderKeyDraft = HYBRIE_PROVIDER_ORDER.some((provider) => hybrieProviderKeys[provider].trim());
+
   const tabs = [
-    { id: 'general' as const, label: 'General', icon: Building2 },
-    { id: 'team' as const, label: 'Team', icon: Users, disabled: isCreating },
-    { id: 'integrations' as const, label: 'Integrations', icon: Link2, disabled: isCreating },
-    { id: 'workflows' as const, label: 'Workflows', icon: Settings2 },
+    { id: 'general' as const, label: 'General', icon: Building2, hidden: false },
+    { id: 'team' as const, label: 'Team', icon: Users, disabled: isCreating, hidden: false },
+    { id: 'integrations' as const, label: 'Integrations', icon: Link2, disabled: isCreating, hidden: false },
+    { id: 'api-keys' as const, label: 'API Keys', icon: KeyRound, disabled: isCreating, hidden: !currentHybrieLicense },
+    { id: 'workflows' as const, label: 'Workflows', icon: Settings2, hidden: false },
   ];
 
   return (
@@ -4206,7 +4405,7 @@ export function BusinessProfileEditor({
             <div className="flex min-w-max gap-0.5 sm:gap-2">
               {tabs.map(tab => {
                 const Icon = tab.icon;
-                if (tab.disabled) return null;
+                if (tab.disabled || tab.hidden) return null;
                 return (
                   <button
                     key={tab.id}
@@ -5543,6 +5742,206 @@ export function BusinessProfileEditor({
                   </div>
                 ) : null}
 
+              </motion.div>
+            )}
+
+            {activeTab === 'api-keys' && (
+              <motion.div
+                key="api-keys"
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 10 }}
+                className="space-y-5 pb-2"
+              >
+                {loadingHybrieLicenses ? (
+                  <div className="flex justify-center py-12">
+                    <div className="h-8 w-8 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+                  </div>
+                ) : !currentHybrieLicense ? (
+                  <div className="rounded-xl border border-dashed border-border bg-secondary/20 p-5">
+                    <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                      <KeyRound className="h-4 w-4" />
+                      Hybrie license required
+                    </h3>
+                    <p className="mt-2 text-sm text-muted-foreground">
+                      Hybrie API keys are available after Hybrie ops issues a license for this business.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                        <div>
+                          <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                            <ShieldCheck className="h-4 w-4 text-primary" />
+                            Hybrie orchestration key
+                          </h3>
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            This key lets the integrated product call Hybrie orchestration. Plaintext is shown only when issued or rotated.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleRotateHybrieKey()}
+                          disabled={rotatingHybrieKey}
+                          className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50 sm:w-auto"
+                        >
+                          <RefreshCw className={cn('h-4 w-4', rotatingHybrieKey && 'animate-spin')} />
+                          {rotatingHybrieKey ? 'Issuing...' : currentHybrieLicense.api_key_hash ? 'Rotate key' : 'Issue key'}
+                        </button>
+                      </div>
+
+                      <div className="mt-4 grid gap-3 sm:grid-cols-3">
+                        <div className="rounded-lg border border-border bg-card p-3">
+                          <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Status</p>
+                          <p className="mt-1 text-sm font-semibold capitalize text-foreground">{currentHybrieLicense.status}</p>
+                        </div>
+                        <div className="rounded-lg border border-border bg-card p-3">
+                          <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Mode</p>
+                          <p className="mt-1 text-sm font-semibold text-foreground">
+                            {currentHybrieLicense.inference_mode.replaceAll('_', ' ')}
+                          </p>
+                        </div>
+                        <div className="rounded-lg border border-border bg-card p-3">
+                          <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Tier</p>
+                          <p className="mt-1 text-sm font-semibold capitalize text-foreground">{currentHybrieLicense.tier}</p>
+                        </div>
+                      </div>
+
+                      {hybrieSecret ? (
+                        <div className="mt-4 rounded-xl border border-primary/30 bg-primary/5 p-3">
+                          <div className="mb-3 flex items-start gap-2 text-xs text-muted-foreground">
+                            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                            Store this credential in the integrated product secret store now. It is not persisted in the client UI.
+                          </div>
+                          <div className="space-y-3">
+                            <div>
+                              <label className="mb-1 block text-xs font-medium text-foreground">Hybrie API key</label>
+                              <div className="flex gap-2">
+                                <input
+                                  readOnly
+                                  value={hybrieSecret.api_key}
+                                  className="min-w-0 flex-1 rounded-lg border border-border bg-card px-3 py-2 font-mono text-xs text-foreground"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyHybrieSecret('api_key')}
+                                  className="inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs font-medium text-foreground hover:bg-secondary"
+                                >
+                                  <Copy className="h-3.5 w-3.5" />
+                                  Copy
+                                </button>
+                              </div>
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-xs font-medium text-foreground">Runtime JWT</label>
+                              <div className="flex gap-2">
+                                <input
+                                  readOnly
+                                  value={hybrieSecret.jwt}
+                                  className="min-w-0 flex-1 rounded-lg border border-border bg-card px-3 py-2 font-mono text-xs text-foreground"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyHybrieSecret('jwt')}
+                                  className="inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs font-medium text-foreground hover:bg-secondary"
+                                >
+                                  <Copy className="h-3.5 w-3.5" />
+                                  Copy
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                            <KeyRound className="h-4 w-4" />
+                            Provider key management
+                          </h3>
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            BYOK secrets are sent to Hybrie once, stored server-side, and returned here only as hints/fingerprints.
+                          </p>
+                        </div>
+                        {loadingHybrieByok ? (
+                          <RefreshCw className="h-4 w-4 animate-spin text-muted-foreground" />
+                        ) : null}
+                      </div>
+
+                      {currentHybrieLicense.inference_mode !== 'byo_keys' ? (
+                        <div className="mt-4 rounded-lg border border-border bg-card p-3 text-sm text-muted-foreground">
+                          This license uses {currentHybrieLicense.inference_mode.replaceAll('_', ' ')}. Provider keys are only collected for BYOK licenses.
+                        </div>
+                      ) : (
+                        <div className="mt-4 space-y-4">
+                          <div className="grid gap-3">
+                            {HYBRIE_PROVIDER_ORDER.map((provider) => {
+                              const meta = HYBRIE_PROVIDER_META[provider];
+                              const configured = hybrieConfiguredProvidersByName.get(provider);
+                              return (
+                                <div key={provider} className="rounded-xl border border-border bg-card p-3">
+                                  <div className="mb-2 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                                    <div>
+                                      <p className="text-sm font-medium text-foreground">{meta.label}</p>
+                                      {configured?.configured ? (
+                                        <p className="text-xs text-muted-foreground">
+                                          Stored {configured.key_hint ? `(${configured.key_hint})` : ''} fingerprint {configured.fingerprint || 'unavailable'}
+                                        </p>
+                                      ) : (
+                                        <p className="text-xs text-muted-foreground">No key stored for this provider.</p>
+                                      )}
+                                    </div>
+                                    {configured?.configured ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDeleteHybrieByokProvider(provider)}
+                                        disabled={savingHybrieByok}
+                                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-border bg-secondary/40 px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-red-100 hover:text-red-700 disabled:opacity-50 sm:w-auto"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                        Remove
+                                      </button>
+                                    ) : null}
+                                  </div>
+                                  <input
+                                    type="password"
+                                    autoComplete="off"
+                                    value={hybrieProviderKeys[provider]}
+                                    onChange={(event) => setHybrieProviderKeys((current) => ({
+                                      ...current,
+                                      [provider]: event.target.value,
+                                    }))}
+                                    placeholder={configured?.configured ? 'Paste replacement key...' : meta.placeholder}
+                                    className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary"
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                            <p className="text-xs text-muted-foreground">
+                              Hybrie meters usage against the license while provider spend remains attributable to this business.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => void handleStoreHybrieByok()}
+                              disabled={savingHybrieByok || !hasHybrieProviderKeyDraft}
+                              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50 sm:w-auto"
+                            >
+                              <ShieldCheck className="h-4 w-4" />
+                              {savingHybrieByok ? 'Saving...' : 'Save provider keys'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
               </motion.div>
             )}
 

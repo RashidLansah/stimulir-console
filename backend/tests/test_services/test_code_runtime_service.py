@@ -1184,7 +1184,7 @@ async def test_ensure_workspace_exists_calls_runtime_fs_endpoint(monkeypatch):
     assert calls == [
         {
             "url": "http://code-runtime:2468/v1/fs/mkdir",
-            "params": {"path": "/workspace/testbp"},
+                "params": {"path": "/workspace/testbp", "sessionId": "chat-local-repo-session"},
             "headers": {},
         }
     ]
@@ -1213,6 +1213,9 @@ async def test_clone_repo_for_session_calls_runtime_git_clone_endpoint(monkeypat
             "clonePath": "/workspace/testbp/smart-form",
             "accessToken": None,
             "sessionId": "chat-local-repo-session",
+            "ref": None,
+            "defaultBranch": None,
+            "includeGitMetadata": True,
         },
         expected_statuses={200},
         allow_empty=False,

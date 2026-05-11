@@ -52,7 +52,7 @@ resource "aws_iam_role_policy" "task_inline" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Effect = "Allow"
         Action = [
@@ -74,6 +74,30 @@ resource "aws_iam_role_policy" "task_inline" {
         ]
         Resource = "*"
       }
-    ]
+      ],
+      trimspace(var.agent_os_workspace_bucket_arn) != "" ? [
+        {
+          Effect = "Allow"
+          Action = [
+            "s3:ListBucket",
+          ]
+          Resource = [
+            var.agent_os_workspace_bucket_arn,
+          ]
+        },
+        {
+          Effect = "Allow"
+          Action = [
+            "s3:GetObject",
+            "s3:PutObject",
+            "s3:DeleteObject",
+            "s3:AbortMultipartUpload",
+          ]
+          Resource = [
+            "${var.agent_os_workspace_bucket_arn}/*",
+          ]
+        }
+      ] : []
+    )
   })
 }

@@ -7,6 +7,7 @@
  *   GET   /api/v1/choreo-orchestrate/plans/{plan_id}
  *   GET   /api/v1/choreo-orchestrate/plans/{plan_id}/events  (SSE)
  *   POST  /api/v1/choreo-orchestrate/plans/{plan_id}/andon
+ *   DELETE /api/v1/choreo-orchestrate/plans/{plan_id}
  */
 import apiClient from './client';
 import { normalizeApiBaseUrl } from './base-url';
@@ -99,6 +100,12 @@ export interface PublishPlanResponse {
   event_id: string | null;
 }
 
+export interface PurgePlanResponse {
+  plan_id: string;
+  purged: boolean;
+  stopped: boolean;
+}
+
 export type ChoreoStreamEvent =
   | { kind: 'handoff.written'; data: HandoffEventPayload }
   | { kind: 'failure.classified'; data: FailureEventPayload }
@@ -135,16 +142,21 @@ export interface PlanListItem {
 export interface PlanListResponse {
   plans: PlanListItem[];
   active_count: number;
+  total_count: number;
+  limit: number;
+  offset: number;
+  has_next: boolean;
 }
 
 const choreoApi = {
   async list(
     businessProfileId: string,
-    options?: { activeOnly?: boolean; limit?: number },
+    options?: { activeOnly?: boolean; limit?: number; offset?: number },
   ): Promise<PlanListResponse> {
     const params = new URLSearchParams({ business_profile_id: businessProfileId });
     if (options?.activeOnly) params.set('active_only', 'true');
     if (options?.limit) params.set('limit', String(options.limit));
+    if (options?.offset) params.set('offset', String(options.offset));
     const { data } = await apiClient.get<PlanListResponse>(
       `/api/v1/choreo-orchestrate/plans?${params.toString()}`,
     );
@@ -170,6 +182,13 @@ const choreoApi = {
     const { data } = await apiClient.post(
       `/api/v1/choreo-orchestrate/plans/${planId}/andon`,
       { andon },
+    );
+    return data;
+  },
+
+  async purge(planId: string): Promise<PurgePlanResponse> {
+    const { data } = await apiClient.delete<PurgePlanResponse>(
+      `/api/v1/choreo-orchestrate/plans/${planId}`,
     );
     return data;
   },

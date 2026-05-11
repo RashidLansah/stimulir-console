@@ -4,7 +4,10 @@
 spawning eligible tasks via the Spawner and persisting one Handoff per
 attempt. It is small on purpose: complexity that belongs in Choreo
 (cross-process replay, durable timers, server-side state) stays in
-Choreo. This loop only models the pattern Cursor's plugin describes:
+Choreo. On replay, callers may hydrate already-persisted handoffs so the
+loop continues from the durable checkpoint instead of respawning
+completed work. This loop only models the pattern Cursor's plugin
+describes:
 
   - tasks with deps satisfied get spawned
   - completed tasks unblock their dependents
@@ -20,7 +23,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Sequence
 
 from app.services.choreo_orchestrate.failure_classifier import (
     FailureSignal,
@@ -31,10 +34,12 @@ from app.services.choreo_orchestrate.plan import (
     Plan,
     Task,
     TaskRunStatus,
+    TaskType,
 )
 from app.services.choreo_orchestrate.spawner import Spawner, SpawnerError
 
 HandoffSink = Callable[[Handoff], Awaitable[None]]
+StopChecker = Callable[[], Awaitable[bool]]
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +117,18 @@ def _propagate_blockage(plan: Plan, states: dict[str, _TaskState]) -> None:
                     break
 
 
+def _block_pending_tasks(states: dict[str, _TaskState]) -> None:
+    """Terminally stop tasks that have not produced a handoff yet.
+
+    Used for a raised andon: completed/error tasks keep their evidence;
+    pending tasks become BLOCKED so restore/list views converge instead
+    of showing an eternal queued state.
+    """
+    for st in states.values():
+        if st.status in (TaskRunStatus.PENDING, TaskRunStatus.RUNNING):
+            st.status = TaskRunStatus.BLOCKED
+
+
 def _status_from_handoff(handoff: Handoff) -> TaskRunStatus:
     return {
         HandoffStatus.SUCCESS: TaskRunStatus.SUCCESS,
@@ -120,6 +137,82 @@ def _status_from_handoff(handoff: Handoff) -> TaskRunStatus:
         HandoffStatus.ERROR: TaskRunStatus.ERROR,
         HandoffStatus.FAILURE: TaskRunStatus.ERROR,
     }[handoff.status]
+
+
+def _task_with_verifier_context(
+    task: Task,
+    *,
+    all_handoffs: dict[str, list[Handoff]],
+) -> Task:
+    """Attach target worker handoffs to verifier tasks before spawning.
+
+    The immutable Plan says what to verify; the runner owns the current
+    handoff graph. Passing the target handoffs here lets LLM and
+    capability-backed verifiers inspect the actual worker artifact rather
+    than guessing from the scoped goal alone.
+    """
+    if task.type is not TaskType.VERIFIER or not task.verifies:
+        return task
+    verified_handoffs = all_handoffs.get(task.verifies) or []
+    if not verified_handoffs:
+        return task
+    verified_artifacts: list[dict[str, object]] = []
+    for handoff in verified_handoffs:
+        verified_artifacts.extend(
+            artifact
+            for artifact in handoff.artifacts
+            if isinstance(artifact, dict)
+        )
+    return task.model_copy(
+        update={
+            "args": {
+                **dict(task.args or {}),
+                "_choreo_verifies": task.verifies,
+                "_choreo_verified_handoffs": [
+                    handoff.model_dump(mode="json")
+                    for handoff in verified_handoffs
+                ],
+                "_choreo_verified_artifacts": verified_artifacts,
+            }
+        }
+    )
+
+
+def _hydrate_initial_handoffs(
+    *,
+    plan: Plan,
+    states: dict[str, _TaskState],
+    all_handoffs: dict[str, list[Handoff]],
+    initial_handoffs: Sequence[Handoff],
+) -> None:
+    """Replay persisted handoffs into runner state before new spawns.
+
+    Choreo may replay the enclosing `run-plan` step after a worker restart.
+    Persisted handoffs are the durable checkpoint: successful tasks should be
+    skipped, retryable failures should resume at the next attempt, and
+    downstream tasks should become eligible from the recovered state.
+    """
+    tasks_by_name = {task.name: task for task in plan.tasks}
+    for handoff in sorted(initial_handoffs, key=lambda h: (h.target, h.attempt)):
+        task = tasks_by_name.get(handoff.target)
+        st = states.get(handoff.target)
+        if task is None or st is None:
+            logger.warning(
+                "ignoring persisted handoff for unknown task=%s attempt=%d",
+                handoff.target,
+                handoff.attempt,
+            )
+            continue
+
+        st.handoffs.append(handoff)
+        all_handoffs[handoff.target].append(handoff)
+        st.attempts = max(st.attempts, handoff.attempt)
+
+        if handoff.is_retryable_failure and st.attempts < task.max_attempts:
+            st.status = TaskRunStatus.PENDING
+            continue
+
+        st.status = _status_from_handoff(handoff)
 
 
 def _synthetic_failure_handoff(
@@ -197,6 +290,8 @@ async def run_plan(
     spawner: Spawner,
     *,
     handoff_sink: HandoffSink | None = None,
+    initial_handoffs: Sequence[Handoff] | None = None,
+    should_stop: StopChecker | None = None,
 ) -> PlanResult:
     """Walk `plan` to quiescence using `spawner`. Returns full state.
 
@@ -205,6 +300,14 @@ async def run_plan(
     re-evaluating the graph. This matches Cursor's plugin step semantics
     (one wave at a time) and keeps the loop trivially understandable.
     Real Choreo functions get the same shape via repeated `step.run`.
+
+    `initial_handoffs` are previously persisted attempts for this plan.
+    They are used as durable checkpoints and are not sent back to
+    `handoff_sink`.
+
+    `should_stop` lets a durable owner raise an andon between waves. When
+    it returns true, no further workers are spawned and still-pending tasks
+    are marked BLOCKED.
 
     `handoff_sink` is an optional best-effort observer fired once per
     handoff received (success, partial, error, or synthetic failure).
@@ -217,8 +320,24 @@ async def run_plan(
     }
     all_handoffs: dict[str, list[Handoff]] = {t.name: [] for t in plan.tasks}
 
+    if initial_handoffs:
+        _hydrate_initial_handoffs(
+            plan=plan,
+            states=states,
+            all_handoffs=all_handoffs,
+            initial_handoffs=initial_handoffs,
+        )
+
     while True:
         _propagate_blockage(plan, states)
+        if should_stop is not None and await should_stop():
+            logger.info(
+                "choreo_orchestrate: stop requested for plan session=%s root=%s",
+                plan.session_id,
+                plan.root_slug,
+            )
+            _block_pending_tasks(states)
+            break
         eligible = _eligible(plan, states)
         if not eligible:
             break
@@ -229,7 +348,10 @@ async def run_plan(
 
         coros = [
             _run_one_task(
-                task=t,
+                task=_task_with_verifier_context(
+                    t,
+                    all_handoffs=all_handoffs,
+                ),
                 session_id=plan.session_id,
                 attempt=states[t.name].attempts,
                 spawner=spawner,

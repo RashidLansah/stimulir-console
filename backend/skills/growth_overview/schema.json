@@ -34,8 +34,6 @@
   "output_format": "tool_intents",
   "primary_capability": "run_growth_overview",
   "primary_capability_args": {},
-  "auto_dispatch_on_empty_tool_intent": true,
-  "auto_dispatch_requires_artifact": false,
   "requires_data": ["business_profile"],
   "inline": false
 }

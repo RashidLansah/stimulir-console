@@ -105,7 +105,37 @@ async def test_spawn_carries_artifacts_through_to_handoff():
             "summary": "ok",
             "artifact": {"id": "art-1", "type": "text/markdown"},
             "artifacts": [{"id": "art-2", "type": "image/png"}],
+            "artifactPayload": {
+                "identifier": "art-3",
+                "title": "Workbook",
+                "type": "application/vnd.stimulir.workbook+json",
+                "content": "{}",
+            },
             "cards": [
+                {
+                    "type": "worker_dispatch_progress",
+                    "payload": {
+                        "workerType": "Financial Model Workbook",
+                        "artifactPayload": {
+                            "identifier": "art-3",
+                            "title": "Workbook",
+                            "type": "application/vnd.stimulir.workbook+json",
+                            "content": "{}",
+                        },
+                    },
+                },
+                {
+                    "type": "worker_dispatch_progress",
+                    "payload": {
+                        "workerType": "Financial Model Workbook",
+                        "artifactPayload": {
+                            "identifier": "queued-art",
+                            "title": "Queued artifact",
+                            "type": "application/vnd.stimulir.workbook+json",
+                            "content": "",
+                        },
+                    },
+                },
                 {"type": "ext-app", "payload": {"appId": "review"}},
             ],
         }
@@ -114,7 +144,55 @@ async def test_spawn_carries_artifacts_through_to_handoff():
     handoff = await spawner.spawn(task=_task(), session_id="s1", attempt=1)
     assert {"id": "art-1", "type": "text/markdown"} in handoff.artifacts
     assert {"id": "art-2", "type": "image/png"} in handoff.artifacts
-    assert any(a.get("type") == "ext-app" for a in handoff.artifacts)
+    assert {
+        "identifier": "art-3",
+        "title": "Workbook",
+        "type": "application/vnd.stimulir.workbook+json",
+        "content": "{}",
+    } in handoff.artifacts
+    assert sum(1 for a in handoff.artifacts if a.get("identifier") == "art-3") == 1
+    assert not any(a.get("type") == "worker_dispatch_progress" for a in handoff.artifacts)
+    assert not any(a.get("identifier") == "queued-art" for a in handoff.artifacts)
+    assert not any(a.get("type") == "ext-app" for a in handoff.artifacts)
+
+
+@pytest.mark.asyncio
+async def test_spawn_carries_nested_growth_worker_evidence_for_choreo_waiter():
+    async def dispatcher(_key, _args):
+        return {
+            "success": True,
+            "data": {
+                "result": {
+                    "task_id": "11111111-1111-1111-1111-111111111111",
+                    "task_ids": ["11111111-1111-1111-1111-111111111111"],
+                    "skill_id": "growth.content_chain.v1",
+                    "topic": "Adaptive intelligence",
+                }
+            },
+            "cards": [
+                {
+                    "type": "worker_dispatch_progress",
+                    "payload": {
+                        "workerType": "Content Skill Graph",
+                        "taskId": "11111111-1111-1111-1111-111111111111",
+                    },
+                }
+            ],
+        }
+
+    spawner = CapabilitiesGatewaySpawner(dispatcher=dispatcher)
+    handoff = await spawner.spawn(
+        task=_task(capability="generate_growth_content_chain"),
+        session_id="s1",
+        attempt=1,
+    )
+
+    assert handoff.evidence["capability"] == "generate_growth_content_chain"
+    assert handoff.evidence["taskId"] == "11111111-1111-1111-1111-111111111111"
+    assert handoff.evidence["taskIds"] == ["11111111-1111-1111-1111-111111111111"]
+    assert handoff.evidence["skillId"] == "growth.content_chain.v1"
+    assert handoff.evidence["topic"] == "Adaptive intelligence"
+    assert handoff.evidence["cards"][0]["type"] == "worker_dispatch_progress"
 
 
 # --------------------------- failure paths ---------------------------

@@ -230,13 +230,20 @@ async def test_fake_spawner_maps_asyncio_timeout_to_spawner_error():
 # --------------------------- Runner: happy path ---------------------------
 
 
-def _ok_handoff(name: str, attempt: int, *, summary: str = "") -> Handoff:
+def _ok_handoff(
+    name: str,
+    attempt: int,
+    *,
+    summary: str = "",
+    artifacts: list[dict] | None = None,
+) -> Handoff:
     return Handoff(
         session_id="s1",
         target=name,
         attempt=attempt,
         status=HandoffStatus.SUCCESS,
         summary=summary or f"{name} ok",
+        artifacts=list(artifacts or []),
     )
 
 
@@ -258,6 +265,92 @@ async def test_runner_single_worker_happy_path():
     assert result.converged
     assert result.statuses["only"] is TaskRunStatus.SUCCESS
     assert spawner.spawn_log == [("only", 1)]
+
+
+@pytest.mark.asyncio
+async def test_runner_andon_stop_blocks_pending_without_spawning():
+    plan = Plan(
+        session_id="s1",
+        root_slug="x",
+        goal="g",
+        tasks=[
+            _make_task("build-workbook"),
+            _make_task(
+                "verify-workbook",
+                type=TaskType.VERIFIER,
+                verifies="build-workbook",
+            ),
+        ],
+    )
+
+    async def should_stop():
+        return True
+
+    spawner = FakeSpawner()
+    result = await run_plan(plan, spawner, should_stop=should_stop)
+
+    assert result.converged
+    assert result.all_succeeded is False
+    assert result.statuses == {
+        "build-workbook": TaskRunStatus.BLOCKED,
+        "verify-workbook": TaskRunStatus.BLOCKED,
+    }
+    assert spawner.spawn_log == []
+
+
+@pytest.mark.asyncio
+async def test_runner_hydrates_persisted_handoff_checkpoint_and_skips_completed_task():
+    async def build_should_not_run(task, attempt):
+        raise AssertionError("completed checkpointed task was respawned")
+
+    async def verify_handler(task, attempt):
+        assert task.args["_choreo_verifies"] == "build-workbook"
+        assert task.args["_choreo_verified_handoffs"][0]["target"] == "build-workbook"
+        assert task.args["_choreo_verified_artifacts"] == [{"id": "artifact-1"}]
+        return _ok_handoff(task.name, attempt)
+
+    plan = Plan(
+        session_id="s1",
+        root_slug="x",
+        goal="g",
+        tasks=[
+            _make_task("build-workbook"),
+            _make_task(
+                "verify-workbook",
+                type=TaskType.VERIFIER,
+                verifies="build-workbook",
+            ),
+        ],
+    )
+    initial_handoff = _ok_handoff(
+        "build-workbook",
+        1,
+        artifacts=[{"id": "artifact-1"}],
+    )
+    captured: list[Handoff] = []
+
+    async def sink(handoff):
+        captured.append(handoff)
+
+    spawner = FakeSpawner(
+        handlers={
+            "build-workbook": build_should_not_run,
+            "verify-workbook": verify_handler,
+        }
+    )
+    result = await run_plan(
+        plan,
+        spawner,
+        handoff_sink=sink,
+        initial_handoffs=[initial_handoff],
+    )
+
+    assert result.all_succeeded
+    assert result.statuses["build-workbook"] is TaskRunStatus.SUCCESS
+    assert result.statuses["verify-workbook"] is TaskRunStatus.SUCCESS
+    assert result.all_handoffs["build-workbook"] == [initial_handoff]
+    assert spawner.spawn_log == [("verify-workbook", 1)]
+    assert [h.target for h in captured] == ["verify-workbook"]
 
 
 @pytest.mark.asyncio

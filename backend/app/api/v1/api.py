@@ -11,6 +11,7 @@ from app.api.v1 import (
     capabilities,
     choreo_orchestrate as choreo_orchestrate_api,
     chat_attachments,
+    chat_runs,
     chat_sessions,
     contacts,
     context,
@@ -54,6 +55,7 @@ api_router = APIRouter()
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
 api_router.include_router(capabilities.router, prefix="/capabilities", tags=["capabilities"])
 api_router.include_router(chat_attachments.router, prefix="/chat-attachments", tags=["chat-attachments"])
+api_router.include_router(chat_runs.router, prefix="/chat-runs", tags=["chat-runs"])
 api_router.include_router(chat_sessions.router, prefix="/chat-sessions", tags=["chat-sessions"])
 api_router.include_router(contacts.router, prefix="/contacts", tags=["contacts"])
 api_router.include_router(sessions.router, prefix="/sessions", tags=["sessions"])

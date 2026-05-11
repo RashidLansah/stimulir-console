@@ -14,6 +14,7 @@ import {
   RefreshCw,
   AlertCircle,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Wrench,
   Paperclip,
@@ -24,7 +25,10 @@ import {
   Code,
   FileCode2,
   Database,
+  Pencil,
+  Send,
   Sparkles,
+  X,
 } from 'lucide-react';
 import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment } from '@/lib/types/agent-chat';
 import { ThinkingBlock } from './ThinkingBlock';
@@ -43,6 +47,7 @@ import { coalesceFinanceParsedArtifacts } from '@/lib/types/finance-artifacts';
 import { buildWidgetSrcDoc } from './InlineArtifactWidget';
 import type { RuntimeExtAppCard } from '@/lib/api/capabilities';
 import { normalizeMessageContentParts } from '@/lib/agent-chat/transcript-parts';
+import { isChoreoSupervisorToolName, useChoreoSupervisorStatus } from './choreo-supervisor-status';
 
 type SyntaxHighlighterModule = {
   SyntaxHighlighter: typeof import('react-syntax-highlighter/dist/esm/prism-light')['default'];
@@ -176,6 +181,9 @@ interface ChatMessageProps {
   onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
   onSendPrompt?: (prompt: string) => void;
   onExtAppCardsChange?: (cards: RuntimeExtAppCard[]) => void;
+  onEditMessage?: (messageId: string, content: string) => void | Promise<void>;
+  onRegenerateMessage?: (messageId: string) => void | Promise<void>;
+  onSelectMessageVersion?: (messageId: string) => void | Promise<void>;
 }
 
 export function ChatMessage({
@@ -192,10 +200,15 @@ export function ChatMessage({
   onOpenArtifact,
   onSendPrompt,
   onExtAppCardsChange,
+  onEditMessage,
+  onRegenerateMessage,
+  onSelectMessageVersion,
   extAppCards = [],
 }: ChatMessageProps) {
   const [copied, setCopied] = useState(false);
   const [isUserContentExpanded, setIsUserContentExpanded] = useState(false);
+  const [isEditing, setIsEditing] = useState(false);
+  const [draftContent, setDraftContent] = useState(() => message.content || '');
   const toolHasCards = (tool: ToolCall): boolean => {
     if (!tool.output || typeof tool.output !== 'object') return false;
     const out = tool.output as Record<string, any>;
@@ -241,7 +254,9 @@ export function ChatMessage({
   const [expandedTools, setExpandedTools] = useState<Set<string>>(() => {
     const initial = new Set<string>();
     for (const tool of message.toolCalls || []) {
-      if (toolHasCards(tool) || (extAppCards.length > 0)) initial.add(tool.id);
+      if (!isChoreoSupervisorToolName(tool.name) && (toolHasCards(tool) || (extAppCards.length > 0))) {
+        initial.add(tool.id);
+      }
     }
     return initial;
   });
@@ -349,6 +364,8 @@ export function ChatMessage({
 
   useEffect(() => {
     setIsUserContentExpanded(false);
+    setDraftContent(message.content || '');
+    setIsEditing(false);
   }, [message.id, rawContent]);
 
   const visibleReasoningDurationSeconds = useMemo(() => {
@@ -396,6 +413,13 @@ export function ChatMessage({
     activityLabel &&
     activityIcon &&
     !(shouldRenderThinkingBlock && activityLabel.toLowerCase().includes('reasoning'));
+  const shouldRenderLongRunningHandoffHint =
+    shouldRenderActivityRow &&
+    typeof activityElapsedSeconds === 'number' &&
+    activityElapsedSeconds >= 30 &&
+    extAppCards.length === 0 &&
+    !hasInterleavedToolCalls &&
+    inlineArtifacts.length === 0;
   const handleCopy = async () => {
     try {
       await writeTextToClipboard(message.content || '');
@@ -405,6 +429,27 @@ export function ChatMessage({
     } catch (error) {
       console.error('Failed to copy chat message:', error);
     }
+  };
+  const siblingIds = Array.isArray(message.siblingMessageIds) ? message.siblingMessageIds : [];
+  const versionCount = Number(message.versionCount || siblingIds.length || 0);
+  const selectedVersionIndex = Math.max(1, Number(message.selectedVersionIndex || message.versionIndex || 1));
+  const canShowVersionSwitcher = versionCount > 1 && siblingIds.length === versionCount && Boolean(onSelectMessageVersion);
+  const selectSiblingVersion = (direction: -1 | 1) => {
+    if (!canShowVersionSwitcher) return;
+    const currentIndex = Math.max(0, selectedVersionIndex - 1);
+    const nextIndex = Math.min(siblingIds.length - 1, Math.max(0, currentIndex + direction));
+    const targetId = siblingIds[nextIndex];
+    if (!targetId || targetId === message.id) return;
+    void onSelectMessageVersion?.(targetId);
+  };
+  const submitEdit = () => {
+    const next = draftContent.trim();
+    if (!next || next === String(message.content || '').trim()) {
+      setIsEditing(false);
+      return;
+    }
+    void onEditMessage?.(message.id, next);
+    setIsEditing(false);
   };
 
   const toggleToolExpanded = (toolId: string) => {
@@ -524,7 +569,48 @@ export function ChatMessage({
             )}
           >
             {/* Message content — interleaved text + inline HTML widgets */}
-            {normalizedContentParts.length > 0 ? (
+            {isUser && isEditing ? (
+              <div className="space-y-2 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-3 shadow-[var(--chat-shadow-sm)]">
+                <textarea
+                  value={draftContent}
+                  onChange={(event) => setDraftContent(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                      event.preventDefault();
+                      submitEdit();
+                    }
+                    if (event.key === 'Escape') {
+                      event.preventDefault();
+                      setIsEditing(false);
+                      setDraftContent(message.content || '');
+                    }
+                  }}
+                  className="min-h-28 w-full resize-y rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-sm leading-6 text-foreground outline-none focus:border-[hsl(var(--chat-accent,27_55%_63%))]"
+                  autoFocus
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsEditing(false);
+                      setDraftContent(message.content || '');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={submitEdit}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[hsl(var(--chat-accent,27_55%_63%))] px-2.5 py-1.5 text-xs font-semibold text-white hover:opacity-90"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    Send edit
+                  </button>
+                </div>
+              </div>
+            ) : normalizedContentParts.length > 0 ? (
             /* ── Interleaved content parts (DenchClaw-quality rendering) ─── */
             <ContentParts
               parts={normalizedContentParts}
@@ -601,14 +687,21 @@ export function ChatMessage({
 
           {/* Transient activity tracks live cursor/progress below response body */}
           {shouldRenderActivityRow && (
-            <div className="my-2 flex items-center gap-2.5 rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3.5 py-2.5 text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]">
-              {React.createElement(activityIcon, {
-                className: 'h-4 w-4 flex-shrink-0 animate-pulse text-[hsl(var(--chat-accent,27_55%_63%))]',
-              })}
-              <span className="text-[hsl(var(--chat-accent,27_55%_63%))]">{activityLabel}...</span>
-              {typeof activityElapsedSeconds === 'number' && (
-                <span className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">{activityElapsedSeconds}s</span>
-              )}
+            <div className="my-2 space-y-1.5">
+              <div className="flex items-center gap-2.5 rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3.5 py-2.5 text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]">
+                {React.createElement(activityIcon, {
+                  className: 'h-4 w-4 flex-shrink-0 animate-pulse text-[hsl(var(--chat-accent,27_55%_63%))]',
+                })}
+                <span className="text-[hsl(var(--chat-accent,27_55%_63%))]">{activityLabel}...</span>
+                {typeof activityElapsedSeconds === 'number' && (
+                  <span className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">{activityElapsedSeconds}s</span>
+                )}
+              </div>
+              {shouldRenderLongRunningHandoffHint ? (
+                <div className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3.5 py-2 text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">
+                  Still preparing the skill handoff. Once a background run is queued, it will continue under Live → Choreo even if this chat view is closed.
+                </div>
+              ) : null}
             </div>
           )}
 
@@ -648,11 +741,12 @@ export function ChatMessage({
             <div className="space-y-2 mt-3">
               {message.toolCalls.map((tool) => {
                 const cards = getToolCards(tool);
+                const autoExpandTool = !isChoreoSupervisorToolName(tool.name) && (toolHasCards(tool) || cards.length > 0);
                 return (
                   <ToolCallDisplay
                     key={tool.id}
                     tool={tool}
-                    expanded={expandedTools.has(tool.id) || toolHasCards(tool) || cards.length > 0}
+                    expanded={expandedTools.has(tool.id) || autoExpandTool}
                     onToggle={() => toggleToolExpanded(tool.id)}
                     inlineCards={cards.length > 0 ? cards : undefined}
                     activeSkillName={skillLabel}
@@ -683,6 +777,54 @@ export function ChatMessage({
                   </>
                 )}
               </button>
+              {isUser && onEditMessage && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftContent(message.content || '');
+                    setIsEditing(true);
+                  }}
+                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[hsl(var(--chat-muted,30_10%_55%))] transition-colors hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  Edit
+                </button>
+              )}
+              {isAssistant && onRegenerateMessage && (
+                <button
+                  type="button"
+                  onClick={() => void onRegenerateMessage(message.id)}
+                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[hsl(var(--chat-muted,30_10%_55%))] transition-colors hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Regenerate
+                </button>
+              )}
+              {canShowVersionSwitcher && (
+                <div className="ml-1 flex items-center gap-1 rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-1 py-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">
+                  <button
+                    type="button"
+                    onClick={() => selectSiblingVersion(-1)}
+                    disabled={selectedVersionIndex <= 1}
+                    className="rounded-md p-1 transition-colors hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-35"
+                    aria-label="Previous message version"
+                  >
+                    <ChevronLeft className="h-3 w-3" />
+                  </button>
+                  <span className="min-w-8 text-center tabular-nums">
+                    {selectedVersionIndex} / {versionCount}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => selectSiblingVersion(1)}
+                    disabled={selectedVersionIndex >= versionCount}
+                    className="rounded-md p-1 transition-colors hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-35"
+                    aria-label="Next message version"
+                  >
+                    <ChevronRight className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
               {isError && onRetry && (
                 <button
                   onClick={onRetry}
@@ -1056,10 +1198,25 @@ function ToolCallDisplay({
 }) {
   const hasInlineCards = Array.isArray(inlineCards) && inlineCards.length > 0;
   const isRunning = tool.status === 'running';
-  const isError = tool.status === 'error';
-  const isComplete = tool.status === 'completed';
   const runningLabel = String(activeSkillName || tool.name || 'Using tool').trim();
   const displayLabel = isRunning ? `${runningLabel}...` : tool.name;
+  const isChoreoSupervisor = isChoreoSupervisorToolName(tool.name);
+  const choreoSupervisorStatus = useChoreoSupervisorStatus(
+    isChoreoSupervisor ? inlineCards : undefined,
+    tool.status,
+  );
+  const effectiveStatus = isChoreoSupervisor ? choreoSupervisorStatus : tool.status;
+  const isEffectiveRunning = effectiveStatus === 'running';
+  const isError = effectiveStatus === 'error';
+  const isComplete = effectiveStatus === 'completed';
+  const statusLabel = isComplete ? 'Complete' : isError ? 'Error' : isEffectiveRunning ? 'Running' : 'Pending';
+  const statusDotClass = isComplete
+    ? 'bg-emerald-500'
+    : isError
+      ? 'bg-rose-500'
+      : isEffectiveRunning
+        ? 'bg-amber-500 animate-pulse'
+        : 'bg-muted-foreground/40';
 
   if (isRunning && !hasInlineCards) {
     return (
@@ -1091,6 +1248,12 @@ function ToolCallDisplay({
           isRunning && "animate-spin",
           isError ? "text-red-500" : isComplete ? "text-green-600" : "text-[hsl(var(--chat-muted,30_10%_55%))]"
         )} />
+        {isChoreoSupervisor ? (
+          <span className="flex items-center gap-1.5 text-xs text-[hsl(var(--chat-muted,30_10%_55%))]" aria-label={`Choreo status: ${statusLabel}`}>
+            <span className={cn('h-2 w-2 rounded-full', statusDotClass)} />
+            <span>{statusLabel}</span>
+          </span>
+        ) : null}
         <span className={cn(isRunning ? 'font-medium' : 'font-mono', 'text-sm flex-1')}>{displayLabel}</span>
         {isRunning && (
           <span className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">Running...</span>

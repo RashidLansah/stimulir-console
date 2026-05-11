@@ -214,6 +214,14 @@ export interface ChatMessage {
   skillName?: string;
   runtimeLane?: 'code-runtime' | 'direct' | 'sandbox' | string;
   runtimeLabel?: string;
+  parentMessageId?: string | null;
+  branchId?: string | null;
+  sourceMessageId?: string | null;
+  versionIndex?: number | null;
+  turnIndex?: number | null;
+  versionCount?: number | null;
+  selectedVersionIndex?: number | null;
+  siblingMessageIds?: string[] | null;
 
   /** Typed content chunks from the StreamChunker (prose/html_widget interleaving). */
   chunks?: MessageChunk[];
@@ -461,7 +469,7 @@ export interface UseAgentChatOptions {
 }
 
 // Import Auto mode types from API
-import type { AutoModeActionProposal, BrowserVncUrlResponse } from '../api/agent-chat';
+import type { AutoModeActionProposal, BrowserVncUrlResponse, ChatRun } from '../api/agent-chat';
 import type { RuntimeExtAppCard } from '../api/capabilities';
 
 export interface UseAgentChatReturn {
@@ -474,6 +482,7 @@ export interface UseAgentChatReturn {
   error: string | null;
   pendingActions: ActionProposal[]; // Proposed actions awaiting confirmation
   extAppCards: RuntimeExtAppCard[];
+  queuedChatRuns: ChatRun[];
 
   // Auto mode state
   autoModeAction: AutoModeActionProposal | null;
@@ -506,6 +515,9 @@ export interface UseAgentChatReturn {
   clearMessages: () => void;
   retryLastMessage: () => Promise<void>;
   cancelStreaming: () => void;
+  editQueuedChatRun: (runId: string, nextPrompt: string) => Promise<void>;
+  deleteQueuedChatRun: (runId: string) => Promise<void>;
+  advanceQueuedChatRun: (runId: string) => Promise<void>;
 
   // Action execution
   executeAction: (action: ActionProposal) => Promise<{ success: boolean; message?: string; error?: string }>;
@@ -522,6 +534,9 @@ export interface UseAgentChatReturn {
     type: string;
     content: string;
   }) => Promise<ChatMessage | null>;
+  editMessageAndBranch: (messageId: string, content: string) => Promise<void>;
+  regenerateMessageBranch: (messageId: string) => Promise<void>;
+  selectMessageVersion: (messageId: string) => Promise<void>;
 
   // Auto mode actions
   executeAutoModeAction: (action: AutoModeActionProposal, autoExecuted?: boolean) => Promise<{ success: boolean; message?: string; error?: string }>;

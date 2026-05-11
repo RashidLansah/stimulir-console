@@ -31,6 +31,14 @@ done
 APP_ROLE=${APP_ROLE:-all}
 echo "[backend] APP_ROLE=$APP_ROLE"
 
+if [ "${AGENT_OS_RUNTIME_ENABLED:-true}" != "false" ] \
+    && { [ "$APP_ROLE" = "api" ] || [ "$APP_ROLE" = "all" ]; } \
+    && [ -d /app/agent-os-runtime ] \
+    && [ ! -d /app/agent-os-runtime/node_modules ]; then
+    echo "[backend] installing embedded Agent OS runtime dependencies..."
+    npm --prefix /app/agent-os-runtime ci
+fi
+
 if [ "$APP_ROLE" != "api" ] && [ "$APP_ROLE" != "all" ]; then
     echo "[backend] starting role runner..."
     exec python -m app.role_runner

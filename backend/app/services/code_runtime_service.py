@@ -59,7 +59,7 @@ FILE_ACTIONS = {
     "search_files",
 }
 
-UNSUPPORTED_MESSAGE = "File operations are disabled for Code Runtime sessions in this release."
+UNSUPPORTED_MESSAGE = "File operations are disabled for Agent OS runtime sessions in this release."
 
 
 class CodeRuntimeUnavailableError(RuntimeError):
@@ -226,7 +226,7 @@ class CodeRuntimeService:
                         existing.add(str(item.get("serverId")))
 
             if server_id not in existing:
-                await self._acp_initialize(server_id, agent="opencode")
+                await self._acp_initialize(server_id, agent=getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "pi"))
                 await self._acp_call(
                     server_id,
                     {
@@ -318,7 +318,7 @@ class CodeRuntimeService:
         falls back to ACP protocol otherwise.
         """
         use_rest = getattr(settings, "CODE_RUNTIME_USE_REST_API", False)
-        effective_agent = (agent or "").strip() or getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "opencode")
+        effective_agent = (agent or "").strip() or getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "pi")
         sid = (server_id or "").strip()
         if not sid:
             raise ValueError("server_id is required")
@@ -366,14 +366,25 @@ class CodeRuntimeService:
     ) -> Dict[str, Any]:
         use_rest = getattr(settings, "CODE_RUNTIME_USE_REST_API", False)
         if use_rest:
+            effective_agent = getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "pi")
             result = await self._create_upstream_session(
                 server_id,
-                agent="opencode",
+                agent=effective_agent,
                 cwd=cwd,
             )
             # Return compatible shape for existing callers
-            return {"serverId": server_id, "sessionId": result.get("sessionId", server_id), "result": result.get("result", {})}
-        return await self.create_acp_session(server_id=server_id, cwd=cwd, agent="opencode", mcp_servers=mcp_servers)
+            return {
+                "serverId": server_id,
+                "sessionId": result.get("sessionId", server_id),
+                "agent": effective_agent,
+                "result": result.get("result", {}),
+            }
+        return await self.create_acp_session(
+            server_id=server_id,
+            cwd=cwd,
+            agent=getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "pi"),
+            mcp_servers=mcp_servers,
+        )
 
     # =====================================================================
     # REST API methods (code-runtime /v1/sessions — replaces ACP protocol)
@@ -400,7 +411,7 @@ class CodeRuntimeService:
         if not sid:
             raise ValueError("session_id is required")
 
-        effective_agent = (agent or "").strip() or getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "opencode")
+        effective_agent = (agent or "").strip() or getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "pi")
         body: Dict[str, Any] = {"agent": effective_agent}
         if agent_mode:
             body["agentMode"] = agent_mode
@@ -955,7 +966,7 @@ class CodeRuntimeService:
             availability_state = "offline"
         else:
             availability_state = "degraded"
-        error_message = None if upstream.healthy else (upstream.reason or "Code Runtime unavailable")
+        error_message = None if upstream.healthy else (upstream.reason or "Agent OS runtime unavailable")
         error_code = None if upstream.healthy else (upstream.error_code or "UPSTREAM_UNAVAILABLE")
         last_checked_at = upstream.checked_at or self._health_checked_at
 
@@ -977,7 +988,7 @@ class CodeRuntimeService:
             "lastCheckedAt": _iso(last_checked_at),
             "requiredConfig": required_config,
             "defaults": {
-                "agent": getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "opencode"),
+                "agent": getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "pi"),
                 "agentMode": getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT_MODE", "build"),
                 "permissionMode": getattr(settings, "CODE_RUNTIME_DEFAULT_PERMISSION_MODE", "bypass"),
                 "model": getattr(
@@ -1042,7 +1053,11 @@ class CodeRuntimeService:
         # ACP: use internal session id as stable server_id.
         acp = await self.create_acp_opencode_session(server_id=session_id, cwd=workspace)
         sandbox_session_id = self._encode_acp_key(server_id=acp["serverId"], session_id=acp["sessionId"])
-        upstream = {"agent": "opencode", "model": default_model, "providerID": "hybrie-token-factory"}
+        upstream = {
+            "agent": getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "pi"),
+            "model": default_model,
+            "providerID": "agent-os",
+        }
         return DevSessionState(
             id=session_id,
             user_id=user_id,
@@ -1060,7 +1075,7 @@ class CodeRuntimeService:
                 "executionTarget": execution_target,
                 "permissionProfile": permission_profile,
                 "clientPlatform": client_platform,
-                "agent": str((upstream or {}).get("agent") or getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "opencode")),
+                "agent": str((upstream or {}).get("agent") or getattr(settings, "CODE_RUNTIME_DEFAULT_AGENT", "pi")),
                 "model": str((upstream or {}).get("model") or default_model),
                 "providerID": str((upstream or {}).get("providerID") or ""),
                 "permissionMode": permission_mode,
@@ -1398,7 +1413,7 @@ class CodeRuntimeService:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 response = await client.post(
                     f"{base_url}/v1/fs/mkdir",
-                    params={"path": workspace_path},
+                    params={"path": workspace_path, "sessionId": sandbox_session_id},
                     headers=headers,
                 )
             if response.status_code not in {200, 201, 204}:
@@ -1414,14 +1429,16 @@ class CodeRuntimeService:
         name: str,
         clone_path: str,
         access_token: str | None = None,
+        ref: str | None = None,
+        default_branch: str | None = None,
         timeout_seconds: int = 60,
     ) -> Dict[str, Any]:
         """
         Clone or fast-forward pull the GitHub repo into the code runtime workspace and import it
         into the session filesystem.
 
-        This must fail closed: continuing after a clone/import failure leaves Agent OS S3 file
-        tools with an empty workspace while native git commands still appear healthy.
+        This must fail closed: continuing after a clone/import failure leaves Agent OS workspace
+        file tools with an empty workspace while native git commands still appear healthy.
         """
         clone_url = f"https://github.com/{owner}/{name}.git"
         result = await self._request_json(
@@ -1432,18 +1449,21 @@ class CodeRuntimeService:
                 "clonePath": clone_path,
                 "accessToken": access_token,
                 "sessionId": sandbox_session_id,
+                "ref": ref,
+                "defaultBranch": default_branch,
+                "includeGitMetadata": True,
             },
             expected_statuses={200},
             allow_empty=False,
             timeout_seconds=float(timeout_seconds),
         )
         if not isinstance(result, dict) or not result:
-            raise ValueError("Code Runtime clone returned no workspace metadata")
+            raise ValueError("Agent OS runtime clone returned no workspace metadata")
         if result.get("ok") is False:
-            raise ValueError("Code Runtime clone reported failure")
+            raise ValueError("Agent OS runtime clone reported failure")
         expected_keys = {"clonePath", "repoPath", "importedToWorkspaceFs", "importedFileCount"}
         if not expected_keys.intersection(result):
-            raise ValueError("Code Runtime clone returned incomplete workspace metadata")
+            raise ValueError("Agent OS runtime clone returned incomplete workspace metadata")
         return result
 
     def _hydrate_action_result(self, action: DevActionState) -> None:
@@ -1540,7 +1560,7 @@ class CodeRuntimeService:
         health = await self._check_upstream_health(force=False)
         if not health.healthy:
             raise CodeRuntimeUnavailableError(
-                health.reason or "Code Runtime unavailable",
+                health.reason or "Agent OS runtime unavailable",
                 error_code=health.error_code or "UPSTREAM_UNAVAILABLE",
                 retryable=health.retryable,
                 availability_state=health.availability_state,
@@ -1608,7 +1628,7 @@ class CodeRuntimeService:
                     checked_at=now,
                 )
             logger.warning(
-                "Code Runtime health check failed (code=%s retryable=%s): %s",
+                "Agent OS runtime health check failed (code=%s retryable=%s): %s",
                 health.error_code,
                 health.retryable,
                 health.reason,
@@ -1657,7 +1677,12 @@ class CodeRuntimeService:
             )
         except ValueError as exc:
             detail = str(exc)
-            if detail.startswith("Code Runtime returned 404:") or detail.startswith("Code Runtime returned 501:"):
+            if (
+                detail.startswith("Agent OS runtime returned 404:")
+                or detail.startswith("Agent OS runtime returned 501:")
+                or detail.startswith("Code Runtime returned 404:")
+                or detail.startswith("Code Runtime returned 501:")
+            ):
                 logger.info("code-runtime /v1/agents unavailable; returning empty agent list")
                 return []
             raise
@@ -1690,13 +1715,13 @@ class CodeRuntimeService:
                 )
         except httpx.RequestError as exc:
             raise self._unavailable_error(
-                message="Code Runtime request failed",
+                message="Agent OS runtime request failed",
                 raw_detail=str(exc),
             ) from exc
 
         if response.status_code not in expected_statuses:
             detail = response.text.strip() or f"HTTP {response.status_code}"
-            message = f"Code Runtime returned {response.status_code}"
+            message = f"Agent OS runtime returned {response.status_code}"
             if response.status_code >= 500:
                 raise self._unavailable_error(
                     message=message,
@@ -2437,7 +2462,7 @@ class CodeRuntimeService:
                                                 # silently returning an empty turn).
                                                 if isinstance(env2.get("error"), dict):
                                                     err = env2.get("error") or {}
-                                                    msg = str(err.get("message") or "Code Runtime prompt failed")
+                                                    msg = str(err.get("message") or "Agent OS prompt failed")
                                                     yield {"type": "error", "data": {"message": msg, "raw": err}}
                                                     raise StopAsyncIteration
 
@@ -2482,12 +2507,12 @@ class CodeRuntimeService:
 
         except httpx.ReadTimeout as exc:
             raise self._unavailable_error(
-                message="Code Runtime ACP stream timed out waiting for events",
+                message="Agent OS runtime stream timed out waiting for events",
                 raw_detail=str(exc),
             ) from exc
         except httpx.RequestError as exc:
             raise self._unavailable_error(
-                message="Code Runtime ACP stream request failed",
+                message="Agent OS runtime stream request failed",
                 raw_detail=str(exc),
             ) from exc
 

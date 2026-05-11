@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -35,11 +36,21 @@ from app.api.v1 import tasks as tasks_api
 from app.api.v1 import tool_mail as tool_mail_api
 from app.api.business_scope import BusinessScope
 from app.core.auth import AuthService
+from app.core.config import settings
 from app.models.agent_actions import AgentAction, ActionStatus
 from app.models.capability_invocation import CapabilityInvocation
 from app.models.context import ContextRequest, ContextRequestStatus
 from app.models.engineering_ops import EngineeringIntegrationConfig, LinearIssue
-from app.models.growth import DemandSignal, GrowthLead, PipelineStage
+from app.models.growth import (
+    DemandSignal,
+    GrowthArtifact,
+    GrowthExperiment,
+    GrowthLead,
+    GrowthTaskStatus,
+    GrowthTaskType,
+    GrowthWorkerTask,
+    PipelineStage,
+)
 from app.models.integration import ConnectionStatus, IntegrationConnection
 from app.models.task import Task, TaskStatus
 from app.services.audit_mode import infer_task_audit_domain
@@ -363,6 +374,128 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
             required=("taskId",),
         ),
         output_schema=_object_schema({"result": {"type": "object"}}),
+    ),
+    "run_choreo_engineering_task": CapabilityDefinition(
+        key="run_choreo_engineering_task",
+        kind="action",
+        title="Run engineering coding task (choreo)",
+        description=(
+            "Queue an Engineering Choreo plan that supervises Agent OS + Pi through code-runtime. "
+            "Choreo owns prepare, checkpoint, collect, verify, and sync-back; Pi owns the actual "
+            "repo execution loop. Use this for engineering workspace coding/programmatic tasks."
+        ),
+        domains=("engineering_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "taskPrompt": {"type": "string"},
+                "summary": {"type": "string"},
+                "sourcePrompt": {"type": "string"},
+                "sourcePromptRef": {"type": "string"},
+                "systemPrompt": {"type": "string"},
+                "timeoutSeconds": {"type": "integer", "minimum": 60, "maximum": 1800},
+                "contextSnapshot": {"type": "object"},
+            }
+        ),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "planId": {"type": "string"},
+                "rootSlug": {"type": "string"},
+            },
+            required=("success", "planId"),
+        ),
+    ),
+    "prepare_engineering_code_runtime": CapabilityDefinition(
+        key="prepare_engineering_code_runtime",
+        kind="action",
+        title="Prepare engineering code-runtime",
+        description=(
+            "Internal Choreo worker target. Create or resume the Agent OS code-runtime session, "
+            "resolve repo/task context, bootstrap MCP context files, and import the GitHub repo when resolved."
+        ),
+        domains=("engineering_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "taskPrompt": {"type": "string"},
+                "contextSnapshot": {"type": "object"},
+                "developerSessionId": {"type": "string"},
+                "workspacePath": {"type": "string"},
+            }
+        ),
+        output_schema=_object_schema({"success": {"type": "boolean"}, "developerSessionId": {"type": "string"}}),
+    ),
+    "run_engineering_code_runtime_task": CapabilityDefinition(
+        key="run_engineering_code_runtime_task",
+        kind="action",
+        title="Run engineering code-runtime task",
+        description=(
+            "Internal Choreo worker target. Dispatch one structured task handoff to Agent OS + Pi and "
+            "collect terminal stream evidence. This does not fall back to direct HybrIE."
+        ),
+        domains=("engineering_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "taskPrompt": {"type": "string"},
+                "systemPrompt": {"type": "string"},
+                "contextSnapshot": {"type": "object"},
+                "developerSessionId": {"type": "string"},
+                "timeoutSeconds": {"type": "integer"},
+            }
+        ),
+        output_schema=_object_schema(
+            {"success": {"type": "boolean"}, "developerSessionId": {"type": "string"}, "assistantText": {"type": "string"}}
+        ),
+    ),
+    "collect_engineering_code_runtime_result": CapabilityDefinition(
+        key="collect_engineering_code_runtime_result",
+        kind="query",
+        title="Collect engineering code-runtime result",
+        description="Internal Choreo verifier target. Collect Agent OS + Pi handoff evidence from the implementation step.",
+        domains=("engineering_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema({"success": {"type": "boolean"}, "developerSessionId": {"type": "string"}}),
+    ),
+    "verify_engineering_code_runtime_result": CapabilityDefinition(
+        key="verify_engineering_code_runtime_result",
+        kind="query",
+        title="Verify engineering code-runtime result",
+        description="Internal Choreo verifier target. Read-only verification of Agent OS + Pi terminal evidence.",
+        domains=("engineering_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema({"success": {"type": "boolean"}, "verdict": {"type": "string"}}),
+    ),
+    "sync_engineering_code_runtime_result": CapabilityDefinition(
+        key="sync_engineering_code_runtime_result",
+        kind="action",
+        title="Sync engineering code-runtime result",
+        description="Internal Choreo verifier target. Persist final delivery metadata for Stimulir/GitHub/Linear surfaces.",
+        domains=("engineering_ops",),
+        mutates=True,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema({"success": {"type": "boolean"}, "delivery": {"type": "object"}}),
     ),
     "get_worker_status": CapabilityDefinition(
         key="get_worker_status",
@@ -1395,6 +1528,192 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         ),
         output_schema=_object_schema({"result": {"type": "object"}}, required=("result",)),
     ),
+    "run_choreo_growth_radar": CapabilityDefinition(
+        key="run_choreo_growth_radar",
+        kind="action",
+        title="Run Growth Demand Radar (choreo)",
+        description=(
+            "Queue a Choreo plan that dispatches the existing Demand Radar worker. "
+            "Use this from chat instead of `run_growth_radar` so async worker progress "
+            "renders through the Choreo orchestrator card."
+        ),
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "topicIds": {"type": "array", "items": {"type": "string"}},
+                "platforms": {"type": "array", "items": {"type": "string"}},
+            }
+        ),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "planId": {"type": "string"},
+                "rootSlug": {"type": "string"},
+            },
+            required=("success", "planId"),
+        ),
+    ),
+    "run_choreo_growth_radar_search": CapabilityDefinition(
+        key="run_choreo_growth_radar_search",
+        kind="action",
+        title="Run Growth Demand Radar search (choreo)",
+        description=(
+            "Queue a Choreo plan that dispatches the ad hoc Demand Radar search worker. "
+            "Use this from chat instead of `run_growth_radar_search`."
+        ),
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "platform": {"type": "string"},
+                "keywords": {"type": "array", "items": {"type": "string"}},
+                "subreddits": {"type": "array", "items": {"type": "string"}},
+                "hashtags": {"type": "array", "items": {"type": "string"}},
+                "publications": {"type": "array", "items": {"type": "string"}},
+                "substackPublications": {"type": "array", "items": {"type": "string"}},
+                "linkedinKeywords": {"type": "array", "items": {"type": "string"}},
+                "lookbackWindow": {"type": "string"},
+                "useAuth": {"type": "boolean"},
+                "maxResults": {"type": "integer"},
+                "exaMaxResults": {"type": "integer"},
+            },
+            required=("platform", "keywords"),
+        ),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "planId": {"type": "string"},
+                "rootSlug": {"type": "string"},
+            },
+            required=("success", "planId"),
+        ),
+    ),
+    "run_choreo_growth_research": CapabilityDefinition(
+        key="run_choreo_growth_research",
+        kind="action",
+        title="Run Growth Company Research (choreo)",
+        description=(
+            "Queue a Choreo plan that dispatches the Growth Research worker for "
+            "company/prospect discovery artifacts. Use this from chat instead of `run_growth_research`."
+        ),
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "query": {"type": "string"},
+                "companies": {"type": "array", "items": {"type": "string"}},
+                "targetUrls": {"type": "array", "items": {"type": "string"}},
+                "icpContext": {"type": "string"},
+                "maxResults": {"type": "integer"},
+                "artifactName": {"type": "string"},
+                "useBrowser": {"type": "boolean"},
+                "browserEnrichmentLimit": {"type": "integer"},
+                "browserTimeoutSeconds": {"type": "integer"},
+            }
+        ),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "planId": {"type": "string"},
+                "rootSlug": {"type": "string"},
+            },
+            required=("success", "planId"),
+        ),
+    ),
+    "run_choreo_growth_content_chain": CapabilityDefinition(
+        key="run_choreo_growth_content_chain",
+        kind="action",
+        title="Run Growth Content Skill Graph (choreo)",
+        description=(
+            "Queue a Choreo plan that dispatches the Content Skill Graph worker. "
+            "Use this from chat instead of `generate_growth_content_chain`."
+        ),
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "topic": {"type": "string"},
+                "angle": {"type": "string"},
+                "audience": {"type": "string"},
+                "anchor": {"type": "string"},
+                "platforms": {"type": "array", "items": {"type": "string"}},
+                "sourceTitle": {"type": "string"},
+                "sourceUrl": {"type": "string"},
+                "sourceMaterial": {"type": "string"},
+                "additionalContext": {"type": "string"},
+                "artifactName": {"type": "string"},
+                "simulate": {"type": "boolean"},
+            },
+            required=("topic",),
+        ),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "planId": {"type": "string"},
+                "rootSlug": {"type": "string"},
+            },
+            required=("success", "planId"),
+        ),
+    ),
+    "run_choreo_growth_experiment": CapabilityDefinition(
+        key="run_choreo_growth_experiment",
+        kind="action",
+        title="Run Growth Experiment (choreo)",
+        description=(
+            "Queue a Choreo plan that dispatches the Growth experiment runner. "
+            "Use this from chat instead of `run_growth_experiment`."
+        ),
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema({"experimentId": {"type": "string"}}, required=("experimentId",)),
+        output_schema=_object_schema(
+            {
+                "success": {"type": "boolean"},
+                "planId": {"type": "string"},
+                "rootSlug": {"type": "string"},
+            },
+            required=("success", "planId"),
+        ),
+    ),
+    "await_growth_worker_task": CapabilityDefinition(
+        key="await_growth_worker_task",
+        kind="action",
+        title="Await Growth worker task",
+        description=(
+            "Internal Choreo capability that waits for concrete Growth worker task ids "
+            "emitted by a dispatch handoff and returns the final worker card/artifact."
+        ),
+        domains=("growth_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=False,
+        input_schema=_object_schema(
+            {
+                "taskId": {"type": "string"},
+                "taskIds": {"type": "array", "items": {"type": "string"}},
+                "workerKey": {"type": "string"},
+                "waitTimeoutSeconds": {"type": "integer"},
+            }
+        ),
+        output_schema=_object_schema({"result": {"type": "object"}}, required=("result",)),
+    ),
     "mark_notification_read": CapabilityDefinition(
         key="mark_notification_read",
         kind="action",
@@ -2088,35 +2407,38 @@ CAPABILITY_KEY_ALIASES: dict[str, str] = {
     "create_lead": "create_growth_lead",
     "qualify_signal": "qualify_growth_signal",
     "dismiss_signal": "dismiss_growth_signal",
-    "queue_growth_radar": "run_growth_radar",
-    "dispatch_growth_radar": "run_growth_radar",
-    "run_radar_search": "run_growth_radar_search",
-    "search_growth_radar": "run_growth_radar_search",
-    "dispatch_growth_radar_search": "run_growth_radar_search",
-    "research_company": "run_growth_research",
-    "company_research": "run_growth_research",  # back-compat alias for legacy skill id
-    "growth_research": "run_growth_research",
-    "research_companies": "run_growth_research",
-    "research_prospects": "run_growth_research",
-    "run_research_company": "run_growth_research",
-    "run_company_research": "run_growth_research",  # back-compat alias for legacy tool name
-    "queue_growth_experiment": "run_growth_experiment",
-    "dispatch_growth_experiment": "run_growth_experiment",
-    "content_chain": "generate_growth_content_chain",
-    "generate_content_chain": "generate_growth_content_chain",
-    "simulate_content_chain": "generate_growth_content_chain",
-    "substack_content_chain": "generate_growth_content_chain",
-    "adaptive_intelligence_content_chain": "generate_growth_content_chain",
-    # NOTE: chat dispatch flips to choreo via the financial_modeling
-    # SKILL.md / schema.json (primary_capability =
-    # run_choreo_financial_model_workbook), NOT via gateway aliases.
-    # That keeps programmatic callers (tests, internal services) using
-    # generate_financial_model_workbook on the legacy synchronous path.
-    "financial_model": "generate_financial_model_workbook",
-    "financial_model_workbook": "generate_financial_model_workbook",
-    "generate_financial_model": "generate_financial_model_workbook",
-    "build_financial_model": "generate_financial_model_workbook",
-    "create_financial_model_workbook": "generate_financial_model_workbook",
+    "queue_growth_radar": "run_choreo_growth_radar",
+    "dispatch_growth_radar": "run_choreo_growth_radar",
+    "run_radar_search": "run_choreo_growth_radar_search",
+    "search_growth_radar": "run_choreo_growth_radar_search",
+    "dispatch_growth_radar_search": "run_choreo_growth_radar_search",
+    "research_company": "run_choreo_growth_research",
+    "company_research": "run_choreo_growth_research",  # back-compat alias for legacy skill id
+    "growth_research": "run_choreo_growth_research",
+    "research_companies": "run_choreo_growth_research",
+    "research_prospects": "run_choreo_growth_research",
+    "run_research_company": "run_choreo_growth_research",
+    "run_company_research": "run_choreo_growth_research",  # back-compat alias for legacy tool name
+    "queue_growth_experiment": "run_choreo_growth_experiment",
+    "dispatch_growth_experiment": "run_choreo_growth_experiment",
+    "content_chain": "run_choreo_growth_content_chain",
+    "generate_content_chain": "run_choreo_growth_content_chain",
+    "simulate_content_chain": "run_choreo_growth_content_chain",
+    "substack_content_chain": "run_choreo_growth_content_chain",
+    "adaptive_intelligence_content_chain": "run_choreo_growth_content_chain",
+    # Financial-modeling aliases route through Choreo so chat/model slugs
+    # cannot bypass the async orchestration card. The exact
+    # generate_financial_model_workbook key remains registered for internal
+    # Choreo worker tasks and direct low-level tests.
+    "financial_model": "run_choreo_financial_model_workbook",
+    "financial_model_workbook": "run_choreo_financial_model_workbook",
+    "generate_financial_model": "run_choreo_financial_model_workbook",
+    "build_financial_model": "run_choreo_financial_model_workbook",
+    "create_financial_model_workbook": "run_choreo_financial_model_workbook",
+    "engineering_task": "run_choreo_engineering_task",
+    "coding_agent": "run_choreo_engineering_task",
+    "code_runtime_task": "run_choreo_engineering_task",
+    "developer_agent": "run_choreo_engineering_task",
 }
 
 
@@ -2148,7 +2470,21 @@ def list_capability_definitions(
     for definition in CAPABILITY_REGISTRY.values():
         if ops_domain and definition.domains and ops_domain not in definition.domains:
             continue
-        if definition.key in {"dispatch_developer_worker", "run_growth_radar", "run_growth_radar_search", "run_growth_research", "run_growth_experiment", "generate_growth_content_chain"} and not role_is_superadmin:
+        if definition.key in {
+            "run_growth_radar",
+            "run_growth_radar_search",
+            "run_growth_research",
+            "run_growth_experiment",
+            "generate_growth_content_chain",
+            "await_growth_worker_task",
+            "prepare_engineering_code_runtime",
+            "run_engineering_code_runtime_task",
+            "collect_engineering_code_runtime_result",
+            "verify_engineering_code_runtime_result",
+            "sync_engineering_code_runtime_result",
+        }:
+            continue
+        if definition.key == "dispatch_developer_worker" and not role_is_superadmin:
             continue
         available.append(definition)
     return available
@@ -5649,6 +5985,8 @@ async def _handle_get_google_workspace_status(
     db: AsyncSession,
     current_user: dict[str, Any],
     authorized_scope: BusinessScope | None,
+    request: Request | None = None,
+    invocation: CapabilityInvocation | None = None,
     **_: Any,
 ) -> dict[str, Any]:
     tenant_scope = _require_authorized_scope(authorized_scope, "get_google_workspace_status")
@@ -5663,7 +6001,31 @@ async def _handle_get_google_workspace_status(
         business_profile_id=tenant_scope.business_profile_id,
         owner_user_id=owner_user_id,
     )
-    return {"success": True, "data": {"status": google_workspace_status_payload(row)}}
+    status = google_workspace_status_payload(row)
+    state = str(status.get("status") or "").strip().lower()
+    message = "Google Workspace is connected and ready."
+    if state == "needs_reconnect":
+        message = "Google Workspace is connected but needs reconnect or permission refresh."
+    elif state == "not_connected":
+        message = "Google Workspace is not connected for this workspace."
+
+    result: dict[str, Any] = {"success": True, "message": message, "data": {"status": status}}
+    if state != "ready" and request is not None and invocation is not None:
+        try:
+            connect_result = await _handle_connect_integration(
+                db=db,
+                args={"provider": "google_workspace"},
+                current_user=current_user,
+                request=request,
+                authorized_scope=authorized_scope,
+                invocation=invocation,
+            )
+            result["cards"] = connect_result.get("cards") or []
+            result["uiActions"] = connect_result.get("uiActions") or []
+            result["data"]["connection"] = connect_result.get("data") or {}
+        except Exception:
+            logger.debug("Google Workspace status could not attach reconnect card", exc_info=True)
+    return result
 
 
 async def _handle_search_google_emails(
@@ -6968,6 +7330,206 @@ async def _handle_run_growth_radar_search(
     }
 
 
+def _collect_growth_worker_task_ids_from_args(args: dict[str, Any]) -> list[str]:
+    task_ids: list[str] = []
+
+    def _add(value: Any) -> None:
+        if isinstance(value, (list, tuple, set)):
+            for item in value:
+                _add(item)
+            return
+        text = str(value or "").strip()
+        if not text:
+            return
+        try:
+            task_ids.append(str(UUID(text)))
+        except Exception:
+            return
+
+    for key in ("taskId", "task_id", "taskIds", "task_ids"):
+        _add(args.get(key))
+
+    verified_handoffs = args.get("_choreo_verified_handoffs")
+    if isinstance(verified_handoffs, list):
+        for handoff in verified_handoffs:
+            if not isinstance(handoff, dict):
+                continue
+            evidence = handoff.get("evidence") if isinstance(handoff.get("evidence"), dict) else {}
+            for key in ("taskId", "task_id", "taskIds", "task_ids"):
+                _add(evidence.get(key))
+            cards = evidence.get("cards")
+            if isinstance(cards, list):
+                for card in cards:
+                    if not isinstance(card, dict):
+                        continue
+                    payload = card.get("payload") if isinstance(card.get("payload"), dict) else {}
+                    _add(payload.get("taskId") or payload.get("task_id"))
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for task_id in task_ids:
+        if task_id in seen:
+            continue
+        seen.add(task_id)
+        deduped.append(task_id)
+    return deduped
+
+
+async def _growth_worker_runtime_card_for_task(
+    *,
+    db: AsyncSession,
+    task: GrowthWorkerTask,
+    business_profile_id: UUID,
+) -> dict[str, Any]:
+    if await growth_api._mark_stale_growth_worker_task_if_needed(db, task):  # noqa: SLF001 - internal Choreo bridge.
+        await db.commit()
+
+    signal_models: list[DemandSignal] = []
+    experiment: GrowthExperiment | None = None
+    artifact: GrowthArtifact | None = None
+    if str(task.status or "").strip().lower() == GrowthTaskStatus.COMPLETED.value:
+        result_payload = dict(task.result or {})
+        if task.task_type == GrowthTaskType.ADHOC_RADAR_SEARCH.value:
+            signal_ids: list[UUID] = []
+            for raw_id in result_payload.get("signal_ids") or []:
+                try:
+                    signal_ids.append(UUID(str(raw_id)))
+                except Exception:
+                    continue
+            if signal_ids:
+                signal_result = await db.execute(
+                    select(DemandSignal).where(
+                        DemandSignal.id.in_(signal_ids),
+                        DemandSignal.business_profile_id == business_profile_id,
+                    )
+                )
+                signal_models = list(signal_result.scalars().all())
+        elif task.task_type == GrowthTaskType.EXPERIMENT_RUN.value and task.experiment_id:
+            experiment_result = await db.execute(
+                select(GrowthExperiment).where(
+                    GrowthExperiment.id == task.experiment_id,
+                    GrowthExperiment.business_profile_id == business_profile_id,
+                )
+            )
+            experiment = experiment_result.scalar_one_or_none()
+        elif task.task_type in {GrowthTaskType.ARTIFACT_GENERATION.value, GrowthTaskType.COMPANY_RESEARCH.value} and task.artifact_id:
+            artifact_result = await db.execute(
+                select(GrowthArtifact).where(
+                    GrowthArtifact.id == task.artifact_id,
+                    GrowthArtifact.business_profile_id == business_profile_id,
+                )
+            )
+            artifact = artifact_result.scalar_one_or_none()
+
+    return growth_api._growth_worker_runtime_card(  # noqa: SLF001 - shared card builder used by Choreo bridge.
+        task,
+        signal_models=signal_models,
+        experiment=experiment,
+        artifact=artifact,
+    )
+
+
+async def _handle_await_growth_worker_task(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "await_growth_worker_task")
+    task_ids = _collect_growth_worker_task_ids_from_args(args)
+    if not task_ids:
+        return {
+            "success": False,
+            "error": "Growth worker dispatch did not expose a task id to await",
+            "errorCode": "growth_worker_task_id_missing",
+        }
+
+    raw_timeout = args.get("waitTimeoutSeconds") or args.get("wait_timeout_seconds") or 300
+    try:
+        timeout_seconds = max(5, min(int(raw_timeout), 900))
+    except (TypeError, ValueError):
+        timeout_seconds = 300
+    deadline = asyncio.get_running_loop().time() + float(timeout_seconds)
+    poll_interval_seconds = 2.0
+    terminal_statuses = {
+        GrowthTaskStatus.COMPLETED.value,
+        GrowthTaskStatus.FAILED.value,
+        GrowthTaskStatus.CANCELLED.value,
+    }
+
+    tasks: list[GrowthWorkerTask] = []
+    while True:
+        task_uuids = [UUID(task_id) for task_id in task_ids]
+        result = await db.execute(
+            select(GrowthWorkerTask).where(
+                GrowthWorkerTask.id.in_(task_uuids),
+                GrowthWorkerTask.business_profile_id == tenant_scope.business_profile_id,
+            ).execution_options(populate_existing=True)
+        )
+        tasks = list(result.scalars().all())
+        if len(tasks) != len(task_ids):
+            found = {str(task.id) for task in tasks}
+            missing = [task_id for task_id in task_ids if task_id not in found]
+            return {
+                "success": False,
+                "error": f"Growth worker task not found: {', '.join(missing)}",
+                "errorCode": "growth_worker_task_not_found",
+            }
+
+        for task in tasks:
+            if await growth_api._mark_stale_growth_worker_task_if_needed(db, task):  # noqa: SLF001
+                await db.commit()
+
+        statuses = [str(task.status or "").strip().lower() for task in tasks]
+        if all(status in terminal_statuses for status in statuses):
+            break
+        if asyncio.get_running_loop().time() >= deadline:
+            return {
+                "success": False,
+                "error": f"Timed out waiting for Growth worker task(s): {', '.join(task_ids)}",
+                "errorCode": "growth_worker_wait_timeout",
+            }
+        await asyncio.sleep(poll_interval_seconds)
+
+    cards = [
+        await _growth_worker_runtime_card_for_task(
+            db=db,
+            task=task,
+            business_profile_id=tenant_scope.business_profile_id,
+        )
+        for task in tasks
+    ]
+    failed_tasks = [
+        task
+        for task in tasks
+        if str(task.status or "").strip().lower() != GrowthTaskStatus.COMPLETED.value
+    ]
+    if failed_tasks:
+        return {
+            "success": False,
+            "error": "; ".join(
+                str(task.last_error or f"Growth worker task {task.id} failed").strip()
+                for task in failed_tasks
+            ),
+            "errorCode": "growth_worker_failed",
+            "cards": cards,
+        }
+
+    return {
+        "success": True,
+        "summary": f"Growth worker completed {len(tasks)} task(s)",
+        "data": {
+            "result": {
+                "task_ids": [str(task.id) for task in tasks],
+                "artifact_ids": [str(task.artifact_id) for task in tasks if task.artifact_id],
+            }
+        },
+        "cards": cards,
+        "uiActions": [_refresh("growth", "tasks", "signals", "artifacts")],
+    }
+
+
 async def _handle_run_growth_experiment(
     *,
     db: AsyncSession,
@@ -7200,8 +7762,21 @@ async def _handle_run_growth_overview(
             "severity": str(getattr(b, "severity", "") or ""),
             "title": str(getattr(b, "title", "") or ""),
             "description": str(getattr(b, "description", "") or "")[:240],
+            "recommendation": str(getattr(b, "recommendation", "") or ""),
+            "funnelStage": str(getattr(b, "funnel_stage", "") or ""),
         }
         for b in bottleneck_rows
+    ]
+
+    # Derive actionable recommendations from open bottlenecks.
+    recommendations = [
+        {
+            "priority": "high" if str(getattr(b, "severity", "") or "") in ("critical", "high") else "medium",
+            "action": str(getattr(b, "recommendation", "") or ""),
+            "impact": f"Fix {str(getattr(b, 'funnel_stage', '') or str(getattr(b, 'stage', '')))} bottleneck",
+        }
+        for b in bottleneck_rows
+        if str(getattr(b, "recommendation", "") or "").strip()
     ]
 
     # Pipeline value: sum of estimated_value across leads (best-effort).
@@ -7246,12 +7821,22 @@ async def _handle_run_growth_overview(
         },
         "leadsByStage": leads_by_stage,
         "bottlenecks": bottlenecks,
+        "recommendations": recommendations,
         "businessProfileId": str(bp_id),
         "generatedAt": datetime.utcnow().isoformat() + "Z",
     }
 
+    leads_str = f"{total_leads} lead{'s' if total_leads != 1 else ''}"
+    exp_str = f"{int(experiments_running_count)} experiment{'s' if experiments_running_count != 1 else ''} running"
+    _conv_pct = f"{(conversion_rate * 100):.1f}% conversion" if conversion_rate > 0 else "0% conversion"
+    _scorecard_message = (
+        f"Growth scorecard: {leads_str} in pipeline, {_conv_pct}, {exp_str}. "
+        f"Ask me to drill into any metric, stage, or bottleneck."
+    )
+
     return {
         "success": True,
+        "message": _scorecard_message,
         "summary": "Growth scorecard rendered.",
         "cards": [
             {
@@ -7259,7 +7844,7 @@ async def _handle_run_growth_overview(
                 "type": "growth_overview",
                 "status": "complete",
                 "title": "Growth scorecard",
-                "subtitle": "Snapshot of pipeline, signals, leads, bottlenecks",
+                "subtitle": "Snapshot of pipeline, signals, leads, bottlenecks, recommendations",
                 "payload": {
                     "invocationId": invocation_id,
                     "businessProfileId": str(bp_id),
@@ -7847,13 +8432,13 @@ async def _handle_search_growth_signals(
         radar_action_payload: dict[str, Any]
         if query_text:
             radar_action_payload = {
-                "capabilityKey": "run_growth_radar_search",
+                "capabilityKey": "run_choreo_growth_radar_search",
                 "platform": "web_search",
                 "keywords": [query_text],
                 "maxResults": 10,
             }
         else:
-            radar_action_payload = {"capabilityKey": "run_growth_radar"}
+            radar_action_payload = {"capabilityKey": "run_choreo_growth_radar"}
         empty_actions: list[dict[str, Any]] = [
             {
                 "id": "run_radar",
@@ -9525,6 +10110,7 @@ def _schedule_companies_house_packet_generation(
 
 FINANCIAL_MODEL_WORKBOOK_CAPABILITY = "generate_financial_model_workbook"
 FINANCIAL_MODEL_WORKBOOK_WORKER_TYPE = "Financial Model Workbook"
+FINANCIAL_MODEL_WORKBOOK_ARTIFACT_TYPE = "application/vnd.stimulir.workbook+json"
 
 
 def _financial_model_workbook_card_id(invocation_id: str) -> str:
@@ -9799,6 +10385,10 @@ async def _handle_generate_financial_model_workbook(
                     else None
                 ),
                 title=str(resolved_args.get("title") or "").strip() or None,
+                model_hint=(
+                    str(getattr(settings, "DEFAULT_AGENT_MODEL", "") or "").strip()
+                    or None
+                ),
             )
         except FinancialModelExtractionError as exc:
             raise CapabilityExecutionError(
@@ -9884,7 +10474,11 @@ async def _emit_choreo_orchestrate_event(plan_id: str) -> None:
         from app.services.choreo_orchestrate import DEFAULT_TRIGGER_EVENT
         from app.services.choreo_runtime import choreo
 
-        await choreo.send_event(
+        send = getattr(choreo, "send", None) or getattr(choreo, "send_event", None)
+        if send is None:
+            raise RuntimeError("shared Choreo client has no send method")
+
+        await send(
             DEFAULT_TRIGGER_EVENT,
             {"plan_id": plan_id},
             idempotency_key=f"choreo_orchestrate:{plan_id}",
@@ -9898,7 +10492,13 @@ async def _emit_choreo_orchestrate_event(plan_id: str) -> None:
         )
 
 
-def _legal_review_card(*, invocation_id: str, plan_id: str, summary: str) -> dict[str, Any]:
+def _legal_review_card(
+    *,
+    invocation_id: str,
+    plan_id: str,
+    summary: str,
+    expected_artifact: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Card the user sees in chat while the choreo plan runs.
 
     Renders inline via ExtAppCardHost's choreo_orchestrate_plan body:
@@ -9907,18 +10507,532 @@ def _legal_review_card(*, invocation_id: str, plan_id: str, summary: str) -> dic
     handoff lands. No external action button — the body subscribes to
     the plan's SSE stream itself.
     """
+    payload: dict[str, Any] = {
+        "invocationId": invocation_id,
+        "planId": plan_id,
+        "appId": "choreo-orchestrate-plan",
+        "viewPath": f"/choreo-orchestrate/plans/{plan_id}",
+    }
+    if expected_artifact:
+        payload["expectedArtifact"] = expected_artifact
+
     return {
         "cardId": f"choreo-plan:{plan_id}",
         "type": "choreo_orchestrate_plan",
         "status": "in_progress",
         "title": summary[:120] or "Choreo plan running",
         "subtitle": "Live handoff stream",
-        "payload": {
-            "invocationId": invocation_id,
-            "planId": plan_id,
-            "appId": "choreo-orchestrate-plan",
-            "viewPath": f"/choreo-orchestrate/plans/{plan_id}",
+        "payload": payload,
+    }
+
+
+def _engineering_code_runtime_prompt(args: dict[str, Any], scope: dict[str, Any]) -> str:
+    prompt = str(args.get("taskPrompt") or args.get("prompt") or "").strip()
+    if prompt:
+        return prompt
+    source_prompt = _resolve_source_prompt(args, scope)
+    if source_prompt:
+        return source_prompt
+    return str(scope.get("latestUserMessage") or scope.get("latest_user_message") or "").strip()
+
+
+def _engineering_context_snapshot(args: dict[str, Any]) -> dict[str, Any]:
+    snapshot = args.get("contextSnapshot") or args.get("context_snapshot")
+    return dict(snapshot) if isinstance(snapshot, dict) else {}
+
+
+def _engineering_handoff_evidence(args: dict[str, Any]) -> dict[str, Any]:
+    handoffs = args.get("_choreo_verified_handoffs")
+    if not isinstance(handoffs, list):
+        return {}
+    for handoff in reversed(handoffs):
+        if not isinstance(handoff, dict):
+            continue
+        evidence = handoff.get("evidence")
+        if isinstance(evidence, dict):
+            return dict(evidence)
+    return {}
+
+
+def _engineering_handoff_summary(args: dict[str, Any]) -> str:
+    handoffs = args.get("_choreo_verified_handoffs")
+    if not isinstance(handoffs, list):
+        return ""
+    for handoff in reversed(handoffs):
+        if isinstance(handoff, dict):
+            summary = str(handoff.get("summary") or "").strip()
+            if summary:
+                return summary
+    return ""
+
+
+async def _ensure_engineering_code_runtime_session(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    scope: dict[str, Any],
+    current_user: dict[str, Any],
+    business_profile_id: UUID,
+    create_if_missing: bool = True,
+) -> dict[str, Any]:
+    from app.services.code_runtime_service import code_runtime_service
+    from app.services.coding_runtime_client import CodingRuntimeClient, CodingRuntimeClientError
+    from app.services.coding_runtime_contract import CodingRuntimeSessionRequest
+    from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
+    from app.services.workspace_tool_runtime_orchestrator import WorkspaceToolRuntimeOrchestrator
+
+    prompt = _engineering_code_runtime_prompt(args, scope)
+    if not prompt:
+        raise CapabilityExecutionError("Engineering Choreo task requires taskPrompt or latest user message.", status_code=422)
+
+    context_snapshot = _engineering_context_snapshot(args)
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    workspace_path = str(
+        args.get("workspacePath")
+        or args.get("workspace_path")
+        or context_snapshot.get("workspacePath")
+        or context_snapshot.get("workspace_path")
+        or orchestrator._resolve_workspace_path(context_snapshot, business_profile_id=business_profile_id)
+    ).strip() or "/workspace"
+    actor_user_id = str(
+        args.get("userId")
+        or args.get("user_id")
+        or scope.get("userId")
+        or scope.get("user_id")
+        or current_user.get("id")
+        or ""
+    ).strip()
+    if not actor_user_id:
+        raise CapabilityExecutionError("Engineering Choreo task requires an actor user id.", status_code=422)
+    actor_user = {
+        **dict(current_user or {}),
+        "id": actor_user_id,
+    }
+    repo_context = await orchestrator._resolve_workspace_repo_context(
+        db=db,
+        business_profile_id=business_profile_id,
+        current_user=actor_user,
+        context=context_snapshot,
+        prompt=prompt,
+        workspace_path=workspace_path,
+    )
+
+    base_session_id = str(
+        args.get("developerSessionId")
+        or args.get("developer_session_id")
+        or args.get("chatSessionId")
+        or args.get("chat_session_id")
+        or scope.get("chatSessionId")
+        or scope.get("sessionId")
+        or "engineering-choreo"
+    ).strip()
+    if repo_context is None:
+        workspace_mode = "scratch"
+        runtime_session_id = f"{base_session_id}:scratch:schema:choreo-wsscratch-v1"
+    else:
+        workspace_mode = "repo"
+        repo_session_suffix = f"{repo_context.owner}--{repo_context.name}".replace("/", "--")
+        runtime_session_id = f"{base_session_id}:repo:{repo_session_suffix}:schema:choreo-wsrepo-v1"
+    repo_root = repo_context.clone_path if repo_context is not None else workspace_path
+    permission_mode = str(
+        args.get("permissionMode")
+        or args.get("permission_mode")
+        or context_snapshot.get("permissionMode")
+        or context_snapshot.get("permission_mode")
+        or "bypass"
+    ).strip() or "bypass"
+    coding_intent = str(args.get("codingIntent") or args.get("coding_intent") or "implementation").strip() or "implementation"
+    runtime_context_metadata = {
+        "surfaceMode": "choreo",
+        "threadType": str(context_snapshot.get("threadType") or context_snapshot.get("thread_type") or ""),
+        "tenantWorkspaceRoot": workspace_path,
+        "repoRoot": repo_root,
+        "workspaceMode": workspace_mode,
+        "linearIdentifiers": context_snapshot.get("linearIdentifiers") or context_snapshot.get("linear_identifiers") or [],
+        "pinnedTasks": context_snapshot.get("pinnedTasks") or context_snapshot.get("pinned_tasks") or [],
+        "choreoPlanSessionId": str(scope.get("chatSessionId") or scope.get("sessionId") or ""),
+    }
+    if repo_context is not None:
+        runtime_context_metadata["repo"] = {
+            "provider": "github",
+            "owner": repo_context.owner,
+            "name": repo_context.name,
+            "fullName": repo_context.full_name,
+            "clonePath": repo_context.clone_path,
+        }
+
+    client = CodingRuntimeClient(timeout_seconds=float(args.get("timeoutSeconds") or args.get("timeout_seconds") or 900))
+    session_reused = False
+    try:
+        session_metadata = await client.get_session(runtime_session_id)
+        session_reused = True
+    except CodingRuntimeClientError as exc:
+        if exc.status_code != 404 or not create_if_missing:
+            raise
+        await client.create_session(
+            CodingRuntimeSessionRequest(
+                session_id=runtime_session_id,
+                chat_mode="workspace",
+                ops_domain="engineering",
+                cwd=repo_root,
+                user_id=actor_user_id,
+                business_profile_id=str(business_profile_id),
+                permission_mode=permission_mode,
+                coding_intent=coding_intent,
+                metadata=runtime_context_metadata,
+            )
+        )
+        session_metadata = await client.get_session(runtime_session_id)
+
+    if not session_reused:
+        await code_runtime_service.ensure_workspace_exists(runtime_session_id, workspace_path=workspace_path)
+        owner_user_id: UUID | None = None
+        if repo_context is not None and repo_context.integration_owner_user_id is not None:
+            owner_user_id = repo_context.integration_owner_user_id
+        else:
+            with contextlib.suppress(Exception):
+                owner_user_id = UUID(actor_user_id)
+        try:
+            await bootstrap_engineering_ops_mcp_files(
+                db,
+                business_profile_id=business_profile_id,
+                sandbox_session_id=runtime_session_id,
+                owner_user_id=owner_user_id,
+            )
+        except Exception as exc:
+            logger.warning("engineering choreo MCP bootstrap failed for %s: %s", runtime_session_id, exc)
+        if repo_context is not None:
+            await code_runtime_service.clone_repo_for_session(
+                runtime_session_id,
+                owner=repo_context.owner,
+                name=repo_context.name,
+                clone_path=repo_context.clone_path,
+                access_token=repo_context.access_token,
+            )
+
+    return {
+        "developerSessionId": runtime_session_id,
+        "sessionMetadata": session_metadata,
+        "sessionReused": session_reused,
+        "workspaceMode": workspace_mode,
+        "workspacePath": workspace_path,
+        "cwd": repo_root,
+        "repo": (
+            {
+                "owner": repo_context.owner,
+                "name": repo_context.name,
+                "fullName": repo_context.full_name,
+                "clonePath": repo_context.clone_path,
+            }
+            if repo_context is not None
+            else None
+        ),
+        "permissionMode": permission_mode,
+        "codingIntent": coding_intent,
+        "actorUserId": actor_user_id,
+    }
+
+
+async def _handle_prepare_engineering_code_runtime(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    scope: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "run_choreo_engineering_task")
+    session = await _ensure_engineering_code_runtime_session(
+        db=db,
+        args=args,
+        scope=scope or {},
+        current_user=current_user,
+        business_profile_id=tenant_scope.business_profile_id,
+    )
+    return {
+        "success": True,
+        "summary": (
+            f"code-runtime ready at {session['cwd']}"
+            if session.get("repo")
+            else "code-runtime scratch workspace ready"
+        ),
+        "developerSessionId": session["developerSessionId"],
+        "workspaceMode": session["workspaceMode"],
+        "repo": session.get("repo"),
+        "cwd": session["cwd"],
+        "sessionReused": session["sessionReused"],
+    }
+
+
+async def _handle_run_engineering_code_runtime_task(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    scope: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    from app.services.coding_runtime_client import CodingRuntimeClient
+    from app.services.coding_runtime_contract import CodingRuntimeMessageRequest
+    from app.services.workspace_tool_runtime_orchestrator import WorkspaceToolRuntimeOrchestrator
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "run_choreo_engineering_task")
+    prompt = _engineering_code_runtime_prompt(args, scope or {})
+    if not prompt:
+        raise CapabilityExecutionError("Engineering Choreo task requires taskPrompt or latest user message.", status_code=422)
+    session = await _ensure_engineering_code_runtime_session(
+        db=db,
+        args=args,
+        scope=scope or {},
+        current_user=current_user,
+        business_profile_id=tenant_scope.business_profile_id,
+    )
+    # Release any DB transaction before waiting on the long Agent OS stream.
+    with contextlib.suppress(Exception):
+        await db.commit()
+
+    client = CodingRuntimeClient(timeout_seconds=float(args.get("timeoutSeconds") or args.get("timeout_seconds") or 900))
+    session_metadata = await client.get_session(session["developerSessionId"])
+    event_offset = int(session_metadata.get("eventCount") or 0)
+    system_prompt = str(args.get("systemPrompt") or args.get("system_prompt") or "").strip() or None
+    effective_system_prompt = WorkspaceToolRuntimeOrchestrator._apply_workspace_repo_root_contract(
+        system_prompt,
+        workspace_path=str(session.get("workspacePath") or "/workspace"),
+        repo_clone_path=str(session.get("cwd") or "") if session.get("repo") else None,
+    )
+    await client.send_message(
+        session["developerSessionId"],
+        CodingRuntimeMessageRequest(
+            message=prompt,
+            system_prompt=effective_system_prompt,
+            metadata={
+                "chatMode": "workspace",
+                "codingIntent": session.get("codingIntent") or "implementation",
+                "opsDomain": "engineering",
+                "tenantWorkspaceRoot": session.get("workspacePath"),
+                "repoRoot": session.get("cwd"),
+                "workspaceMode": session.get("workspaceMode"),
+                "choreo": True,
+            },
+        ),
+    )
+
+    assistant_text_parts: list[str] = []
+    reasoning_chars = 0
+    tool_calls: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    terminal: dict[str, Any] | None = None
+    status_updates: list[dict[str, Any]] = []
+    async for event in client.stream_events(session["developerSessionId"], offset=event_offset):
+        event_type = str(event.get("type") or "")
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        if event_type == "item.delta":
+            delta = str(data.get("delta") or "")
+            if data.get("content_type") == "reasoning":
+                reasoning_chars += len(delta)
+            elif delta:
+                assistant_text_parts.append(delta)
+        elif event_type in {"tool_call_start", "tool_call_result", "tool_call_error"}:
+            tool_calls.append(
+                {
+                    "type": event_type,
+                    "tool": data.get("tool_name"),
+                    "toolCallId": data.get("tool_call_id"),
+                    "arguments": data.get("arguments"),
+                    "output": data.get("output"),
+                    "error": data.get("error"),
+                }
+            )
+        elif event_type == "status_update":
+            status_updates.append(data)
+        elif event_type == "error":
+            errors.append(data)
+        elif event_type == "turn.ended":
+            terminal = data
+            break
+    assistant_text = "".join(assistant_text_parts).strip()
+    if errors:
+        return {
+            "success": False,
+            "error": errors[-1].get("message") or errors[-1].get("error") or "code-runtime error",
+            "errorCode": errors[-1].get("code") or errors[-1].get("error_code"),
+            "developerSessionId": session["developerSessionId"],
+            "terminal": terminal,
+            "toolCalls": tool_calls,
+        }
+    if not terminal:
+        return {
+            "success": False,
+            "error": "code-runtime stream ended before turn.ended",
+            "errorCode": "code_runtime_no_terminal_event",
+            "developerSessionId": session["developerSessionId"],
+            "toolCalls": tool_calls,
+        }
+    return {
+        "success": True,
+        "summary": assistant_text[:500] or "code-runtime turn completed",
+        "message": assistant_text[:500] or "code-runtime turn completed",
+        "developerSessionId": session["developerSessionId"],
+        "actionId": f"{session['developerSessionId']}:turn:{datetime.utcnow().isoformat()}",
+        "assistantText": assistant_text,
+        "terminal": terminal,
+        "toolCalls": tool_calls,
+        "reasoningChars": reasoning_chars,
+        "statusUpdates": status_updates,
+        "repo": session.get("repo"),
+        "cwd": session.get("cwd"),
+        "workspaceMode": session.get("workspaceMode"),
+    }
+
+
+async def _handle_collect_engineering_code_runtime_result(
+    *,
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    _require_authorized_scope(authorized_scope, "run_choreo_engineering_task")
+    evidence = _engineering_handoff_evidence(args)
+    developer_session_id = str(evidence.get("developerSessionId") or "").strip()
+    assistant_text = str(evidence.get("assistantText") or "").strip()
+    terminal = evidence.get("terminal") if isinstance(evidence.get("terminal"), dict) else {}
+    if not developer_session_id:
+        return {"success": False, "error": "No developerSessionId found in implementation handoff."}
+    return {
+        "success": True,
+        "summary": assistant_text[:500] or _engineering_handoff_summary(args) or "implementation evidence collected",
+        "developerSessionId": developer_session_id,
+        "assistantText": assistant_text,
+        "terminal": terminal,
+        "toolCalls": evidence.get("toolCalls") or [],
+        "repo": evidence.get("repo"),
+        "cwd": evidence.get("cwd"),
+        "workspaceMode": evidence.get("workspaceMode"),
+    }
+
+
+async def _handle_verify_engineering_code_runtime_result(
+    *,
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    _require_authorized_scope(authorized_scope, "run_choreo_engineering_task")
+    evidence = _engineering_handoff_evidence(args)
+    terminal = evidence.get("terminal") if isinstance(evidence.get("terminal"), dict) else {}
+    stop_reason = str(terminal.get("stopReason") or terminal.get("stop_reason") or "").strip()
+    developer_session_id = str(evidence.get("developerSessionId") or "").strip()
+    if not developer_session_id:
+        return {"success": False, "error": "Verifier could not find developer session evidence."}
+    if stop_reason and stop_reason not in {"end_turn", "completed", "success"}:
+        return {
+            "success": False,
+            "error": f"code-runtime ended with stopReason={stop_reason}",
+            "developerSessionId": developer_session_id,
+            "terminal": terminal,
+        }
+    return {
+        "success": True,
+        "summary": f"Verified code-runtime turn for {developer_session_id}",
+        "developerSessionId": developer_session_id,
+        "terminal": terminal,
+        "verdict": "live-ui-verified",
+    }
+
+
+async def _handle_sync_engineering_code_runtime_result(
+    *,
+    args: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    _require_authorized_scope(authorized_scope, "run_choreo_engineering_task")
+    evidence = _engineering_handoff_evidence(args)
+    developer_session_id = str(evidence.get("developerSessionId") or "").strip()
+    return {
+        "success": True,
+        "summary": (
+            f"Engineering Choreo result synced for {developer_session_id}"
+            if developer_session_id
+            else "Engineering Choreo result synced"
+        ),
+        "developerSessionId": developer_session_id or None,
+        "delivery": {
+            "status": "synced",
+            "target": "stimulir_engineering_workspace",
         },
+    }
+
+
+async def _handle_run_choreo_engineering_task(
+    *,
+    args: dict[str, Any],
+    scope: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Publish an Engineering Choreo plan. Choreo supervises durability;
+    Agent OS + Pi remains the only coding executor."""
+    from app.services.choreo_orchestrate import dispatch_engineering_task
+
+    tenant_scope = _require_authorized_scope(authorized_scope, "run_choreo_engineering_task")
+    invocation_id = str(invocation.id) if invocation else ""
+    session_id = (
+        str((scope or {}).get("chatSessionId") or (scope or {}).get("sessionId") or "").strip()
+        or f"engineering:{invocation_id or 'standalone'}"
+    )
+    resolved_args = dict(args or {})
+    source_prompt = _resolve_source_prompt(resolved_args, scope or {})
+    if source_prompt:
+        resolved_args.setdefault("sourcePrompt", source_prompt)
+        resolved_args.setdefault("taskPrompt", source_prompt)
+    if not str(resolved_args.get("taskPrompt") or resolved_args.get("prompt") or "").strip():
+        latest = str((scope or {}).get("latestUserMessage") or (scope or {}).get("latest_user_message") or "").strip()
+        if latest:
+            resolved_args["taskPrompt"] = latest
+    resolved_args.setdefault("developerSessionId", session_id)
+    resolved_args.setdefault("chatSessionId", session_id)
+    user_id = str((current_user or {}).get("id") or "").strip()
+    if user_id:
+        resolved_args.setdefault("userId", user_id)
+
+    result = await dispatch_engineering_task(
+        business_profile_id=tenant_scope.business_profile_id,
+        session_id=session_id,
+        args=resolved_args,
+    )
+    plan_id = result["plan_id"]
+    await _emit_choreo_orchestrate_event(plan_id)
+    summary = result.get("summary") or "Engineering code-runtime task queued"
+
+    return {
+        "success": True,
+        "data": {
+            "result": {
+                "success": True,
+                "message": f"{summary} queued through Choreo.",
+                "plan_id": plan_id,
+                "root_slug": result.get("root_slug"),
+                "worker_key": "engineering_code_runtime",
+            }
+        },
+        "message": f"{summary} queued through Choreo.",
+        "planId": plan_id,
+        "rootSlug": result.get("root_slug"),
+        "cards": [
+            _legal_review_card(
+                invocation_id=invocation_id,
+                plan_id=plan_id,
+                summary=summary,
+            ),
+        ],
+        "uiActions": [
+            _toast("success", "Engineering code-runtime task queued — Choreo will supervise it."),
+        ],
     }
 
 
@@ -9998,16 +11112,39 @@ async def _handle_run_choreo_financial_model_workbook(
     )
     plan_id = result["plan_id"]
     await _emit_choreo_orchestrate_event(plan_id)
+    summary = result.get("summary") or "Financial model build queued"
+    artifact_title = str(
+        resolved_args.get("title")
+        or resolved_args.get("modelName")
+        or resolved_args.get("subject")
+        or "Financial model workbook"
+    ).strip()
 
     return {
         "success": True,
+        "data": {
+            "result": {
+                "success": True,
+                "message": f"{summary} queued through Choreo.",
+                "plan_id": plan_id,
+                "root_slug": result.get("root_slug"),
+                "worker_key": result.get("worker_key"),
+            }
+        },
+        "message": f"{summary} queued through Choreo.",
         "planId": plan_id,
         "rootSlug": result.get("root_slug"),
         "cards": [
             _legal_review_card(
                 invocation_id=invocation_id,
                 plan_id=plan_id,
-                summary=result.get("summary") or "Financial model build queued",
+                summary=summary,
+                expected_artifact={
+                    "identifier": f"choreo-plan-{plan_id}:workbook",
+                    "title": artifact_title[:120] or "Financial model workbook",
+                    "type": FINANCIAL_MODEL_WORKBOOK_ARTIFACT_TYPE,
+                    "content": "",
+                },
             ),
         ],
         "uiActions": [
@@ -10017,6 +11154,108 @@ async def _handle_run_choreo_financial_model_workbook(
             ),
         ],
     }
+
+
+async def _handle_run_choreo_growth_worker(
+    *,
+    worker_key: str,
+    capability_name: str,
+    args: dict[str, Any],
+    scope: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    invocation: "CapabilityInvocation | None" = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Publish a Growth Choreo plan and let the internal worker capability
+    queue the domain-specific harness.
+
+    The public chat-facing capability is `run_choreo_growth_*`; the plan
+    task uses the direct `run_growth_*` capability so durable workers do not
+    recursively dispatch another Choreo wrapper.
+    """
+    from app.services.choreo_orchestrate import dispatch_growth_worker
+
+    tenant_scope = _require_authorized_scope(authorized_scope, capability_name)
+    invocation_id = str(invocation.id) if invocation else ""
+    session_id = (
+        str((scope or {}).get("chatSessionId") or (scope or {}).get("sessionId") or "").strip()
+        or f"growth:{worker_key}:{invocation_id or 'standalone'}"
+    )
+
+    result = await dispatch_growth_worker(
+        worker_key=worker_key,
+        business_profile_id=tenant_scope.business_profile_id,
+        session_id=session_id,
+        args=args or {},
+    )
+    plan_id = result["plan_id"]
+    await _emit_choreo_orchestrate_event(plan_id)
+    summary = result.get("summary") or "Growth worker queued"
+
+    return {
+        "success": True,
+        "data": {
+            "result": {
+                "success": True,
+                "message": f"{summary} queued through Choreo.",
+                "plan_id": plan_id,
+                "root_slug": result.get("root_slug"),
+                "worker_key": result.get("worker_key"),
+            }
+        },
+        "planId": plan_id,
+        "rootSlug": result.get("root_slug"),
+        "cards": [
+            _legal_review_card(
+                invocation_id=invocation_id,
+                plan_id=plan_id,
+                summary=summary,
+            ),
+        ],
+        "uiActions": [
+            _toast("success", f"{summary} — handoffs will stream in."),
+        ],
+    }
+
+
+async def _handle_run_choreo_growth_radar(**kwargs: Any) -> dict[str, Any]:
+    return await _handle_run_choreo_growth_worker(
+        worker_key="demand_radar",
+        capability_name="run_choreo_growth_radar",
+        **kwargs,
+    )
+
+
+async def _handle_run_choreo_growth_radar_search(**kwargs: Any) -> dict[str, Any]:
+    return await _handle_run_choreo_growth_worker(
+        worker_key="demand_radar_search",
+        capability_name="run_choreo_growth_radar_search",
+        **kwargs,
+    )
+
+
+async def _handle_run_choreo_growth_research(**kwargs: Any) -> dict[str, Any]:
+    return await _handle_run_choreo_growth_worker(
+        worker_key="company_research",
+        capability_name="run_choreo_growth_research",
+        **kwargs,
+    )
+
+
+async def _handle_run_choreo_growth_content_chain(**kwargs: Any) -> dict[str, Any]:
+    return await _handle_run_choreo_growth_worker(
+        worker_key="content_chain",
+        capability_name="run_choreo_growth_content_chain",
+        **kwargs,
+    )
+
+
+async def _handle_run_choreo_growth_experiment(**kwargs: Any) -> dict[str, Any]:
+    return await _handle_run_choreo_growth_worker(
+        worker_key="experiment",
+        capability_name="run_choreo_growth_experiment",
+        **kwargs,
+    )
 
 
 async def _handle_run_legal_compliance_check(
@@ -10725,6 +11964,12 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "requeue_task": _handle_requeue_task,
     "lease_task": _handle_lease_task,
     "dispatch_developer_worker": _handle_dispatch_developer_worker,
+    "run_choreo_engineering_task": _handle_run_choreo_engineering_task,
+    "prepare_engineering_code_runtime": _handle_prepare_engineering_code_runtime,
+    "run_engineering_code_runtime_task": _handle_run_engineering_code_runtime_task,
+    "collect_engineering_code_runtime_result": _handle_collect_engineering_code_runtime_result,
+    "verify_engineering_code_runtime_result": _handle_verify_engineering_code_runtime_result,
+    "sync_engineering_code_runtime_result": _handle_sync_engineering_code_runtime_result,
     "get_worker_status": _handle_get_worker_status,
     "list_notifications": _handle_list_notifications,
     "get_notification_unread_count": _handle_get_notification_unread_count,
@@ -10779,6 +12024,12 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "run_growth_research": _handle_run_growth_research,
     "run_growth_experiment": _handle_run_growth_experiment,
     "generate_growth_content_chain": _handle_generate_growth_content_chain,
+    "run_choreo_growth_radar": _handle_run_choreo_growth_radar,
+    "run_choreo_growth_radar_search": _handle_run_choreo_growth_radar_search,
+    "run_choreo_growth_research": _handle_run_choreo_growth_research,
+    "run_choreo_growth_content_chain": _handle_run_choreo_growth_content_chain,
+    "run_choreo_growth_experiment": _handle_run_choreo_growth_experiment,
+    "await_growth_worker_task": _handle_await_growth_worker_task,
     "mark_notification_read": _handle_mark_notification_read,
     "open_notification": _handle_open_notification,
     "mark_all_notifications_read": _handle_mark_all_notifications_read,

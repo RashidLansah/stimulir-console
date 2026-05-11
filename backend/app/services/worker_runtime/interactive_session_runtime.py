@@ -223,7 +223,7 @@ class InteractiveSessionRuntime:
                 message = str(
                     _event_value(event, data, "message")
                     or _event_value(event, data, "error")
-                    or "Code Runtime execution error"
+                    or "Agent OS runtime execution error"
                 )
                 if message:
                     action.error_output += f"{message}\n"
@@ -234,7 +234,7 @@ class InteractiveSessionRuntime:
                 break
 
         if not saw_turn_end and not action.output.strip() and not action.error_output.strip():
-            raise RuntimeError("Code Runtime did not emit a completed turn")
+            raise RuntimeError("Agent OS runtime did not emit a completed turn")
 
     async def _run_action(self, session: SessionState, action: ActionState) -> None:
         action.status = "executing"

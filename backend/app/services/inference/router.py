@@ -67,6 +67,34 @@ def _is_retryable_upstream_error(text: Optional[str]) -> bool:
     return any(marker in value for marker in markers)
 
 
+def _is_execution_mode_rejection(text: Optional[str]) -> bool:
+    """HybrIE base URLs can expose different execution lanes.
+
+    A 400 for X-Hybrie-Execution-Mode from one base URL should not prevent
+    trying another configured base URL; the spawner may retry with the
+    advertised mode after the router has exhausted compatible endpoints.
+    """
+    if not text:
+        return False
+    try:
+        payload = json.loads(str(text))
+    except Exception:
+        payload = None
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            field = str(error.get("field") or "").strip().lower()
+            if field == "x-hybrie-execution-mode":
+                return True
+            if isinstance(error.get("supported_execution_modes"), list):
+                return True
+    value = str(text).lower()
+    return (
+        "x-hybrie-execution-mode" in value
+        or "supported_execution_modes" in value
+    )
+
+
 def _sanitize_error_text_fragment(text: str) -> str:
     value = str(text or "").strip()
     if not value:
@@ -421,6 +449,8 @@ class _OpenAICompatMixin:
             return isinstance(exc, httpx.TransportError)
         if status_code in {404, 502, 503, 504}:
             return True
+        if status_code == 400 and _is_execution_mode_rejection(raw_error):
+            return True
         return _is_retryable_upstream_error(raw_error)
 
     def _sanitize_provider_error_text(self, text: str, *, provider_name: str) -> str:
@@ -503,6 +533,7 @@ class _OpenAICompatMixin:
 
         timeout = float(timeout_seconds)
         last_error: Optional[str] = None
+        execution_mode_error: Optional[str] = None
 
         for base_url in base_urls:
             for attempt in range(_MAX_UPSTREAM_RETRIES + 1):
@@ -519,6 +550,8 @@ class _OpenAICompatMixin:
                                 continue
                             err_text = self._to_user_safe_error_text(raw_error, provider_name="hybrie")
                             last_error = err_text
+                            if _is_execution_mode_rejection(raw_error):
+                                execution_mode_error = err_text
                             if self._should_try_next_base_url(
                                 status_code=response.status_code,
                                 raw_error=raw_error,
@@ -535,7 +568,7 @@ class _OpenAICompatMixin:
                         break
                     return False, None, err_text
 
-        return False, None, last_error or _TRANSIENT_UPSTREAM_ERROR
+        return False, None, execution_mode_error or last_error or _TRANSIENT_UPSTREAM_ERROR
 
     async def _stream_chat_completion(
         self,
@@ -568,6 +601,7 @@ class _OpenAICompatMixin:
             payload["tools"] = tools
 
         last_error: Optional[str] = None
+        execution_mode_error: Optional[str] = None
 
         for base_url in base_urls:
             for attempt in range(_MAX_UPSTREAM_RETRIES + 1):
@@ -589,6 +623,8 @@ class _OpenAICompatMixin:
                                 if attempt < _MAX_UPSTREAM_RETRIES and _is_retryable_upstream_error(raw):
                                     continue
                                 last_error = self._to_user_safe_error_text(raw, provider_name="hybrie")
+                                if _is_execution_mode_rejection(raw):
+                                    execution_mode_error = last_error
                                 if self._should_try_next_base_url(
                                     status_code=response.status_code,
                                     raw_error=raw,
@@ -612,7 +648,7 @@ class _OpenAICompatMixin:
                     yield {"type": "error", "error": last_error}
                     return
 
-        yield {"type": "error", "error": last_error or _TRANSIENT_UPSTREAM_ERROR}
+        yield {"type": "error", "error": execution_mode_error or last_error or _TRANSIENT_UPSTREAM_ERROR}
 
 
 class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):

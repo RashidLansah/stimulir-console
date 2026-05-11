@@ -551,8 +551,23 @@ def test_normalize_capability_key_handles_growth_aliases():
     assert cg.normalize_capability_key("search-signals") == "search_growth_signals"
     assert cg.normalize_capability_key("create lead") == "create_growth_lead"
     assert cg.normalize_capability_key("qualify_signal") == "qualify_growth_signal"
-    assert cg.normalize_capability_key("dispatch growth radar") == "run_growth_radar"
-    assert cg.normalize_capability_key("search growth radar") == "run_growth_radar_search"
+    assert cg.normalize_capability_key("dispatch growth radar") == "run_choreo_growth_radar"
+    assert cg.normalize_capability_key("search growth radar") == "run_choreo_growth_radar_search"
+
+
+def test_normalize_capability_key_routes_financial_model_aliases_to_choreo():
+    assert (
+        cg.normalize_capability_key("build_financial_model")
+        == "run_choreo_financial_model_workbook"
+    )
+    assert (
+        cg.normalize_capability_key("financial model workbook")
+        == "run_choreo_financial_model_workbook"
+    )
+    assert (
+        cg.normalize_capability_key("generate_financial_model_workbook")
+        == "generate_financial_model_workbook"
+    )
 
 
 @pytest.mark.asyncio
@@ -612,7 +627,7 @@ async def test_handle_search_growth_signals_empty_search_returns_capability_back
     assert result["success"] is True
     assert result["data"]["count"] == 0
     assert result["cards"][0]["type"] == "growth_empty_search"
-    assert result["cards"][0]["actions"][0]["payload"]["capabilityKey"] == "run_growth_radar_search"
+    assert result["cards"][0]["actions"][0]["payload"]["capabilityKey"] == "run_choreo_growth_radar_search"
     assert result["cards"][0]["actions"][0]["payload"]["keywords"] == ["R-Consulting"]
     assert result["cards"][0]["actions"][1]["payload"]["capabilityKey"] == "search_growth_signals"
     assert result["cards"][0]["actions"][1]["payload"]["query"] == "R Consulting"
@@ -1322,6 +1337,46 @@ def test_pending_confirmation_card_for_send_via_email_expands_body_editor():
     compose_fields = {field["id"]: field for field in compose_section["fields"]}
     assert compose_fields["body"]["rows"] == 12
     assert compose_fields["body"]["resize"] == "vertical"
+
+
+@pytest.mark.asyncio
+async def test_handle_get_google_workspace_status_attaches_connect_card_when_not_connected(monkeypatch):
+    business_profile_id = uuid4()
+    owner_user_id = uuid4()
+    invocation = SimpleNamespace(id=uuid4(), ui_state={}, resume_token=None)
+    captured: dict[str, object] = {}
+
+    async def _fake_get_google_workspace_config(*args, **kwargs):
+        return None
+
+    async def _fake_connect(**kwargs):
+        captured["args"] = kwargs["args"]
+        captured["request"] = kwargs["request"]
+        captured["invocation"] = kwargs["invocation"]
+        return {
+            "success": True,
+            "cards": [{"type": "integration_connect", "payload": {"provider": "google_workspace"}}],
+            "uiActions": [{"type": "toast"}],
+            "data": {"provider": "google_workspace", "authUrl": "https://accounts.google.com/o/oauth2/v2/auth"},
+        }
+
+    monkeypatch.setattr(cg, "get_google_workspace_config", _fake_get_google_workspace_config)
+    monkeypatch.setattr(cg, "_handle_connect_integration", _fake_connect)
+
+    result = await cg._handle_get_google_workspace_status(
+        db=AsyncMock(),
+        current_user={"id": str(owner_user_id)},
+        authorized_scope=SimpleNamespace(business_profile_id=business_profile_id),
+        request=SimpleNamespace(headers={}),
+        invocation=invocation,
+    )
+
+    assert result["success"] is True
+    assert result["message"] == "Google Workspace is not connected for this workspace."
+    assert result["data"]["status"]["status"] == "not_connected"
+    assert result["cards"][0]["type"] == "integration_connect"
+    assert captured["args"] == {"provider": "google_workspace"}
+    assert captured["invocation"] is invocation
 
 
 @pytest.mark.asyncio

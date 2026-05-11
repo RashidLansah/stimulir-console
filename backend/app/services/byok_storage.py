@@ -146,7 +146,12 @@ class EncryptedDbByokStorage(ByokStorage):
         # Lower-case provider keys so callers can be sloppy with casing.
         normalised = {k.lower().strip(): v for k, v in provider_keys.items() if v}
         if existing_arn and existing_arn.startswith(_ENCRYPTED_DB_PREFIX):
-            existing = self._decrypt_safe(license_id, existing_arn)
+            existing_token = existing_arn
+            body = existing_arn[len(_ENCRYPTED_DB_PREFIX):]
+            if body.count(":") >= 1 and "." in body:
+                _embedded_license_id, rest = body.split(":", 1)
+                existing_token = _ENCRYPTED_DB_PREFIX + rest
+            existing = self._decrypt_safe(license_id, existing_token)
             existing.update(normalised)
             normalised = existing
         plaintext = json.dumps(normalised, separators=(",", ":"), sort_keys=True).encode(
@@ -336,11 +341,42 @@ def store_provider_keys(
     return arn
 
 
+def retrieve_provider_keys(license_id: str, secret_arn: str | None) -> dict[str, str]:
+    """Retrieve BYOK provider keys from the active backend.
+
+    Callers must keep the returned plaintext in-process only and never return it
+    through API responses.
+    """
+    if not secret_arn:
+        return {}
+    storage = get_byok_storage()
+    if isinstance(storage, EncryptedDbByokStorage):
+        if secret_arn.startswith(_ENCRYPTED_DB_PREFIX):
+            body = secret_arn[len(_ENCRYPTED_DB_PREFIX):]
+            if body.count(":") >= 1 and "." in body:
+                embedded_license_id, rest = body.split(":", 1)
+                if embedded_license_id == str(license_id):
+                    token = _ENCRYPTED_DB_PREFIX + rest
+                    return storage.retrieve_with_license_id(str(license_id), token)
+        return storage.retrieve_with_license_id(str(license_id), secret_arn)
+    return storage.retrieve(secret_arn)
+
+
+def delete_provider_keys(secret_arn: str | None) -> None:
+    """Delete the BYOK secret from the active backend when it is external."""
+    if not secret_arn:
+        return
+    storage = get_byok_storage()
+    storage.delete(secret_arn)
+
+
 __all__ = [
     "AwsSecretsManagerByokStorage",
     "ByokStorage",
     "EncryptedDbByokStorage",
+    "delete_provider_keys",
     "get_byok_storage",
+    "retrieve_provider_keys",
     "reset_byok_storage_cache",
     "store_provider_keys",
 ]

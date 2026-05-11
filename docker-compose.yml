@@ -3,7 +3,7 @@
 # - Core: backend, choreo, hybrie, execution-engine
 # - Execution engine: browser executor + embedded agent-ping daemon + embedded tool APIs (mailcli/accountingcli/doccli)
 # - Isolated auth engine: agent-auth-service
-# - Optional: code-runtime, workers profile, oasis simulation
+# - Optional: workers profile, oasis simulation
 
 services:
   # Choreo - Durable workflow orchestration
@@ -253,36 +253,6 @@ services:
     networks:
       - stimulir-network
 
-  # Optional Code Runtime (EngineeringOps developer worker)
-  code-runtime:
-    image: ghcr.io/tosi-n/code-runtime:${CODE_RUNTIME_IMAGE_TAG:-0.1.22}
-    platform: linux/amd64
-    environment:
-      - CODE_RUNTIME_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
-      - CODE_RUNTIME_HOST=0.0.0.0
-      - CODE_RUNTIME_PORT=2468
-      - CODE_RUNTIME_DEFAULT_AGENT=opencode
-      - CODE_RUNTIME_DEFAULT_MODEL=${CODE_RUNTIME_DEFAULT_MODEL:-hybrie-token-factory/MiniMaxAI/MiniMax-M2.5}
-      - CODE_RUNTIME_DEFAULT_PERMISSION_MODE=bypass
-      - CODE_RUNTIME_DEFAULT_AGENT_MODE=build
-      - CODE_RUNTIME_USE_REST_API=true
-      - CODE_RUNTIME_EXECUTION_BACKEND=${CODE_RUNTIME_EXECUTION_BACKEND:-agentos}
-      - CODING_RUNTIME_MODEL=${CODING_RUNTIME_MODEL:-MiniMaxAI/MiniMax-M2.5}
-      - OPENAI_API_KEY=${HYBRIE_API_KEY:-hybrie}
-      - OPENAI_BASE_URL=${HYBRIE_INTERNAL_URL:-http://hybrie:8080}/v1
-      - STIMULIR_BACKEND_INTERNAL_BASE_URL=http://backend:8000
-      - STIMULIR_BACKEND_INTERNAL_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
-    volumes:
-      - ./.stimulir/runtime-workspace:/workspace
-    ports:
-      - "2468:2468"
-    networks:
-      - stimulir-network
-    depends_on:
-      - hybrie
-    profiles:
-      - code-runtime
-
   # Backend API server
   backend:
     build:
@@ -318,6 +288,8 @@ services:
       - HYBRIE_MOUNT_ROOT=/hybrie-mounts
       - ADAPTIVE_EXECUTION_ENABLED=${ADAPTIVE_EXECUTION_ENABLED:-true}
       - ADAPTIVE_EXECUTION_BASE_MODEL_ID=${ADAPTIVE_EXECUTION_BASE_MODEL_ID:-Qwen/Qwen3-4B-Instruct-2507}
+      - CHOREO_ORCHESTRATE_LLM_EXECUTION_MODE=${CHOREO_ORCHESTRATE_LLM_EXECUTION_MODE:-}
+      - CHOREO_ORCHESTRATE_LLM_MODEL=${CHOREO_ORCHESTRATE_LLM_MODEL:-}
       - SKILL_FEEDBACK_DISPATCHER_ENABLED=${SKILL_FEEDBACK_DISPATCHER_ENABLED:-true}
       - CONSOLE_PUBLIC_ORIGIN=${CONSOLE_PUBLIC_ORIGIN:-}
       - BACKEND_PUBLIC_ORIGIN=${BACKEND_PUBLIC_ORIGIN:-http://localhost:8000}
@@ -390,10 +362,23 @@ services:
       - GROWTH_CHOREO_MAX_LEASES=${GROWTH_CHOREO_MAX_LEASES:-10}
       - GROWTH_WORKER_ENABLED=${GROWTH_WORKER_ENABLED:-false}
       - APP_ROLE=${BACKEND_APP_ROLE:-api}
-      - CODE_RUNTIME_BASE_URL=${BACKEND_CODE_RUNTIME_BASE_URL:-http://code-runtime:2468}
+      - AGENT_OS_RUNTIME_ENABLED=${AGENT_OS_RUNTIME_ENABLED:-true}
+      - AGENT_OS_RUNTIME_AUTOSTART=${AGENT_OS_RUNTIME_AUTOSTART:-true}
+      - AGENT_OS_RUNTIME_HOST=127.0.0.1
+      - AGENT_OS_RUNTIME_PORT=${AGENT_OS_RUNTIME_PORT:-2478}
+      - AGENT_OS_RUNTIME_PROVIDER=${AGENT_OS_RUNTIME_PROVIDER:-hybrie}
+      - AGENT_OS_RUNTIME_MODEL=${AGENT_OS_RUNTIME_MODEL:-MiniMaxAI/MiniMax-M2.5}
+      - AGENT_OS_RUNTIME_THINKING_LEVEL=${AGENT_OS_RUNTIME_THINKING_LEVEL:-off}
+      - AGENT_OS_RUNTIME_HYBRIE_BASE_URL=${AGENT_OS_RUNTIME_HYBRIE_BASE_URL:-${HYBRIE_INTERNAL_URL:-http://hybrie:8080}}
+      - AGENT_OS_RUNTIME_HYBRIE_API_KEY=${AGENT_OS_RUNTIME_HYBRIE_API_KEY:-${HYBRIE_API_KEY:-hybrie}}
+      - AGENT_OS_RUNTIME_HYBRIE_EXECUTION_MODE=${AGENT_OS_RUNTIME_HYBRIE_EXECUTION_MODE:-}
+      - STIMULIR_AGENT_OS_S3_BUCKET=${STIMULIR_AGENT_OS_S3_BUCKET:-stimulir-agent-os-231127565109-eu-west-2}
+      - STIMULIR_AGENT_OS_S3_PREFIX=${STIMULIR_AGENT_OS_S3_PREFIX:-agent-os}
+      - STIMULIR_AGENT_OS_S3_REGION=${STIMULIR_AGENT_OS_S3_REGION:-eu-west-2}
+      - CODE_RUNTIME_BASE_URL=${BACKEND_CODE_RUNTIME_BASE_URL:-http://127.0.0.1:2478}
       - CODE_RUNTIME_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
-      - CODE_RUNTIME_DEFAULT_AGENT=opencode
-      - CODE_RUNTIME_DEFAULT_MODEL=hybrie-token-factory/MiniMaxAI/MiniMax-M2.5
+      - CODE_RUNTIME_DEFAULT_AGENT=pi
+      - CODE_RUNTIME_DEFAULT_MODEL=${CODE_RUNTIME_DEFAULT_MODEL:-hybrie-token-factory/MiniMaxAI/MiniMax-M2.5}
       - CODE_RUNTIME_DEFAULT_PERMISSION_MODE=bypass
       - CODE_RUNTIME_DEFAULT_AGENT_MODE=build
       - CODE_RUNTIME_USE_REST_API=true
@@ -408,6 +393,7 @@ services:
       - ALEMBIC_RETRY_SLEEP_SECONDS=${ALEMBIC_RETRY_SLEEP_SECONDS:-1}
     volumes:
       - ./backend:/app
+      - agent-os-runtime-node-modules:/app/agent-os-runtime/node_modules
       - ${HOME}/.aws:/aws-config:ro
       - hybrie-runtime-cache:/hybrie-mounts
     depends_on:
@@ -584,3 +570,4 @@ volumes:
   agent-ping-data:
   execution-engine-tools-data:
   hybrie-runtime-cache:
+  agent-os-runtime-node-modules:

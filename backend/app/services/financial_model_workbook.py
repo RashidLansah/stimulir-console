@@ -257,6 +257,11 @@ def financial_model_assumption_groups(args: dict[str, Any] | None = None, source
         "m24RevenueTarget",
         "startingConsultingRevenue",
         "startingSaasRevenue",
+        "revenueTargets.m12",
+        "revenueTargets.m18",
+        "revenueTargets.m24",
+        "startingRevenue.consulting",
+        "startingRevenue.saas",
     ):
         if _number_from_args(params, (key,)) is not None:
             groups.add("revenue")
@@ -264,6 +269,43 @@ def financial_model_assumption_groups(args: dict[str, Any] | None = None, source
         groups.add("cash")
     if _number_from_args(params, ("grossMargin", "gross_margin", "saasInfrastructureCOGS")) is not None:
         groups.add("margin")
+    if _number_from_args(params, ("fundraise.amount", "fundraise.timingMonth")) is not None:
+        groups.add("raise")
+    if _number_from_args(
+        params,
+        (
+            "preRaiseOpex.total",
+            "preRaiseOpex.payroll",
+            "preRaiseOpex.nonPayroll",
+            "preRaisePayroll.founder1",
+            "preRaisePayroll.founder2",
+            "preRaisePayroll.ghanaFTE",
+            "preRaiseNonPayrollOpEx.other",
+            "postRaiseNonPayrollOpEx.total",
+            "postRaiseNonPayrollOpEx.marketing",
+            "postRaiseNonPayrollOpEx.software",
+            "postRaiseNonPayrollOpEx.legal",
+            "postRaiseNonPayrollOpEx.office",
+        ),
+    ) is not None:
+        groups.add("opex")
+    if _number_from_args(
+        params,
+        (
+            "postRaisePayroll.founder1",
+            "postRaisePayroll.founder2",
+            "postRaisePayroll.fte",
+            "postRaisePayroll.additionalM7_12",
+            "postRaisePayroll.additionalM13_18",
+            "postRaisePayroll.additionalM19_24",
+            "preRaisePayroll.founder1",
+            "preRaisePayroll.founder2",
+            "preRaisePayroll.ghanaFTE",
+        ),
+    ) is not None:
+        groups.add("payroll")
+    if _number_from_args(params, ("monthlyCapex", "capex")) is not None or _capex_schedule_from_args(params) is not None:
+        groups.add("capex")
     return groups
 
 
@@ -539,6 +581,44 @@ def _capex_schedule_from_prompt(source_prompt: str) -> list[float] | None:
     return [_money(value) for value in values] if matched else None
 
 
+def _capex_schedule_from_args(args: dict[str, Any]) -> list[float] | None:
+    """Read the LLM extractor's structured CAPEX schedule.
+
+    Shape: capexSchedule: [{month: 1, amount: 5000}, ...]. A 24-value
+    numeric list is also accepted for programmatic callers.
+    """
+    assumptions = _assumptions(args)
+    schedule = _nested_value(args, "capexSchedule")
+    if schedule is None:
+        schedule = _nested_value(assumptions, "capexSchedule")
+    if not isinstance(schedule, list):
+        return None
+
+    if len(schedule) >= len(MONTH_KEYS) and all(
+        isinstance(value, (int, float, str)) for value in schedule[: len(MONTH_KEYS)]
+    ):
+        parsed = [_parse_amount_token(str(value)) for value in schedule[: len(MONTH_KEYS)]]
+        if all(value is not None for value in parsed):
+            return [_money(float(value or 0)) for value in parsed]
+
+    values = [0.0 for _ in MONTH_KEYS]
+    matched = False
+    for item in schedule:
+        if not isinstance(item, dict):
+            continue
+        month_raw = item.get("month") or item.get("m") or item.get("period")
+        amount_raw = item.get("amount") or item.get("value")
+        try:
+            month = int(str(month_raw).strip().lower().replace("month", "").replace("m", ""))
+        except (TypeError, ValueError):
+            continue
+        amount = _parse_amount_token(str(amount_raw))
+        if 1 <= month <= len(MONTH_KEYS) and amount is not None:
+            values[month - 1] += amount
+            matched = True
+    return [_money(value) for value in values] if matched else None
+
+
 def _series_row(label: str, values: list[float], *, formulas: list[str | None] | None = None, fmt: str = "currency") -> dict[str, Any]:
     row: dict[str, Any] = {"metric": label}
     for index, key in enumerate(MONTH_KEYS):
@@ -574,7 +654,10 @@ def build_financial_model_workbook_artifact(
         )
     assumptions = _assumptions(params)
     baseline = str(assumptions.get("baseline") or params.get("baseline") or "").strip()
-    prefer_prompt_values = bool(source_prompt.strip()) and baseline.strip().lower() in {
+    baseline_key = baseline.strip().lower()
+    if not baseline_key and re.search(r"\bstart\s+fresh\b", source_prompt, flags=re.IGNORECASE):
+        baseline_key = "start_fresh"
+    prefer_prompt_values = bool(source_prompt.strip()) and baseline_key in {
         "start_fresh",
         "start fresh",
         "fresh",
@@ -621,18 +704,21 @@ def build_financial_model_workbook_artifact(
         ("m12RevenueTarget", "m12_revenue_target", "revenueTargets.m12", "revenue_targets.m12", "scenarios.base.revenueTargets.m12", "scenarioTargets.base.m12"),
         source_prompt,
         r"(?:M12|month\s*12)\s+revenue(?:\s+target)?[^0-9£$€]*(?P<amount>[£$€]?\s*\d[\d,]*(?:\.\d+)?[kmKM]?)",
+        prefer_prompt=prefer_prompt_values,
     )
     target_m18 = _amount_from_args_or_prompt(
         params,
         ("m18RevenueTarget", "m18_revenue_target", "revenueTargets.m18", "revenue_targets.m18", "scenarios.base.revenueTargets.m18", "scenarioTargets.base.m18"),
         source_prompt,
         r"(?:M18|month\s*18)\s+revenue(?:\s+target)?[^0-9£$€]*(?P<amount>[£$€]?\s*\d[\d,]*(?:\.\d+)?[kmKM]?)",
+        prefer_prompt=prefer_prompt_values,
     )
     target_m24 = _amount_from_args_or_prompt(
         params,
         ("m24RevenueTarget", "m24_revenue_target", "revenueTargets.m24", "revenue_targets.m24", "scenarios.base.revenueTargets.m24", "scenarioTargets.base.m24"),
         source_prompt,
         r"(?:M24|month\s*24)\s+revenue(?:\s+target)?[^0-9£$€]*(?P<amount>[£$€]?\s*\d[\d,]*(?:\.\d+)?[kmKM]?)",
+        prefer_prompt=prefer_prompt_values,
     )
     recommended_raise = _amount_from_args_or_prompt(
         params,
@@ -640,6 +726,7 @@ def build_financial_model_workbook_artifact(
         source_prompt,
         r"recommended\s+raise(?:\s+case)?[^0-9£$€]*(?P<amount>[£$€]?\s*\d[\d,]*(?:\.\d+)?[kmKM]?)",
         r"target\s+raise[^0-9£$€]*(?P<amount>[£$€]?\s*\d[\d,]*(?:\.\d+)?[kmKM]?)",
+        prefer_prompt=prefer_prompt_values,
     )
     fundraise_month = _amount_from_args_or_prompt(
         params,
@@ -649,15 +736,28 @@ def build_financial_model_workbook_artifact(
     )
     gross_margin = _amount_from_args_or_prompt(
         params,
-        ("grossMargin", "gross_margin", "unitEconomics.grossMargin", "unit_economics.gross_margin"),
+        ("grossMargin", "gross_margin", "gross_margin_pct", "unitEconomics.grossMargin", "unit_economics.gross_margin"),
         source_prompt,
+        r"(?:^|\n)\s*[-*]?\s*gross\s+margin\s*:\s*(?P<amount>\d+(?:\.\d+)?%?)",
         r"gross\s+margin[^0-9]*(?P<amount>\d+(?:\.\d+)?%?)",
         prefer_prompt=prefer_prompt_values,
     )
     cogs_rate = _amount_from_args_or_prompt(
         params,
-        ("saasInfrastructureCOGS", "saas_infrastructure_cogs", "cogsRate", "cogs_rate", "unitEconomics.cogsRate", "unit_economics.cogs_rate"),
+        (
+            "saasInfrastructureCOGS",
+            "saas_infrastructure_cogs",
+            "sas_infrastructure_cogs",
+            "saasInfrastructureCOGSPct",
+            "saas_infrastructure_cogs_pct",
+            "sas_infrastructure_cogs_pct",
+            "cogsRate",
+            "cogs_rate",
+            "unitEconomics.cogsRate",
+            "unit_economics.cogs_rate",
+        ),
         source_prompt,
+        r"(?:^|\n)\s*[-*]?\s*(?:saas|sas)\s+infrastructure\s+cogs\s*:\s*(?P<amount>\d+(?:\.\d+)?%?)",
         r"(?:saas\s+infrastructure\s+)?cogs[^0-9]*(?P<amount>\d+(?:\.\d+)?%?)",
         prefer_prompt=prefer_prompt_values,
     )
@@ -709,7 +809,7 @@ def build_financial_model_workbook_artifact(
         source_prompt,
         r"(?:monthly\s+)?capex[^0-9£$€]*(?P<amount>[£$€]?\s*\d[\d,]*(?:\.\d+)?[kmKM]?)",
     )
-    capex_schedule = _capex_schedule_from_prompt(source_prompt)
+    capex_schedule = _capex_schedule_from_args(params) or _capex_schedule_from_prompt(source_prompt)
     capex_explicit_zero = capex_monthly == 0 or bool(re.search(r"\b(no|zero)\s+capex\b|\bcapex\s*(?:is|=|:)?\s*0\b", source_prompt, flags=re.IGNORECASE))
     bull_m12, bull_m18, bull_m24 = _scenario_targets(
         params,

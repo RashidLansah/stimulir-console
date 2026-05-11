@@ -40,6 +40,7 @@ from app.services.api_key_factory import (
 )
 from app.services.byok_storage import (
     EncryptedDbByokStorage,
+    retrieve_provider_keys,
     reset_byok_storage_cache,
     store_provider_keys,
 )
@@ -274,6 +275,16 @@ def test_store_provider_keys_returns_self_contained_arn(monkeypatch):
     # The license_id must be embedded between the prefix and the ciphertext
     body = arn[len("encdb-v1:"):]
     assert body.startswith(license_id + ":")
+
+
+def test_retrieve_provider_keys_reads_self_contained_encrypted_arn(monkeypatch):
+    monkeypatch.setenv("BYOK_STORAGE_BACKEND", "encrypted_db")
+    reset_byok_storage_cache()
+
+    license_id = str(uuid4())
+    arn = store_provider_keys(license_id, {"openai": "sk-test"})
+
+    assert retrieve_provider_keys(license_id, arn) == {"openai": "sk-test"}
 
 
 def test_store_provider_keys_rejects_empty_payload():
@@ -661,6 +672,66 @@ def test_byok_endpoint_persists_secret_arn(admin_user, env_signer_ed25519):
     assert body["secret_arn"].startswith("encdb-v1:")
     assert body["providers_set"] == ["anthropic", "openai"]
     assert row.byok_secret_arn == body["secret_arn"]
+
+
+def test_byok_metadata_endpoint_returns_safe_provider_metadata(admin_user, env_signer_ed25519):
+    license_id = uuid4()
+    secret_arn = store_provider_keys(str(license_id), {"openai": "sk-test-1234"})
+    row = _fake_license_row(
+        id=license_id,
+        status="active",
+        inference_mode="byo_keys",
+        api_key_hash="x" * 64,
+        byok_secret_arn=secret_arn,
+    )
+
+    fake_db = _make_fake_db()
+    fake_db.execute.return_value = _ExecuteResult(one=row)
+    app = _build_app(fake_db, admin_user)
+    with TestClient(app) as client:
+        response = client.get(f"/api/v1/licenses/{license_id}/byok")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["has_secret"] is True
+    assert body["providers"] == [
+        {
+            "provider": "openai",
+            "configured": True,
+            "key_hint": "...1234",
+            "fingerprint": body["providers"][0]["fingerprint"],
+        }
+    ]
+    assert body["providers"][0]["fingerprint"]
+    assert "sk-test" not in response.text
+
+
+def test_byok_delete_provider_removes_key(admin_user, env_signer_ed25519):
+    license_id = uuid4()
+    secret_arn = store_provider_keys(
+        str(license_id),
+        {"openai": "sk-test-1234", "anthropic": "ak-test-5678"},
+    )
+    row = _fake_license_row(
+        id=license_id,
+        status="active",
+        inference_mode="byo_keys",
+        api_key_hash="x" * 64,
+        byok_secret_arn=secret_arn,
+    )
+
+    fake_db = _make_fake_db()
+    fake_db.execute.return_value = _ExecuteResult(one=row)
+    app = _build_app(fake_db, admin_user)
+    with TestClient(app) as client:
+        response = client.delete(f"/api/v1/licenses/{license_id}/byok/openai")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [provider["provider"] for provider in body["providers"]] == ["anthropic"]
+    assert row.byok_secret_arn
+    assert retrieve_provider_keys(str(license_id), row.byok_secret_arn) == {"anthropic": "ak-test-5678"}
+    fake_db.commit.assert_awaited()
 
 
 def test_byok_endpoint_rejects_non_byo_keys_modes(admin_user, env_signer_ed25519):

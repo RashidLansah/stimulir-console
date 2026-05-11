@@ -1009,7 +1009,7 @@ def test_finance_chat_stream_uses_tool_intent_contract_for_financial_model_gener
     assert response.status_code == 200
     stream_turn_mock.assert_called_once()
     system_prompt = stream_turn_mock.call_args.kwargs["system_prompt"]
-    assert "generate_financial_model_workbook" in system_prompt
+    assert "run_choreo_financial_model_workbook" in system_prompt
     assert 'sourcePromptRef: "latest_user_message"' in system_prompt
     assert "<stream_delivery_contract>" not in system_prompt
     assert "emit a valid JSON tool_intents block" in system_prompt

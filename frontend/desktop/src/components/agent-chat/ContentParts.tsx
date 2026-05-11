@@ -5,8 +5,9 @@
  * file changes, status) in the order they arrived during streaming.
  *
  * This is the DenchClaw-quality interleaved rendering pattern:
- * reasoning → text → tool call → text → file change → text
- * all displayed inline in arrival order.
+ * reasoning → text → tool call → text → file change → text.
+ * Reasoning and analysis parts are hoisted to the top lane so the assistant's
+ * thinking affordance stays consistent across workspaces.
  */
 
 import React from 'react';
@@ -30,6 +31,7 @@ import { normalizeMarkdownForDisplay, parseInlineContentBlocks, stripArtifactMar
 import { buildWidgetSrcDoc } from './InlineArtifactWidget';
 import { ExtAppCardHost } from './ExtAppCardHost';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
+import { isChoreoSupervisorToolName, useChoreoSupervisorStatus } from './choreo-supervisor-status';
 
 // ─── Sub-components ──────────────────────────────────────────────────
 
@@ -88,22 +90,45 @@ function ToolCallBlock({
   onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
 }) {
   const hasInlineCards = Array.isArray(inlineCards) && inlineCards.length > 0;
-  const [expanded, setExpanded] = React.useState(hasInlineCards);
+  const isChoreoSupervisor = isChoreoSupervisorToolName(part.name || part.toolCallId);
+  const shouldAutoExpand = hasInlineCards && !isChoreoSupervisor;
+  const [expanded, setExpanded] = React.useState(shouldAutoExpand);
   const runningLabel = String(activeSkillName || part.name || 'Using tool').trim();
   const displayLabel = part.status === 'running' ? `${runningLabel}...` : part.name;
+  const choreoSupervisorStatus = useChoreoSupervisorStatus(
+    isChoreoSupervisor ? inlineCards : undefined,
+    part.status,
+  );
+  const effectiveStatus = isChoreoSupervisor ? choreoSupervisorStatus : part.status;
+  const statusLabel =
+    effectiveStatus === 'completed'
+      ? 'Complete'
+      : effectiveStatus === 'error'
+        ? 'Error'
+        : effectiveStatus === 'running'
+          ? 'Running'
+          : 'Pending';
+  const statusDotClass =
+    effectiveStatus === 'completed'
+      ? 'bg-emerald-500'
+      : effectiveStatus === 'error'
+        ? 'bg-rose-500'
+        : effectiveStatus === 'running'
+          ? 'bg-amber-500 animate-pulse'
+          : 'bg-muted-foreground/40';
 
   React.useEffect(() => {
-    if (hasInlineCards) {
+    if (shouldAutoExpand) {
       setExpanded(true);
     }
-  }, [hasInlineCards]);
+  }, [shouldAutoExpand]);
 
   const statusIcon =
-    part.status === 'completed' ? (
+    effectiveStatus === 'completed' ? (
       <CheckCircle className="h-3.5 w-3.5 text-emerald-600" />
-    ) : part.status === 'error' ? (
+    ) : effectiveStatus === 'error' ? (
       <XCircle className="h-3.5 w-3.5 text-red-600" />
-    ) : part.status === 'running' ? (
+    ) : effectiveStatus === 'running' ? (
       <Loader2 className="h-3.5 w-3.5 animate-spin text-primary/60" />
     ) : (
       <Wrench className="h-3.5 w-3.5 text-muted-foreground" />
@@ -133,6 +158,12 @@ function ToolCallBlock({
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs hover:bg-secondary/30 transition-colors"
       >
         {statusIcon}
+        {isChoreoSupervisor ? (
+          <span className="flex items-center gap-1.5 text-muted-foreground" aria-label={`Choreo status: ${statusLabel}`}>
+            <span className={cn('h-2 w-2 rounded-full', statusDotClass)} />
+            <span className="text-[11px]">{statusLabel}</span>
+          </span>
+        ) : null}
         {part.status === 'running' ? (
           <span className="font-medium text-foreground">{displayLabel}</span>
         ) : (
@@ -460,13 +491,26 @@ export function ContentParts({
   reasoningDurationSeconds,
   preserveTextFormatting,
 }: ContentPartsProps) {
-  if (!parts || parts.length === 0) return null;
+  const orderedParts = React.useMemo(
+    () => {
+      const indexedParts = (parts || []).map((part, index) => ({ part, index }));
+      const reasoningParts = indexedParts.filter(
+        ({ part }) => part.type === 'reasoning' || part.type === 'analysis',
+      );
+      const nonReasoningParts = indexedParts.filter(
+        ({ part }) => part.type !== 'reasoning' && part.type !== 'analysis',
+      );
+      return [...reasoningParts, ...nonReasoningParts];
+    },
+    [parts],
+  );
+  if (orderedParts.length === 0) return null;
   const skillName = String(activeSkillName || '').trim();
   const widgetLoadingLabel = skillName ? `Preparing ${skillName} widget...` : 'Preparing widget...';
 
   return (
     <div className={cn('space-y-0', className)}>
-      {parts.map((part, index) => {
+      {orderedParts.map(({ part, index }) => {
         const key = `part-${index}-${part.type}`;
         switch (part.type) {
           case 'text':

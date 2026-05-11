@@ -35,7 +35,8 @@ ACCOUNTINGCLI_PORT=8002
 DOCCLI_PORT=8003
 AGENT_PING_PORT=8091
 CHOREO_PORT=8080
-CODE_RUNTIME_PORT=2468
+AGENT_OS_RUNTIME_PORT="${AGENT_OS_RUNTIME_PORT:-2478}"
+CODE_RUNTIME_PORT="${AGENT_OS_RUNTIME_PORT}"
 HYBRIE_HOST_PORT="${HYBRIE_DOCKER_HOST_PORT:-8011}"
 
 is_port_listening() {
@@ -147,6 +148,11 @@ is_true() {
 is_embedded_health_ok() {
     local port="$1"
     docker-compose exec -T execution-engine sh -lc "curl -fsS http://localhost:${port}/health >/dev/null" >/dev/null 2>&1
+}
+
+is_backend_code_runtime_ok() {
+    local port="${AGENT_OS_RUNTIME_PORT:-2478}"
+    docker-compose exec -T backend sh -lc "curl -fsS -H \"Authorization: Bearer \${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}\" \"http://127.0.0.1:${port}/health\" >/dev/null" >/dev/null 2>&1
 }
 
 compose_service_container_id() {
@@ -281,11 +287,14 @@ verify_internal_service_routing() {
     esac
 }
 
-maybe_start_default_code_runtime() {
-    if is_true "${STIMULIR_START_CODE_RUNTIME:-true}"; then
-        start_code_runtime
-    else
-        log_info "Skipping code-runtime (set STIMULIR_START_CODE_RUNTIME=true to auto-start)"
+remove_legacy_code_runtime_container() {
+    local legacy_ids
+    legacy_ids="$(docker ps -aq \
+        --filter "label=com.docker.compose.project=stimulir-console" \
+        --filter "label=com.docker.compose.service=code-runtime" 2>/dev/null || true)"
+    if [ -n "$legacy_ids" ]; then
+        log_warn "Removing legacy standalone code-runtime container; Agent OS now runs embedded in backend"
+        docker rm -f $legacy_ids >/dev/null 2>&1 || true
     fi
 }
 
@@ -294,7 +303,6 @@ compose_down_all() {
     if ! docker-compose \
         --profile tools \
         --profile workers \
-        --profile code-runtime \
         --profile simulation \
         down --remove-orphans; then
         log_warn "Profile-aware compose down failed, retrying default down"
@@ -313,69 +321,6 @@ resolve_hybrie_server_image_tag() {
             | tr -d '\r' \
             | grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+(-ci)?$' \
             | grep -v '^latest$' \
-            | head -n1 \
-            || true
-        )"
-    fi
-
-    printf '%s' "$tag"
-}
-
-resolve_code_runtime_image_tag() {
-    local tag=""
-
-    if command -v python3 > /dev/null 2>&1; then
-        tag="$(
-            python3 - <<'PY' 2>/dev/null
-import json
-import re
-import urllib.parse
-import urllib.request
-
-scope = "repository:tosi-n/code-runtime:pull"
-token_url = "https://ghcr.io/token?" + urllib.parse.urlencode({"scope": scope})
-
-with urllib.request.urlopen(token_url, timeout=20) as response:
-    token_payload = json.load(response)
-
-token = token_payload.get("token") or token_payload.get("access_token")
-if not token:
-    raise SystemExit(0)
-
-request = urllib.request.Request(
-    "https://ghcr.io/v2/tosi-n/code-runtime/tags/list",
-    headers={"Authorization": f"Bearer {token}"},
-)
-with urllib.request.urlopen(request, timeout=20) as response:
-    payload = json.load(response)
-
-pattern = re.compile(r"^(\d+)\.(\d+)\.(\d+)(-ci)?$")
-tags = []
-for raw_tag in payload.get("tags", []):
-    tag = str(raw_tag).strip()
-    match = pattern.fullmatch(tag)
-    if not match:
-        continue
-    major, minor, patch, suffix = match.groups()
-    tags.append((int(major), int(minor), int(patch), 0 if suffix is None else -1, tag))
-
-if not tags:
-    raise SystemExit(0)
-
-tags.sort(reverse=True)
-print(tags[0][4], end="")
-PY
-        )"
-    fi
-
-    if [ -z "$tag" ] && command -v gh > /dev/null 2>&1; then
-        tag="$(
-            gh api -H "Accept: application/vnd.github+json" \
-                "repos/tosi-n/code-runtime/releases?per_page=20" \
-                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' 2>/dev/null \
-            | tr -d '\r' \
-            | sed 's/^v//' \
-            | grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+(-ci)?$' \
             | head -n1 \
             || true
         )"
@@ -613,18 +558,6 @@ load_env() {
         fi
     fi
 
-    if [ -z "${CODE_RUNTIME_IMAGE_TAG:-}" ] || [ "${CODE_RUNTIME_IMAGE_TAG:-}" = "auto" ]; then
-        local resolved_code_runtime_tag
-        resolved_code_runtime_tag="$(resolve_code_runtime_image_tag)"
-        if [ -n "$resolved_code_runtime_tag" ]; then
-            export CODE_RUNTIME_IMAGE_TAG="$resolved_code_runtime_tag"
-            log_info "Resolved CODE_RUNTIME_IMAGE_TAG=${CODE_RUNTIME_IMAGE_TAG} from GitHub releases"
-        else
-            export CODE_RUNTIME_IMAGE_TAG="${CODE_RUNTIME_IMAGE_TAG_FALLBACK:-0.1.22}"
-            log_info "Defaulting CODE_RUNTIME_IMAGE_TAG=${CODE_RUNTIME_IMAGE_TAG}"
-        fi
-    fi
-
     if [ -z "${CONSOLE_PUBLIC_ORIGIN:-}" ] || [ "${CONSOLE_PUBLIC_ORIGIN:-}" = "REPLACE_ME" ]; then
         export CONSOLE_PUBLIC_ORIGIN="http://${FRONTEND_HOST}:${FRONTEND_PORT}"
     fi
@@ -742,9 +675,17 @@ load_env() {
     fi
 
     if [ -z "${CODE_RUNTIME_BASE_URL:-}" ]; then
-        export CODE_RUNTIME_BASE_URL="http://localhost:${CODE_RUNTIME_PORT}"
+        export CODE_RUNTIME_BASE_URL="http://127.0.0.1:${AGENT_OS_RUNTIME_PORT}"
         log_info "Defaulting CODE_RUNTIME_BASE_URL=${CODE_RUNTIME_BASE_URL}"
     fi
+    export AGENT_OS_RUNTIME_ENABLED="${AGENT_OS_RUNTIME_ENABLED:-true}"
+    export AGENT_OS_RUNTIME_AUTOSTART="${AGENT_OS_RUNTIME_AUTOSTART:-true}"
+    export AGENT_OS_RUNTIME_PORT="${AGENT_OS_RUNTIME_PORT:-2478}"
+    export STIMULIR_AGENT_OS_S3_BUCKET="${STIMULIR_AGENT_OS_S3_BUCKET:-stimulir-agent-os-231127565109-eu-west-2}"
+    export STIMULIR_AGENT_OS_S3_PREFIX="${STIMULIR_AGENT_OS_S3_PREFIX:-agent-os}"
+    export STIMULIR_AGENT_OS_S3_REGION="${STIMULIR_AGENT_OS_S3_REGION:-eu-west-2}"
+    export CODE_RUNTIME_DEFAULT_AGENT="${CODE_RUNTIME_DEFAULT_AGENT:-pi}"
+    export CODE_RUNTIME_USE_REST_API="${CODE_RUNTIME_USE_REST_API:-true}"
 
     verify_oauth_secret_coverage
     verify_internal_service_routing
@@ -978,31 +919,9 @@ start_mailcli() {
 }
 
 start_code_runtime() {
-    log_section "Code Runtime (EngineeringOps)"
-    log_info "Starting code-runtime service..."
-    cd "$PROJECT_ROOT"
-
-    export CODE_RUNTIME_API_KEY CODE_RUNTIME_IMAGE_TAG HYBRIE_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY
-
-    docker-compose --profile code-runtime pull code-runtime
-    docker-compose --profile code-runtime up -d code-runtime
-
-    log_info "Waiting for code-runtime to be ready..."
-    local max_attempts=30
-    local attempt=0
-    local token="${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}"
-    while [ $attempt -lt $max_attempts ]; do
-        if curl -fsS -H "Authorization: Bearer ${token}" "http://localhost:${CODE_RUNTIME_PORT}/health" > /dev/null 2>&1; then
-            log_success "code-runtime is ready (API: http://localhost:${CODE_RUNTIME_PORT})"
-            return 0
-        fi
-        attempt=$((attempt + 1))
-        sleep 2
-    done
-
-    log_error "code-runtime failed to start within 60 seconds"
-    log_info "Check logs with: docker-compose --profile code-runtime logs code-runtime"
-    return 1
+    log_section "code-runtime (EngineeringOps)"
+    log_info "code-runtime is embedded in the backend API process and powered by Agent OS + Pi over HybrIE"
+    start_backend
 }
 
 start_oasis_simulation_service() {
@@ -1066,38 +985,47 @@ start_backend() {
     export BACKEND_APP_ROLE="$backend_app_role"
 
     export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
+    remove_legacy_code_runtime_container
 
-    # Auto-detect when the backend image is stale relative to requirements.txt
-    # (the most common cause of "ModuleNotFoundError" at startup is a new pip
-    # dependency added after the cached image was built).
+    # Auto-detect when the backend image is stale relative to runtime inputs
+    # installed at image build time.
     local _backend_should_rebuild=false
-    local _backend_req_file="backend/requirements.txt"
-    if [ -f "$_backend_req_file" ]; then
-        local _req_mtime
-        _req_mtime=$(stat -f %m "$_backend_req_file" 2>/dev/null \
-                     || stat -c %Y "$_backend_req_file" 2>/dev/null \
-                     || echo 0)
-        local _img_id
-        _img_id=$(docker-compose images backend -q 2>/dev/null | head -1)
-        if [ -z "$_img_id" ]; then
-            _backend_should_rebuild=true
-            log_info "Backend image not built yet — will build now"
-        else
-            local _img_created
-            _img_created=$(docker image inspect "$_img_id" --format '{{.Created}}' 2>/dev/null \
-                           | sed 's/\..*$//' \
-                           | sed 's/Z$//')
-            local _img_mtime=0
-            if [ -n "$_img_created" ]; then
-                _img_mtime=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$_img_created" "+%s" 2>/dev/null \
-                             || date -u -d "$_img_created" "+%s" 2>/dev/null \
-                             || echo 0)
-            fi
-            if [ "${_req_mtime:-0}" -gt "${_img_mtime:-0}" ] && [ "${_img_mtime:-0}" -gt 0 ]; then
-                _backend_should_rebuild=true
-                log_info "backend/requirements.txt changed since last image build — rebuilding"
-            fi
+    local _img_id
+    _img_id=$(docker-compose images backend -q 2>/dev/null | head -1)
+    if [ -z "$_img_id" ]; then
+        _backend_should_rebuild=true
+        log_info "Backend image not built yet — will build now"
+    else
+        local _img_created
+        _img_created=$(docker image inspect "$_img_id" --format '{{.Created}}' 2>/dev/null \
+                       | sed 's/\..*$//' \
+                       | sed 's/Z$//')
+        local _img_mtime=0
+        if [ -n "$_img_created" ]; then
+            _img_mtime=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$_img_created" "+%s" 2>/dev/null \
+                         || date -u -d "$_img_created" "+%s" 2>/dev/null \
+                         || echo 0)
         fi
+        for _watched_file in \
+            backend/requirements.txt \
+            backend/Dockerfile \
+            backend/entrypoint.sh \
+            backend/agent-os-runtime/package.json \
+            backend/agent-os-runtime/package-lock.json
+        do
+            if [ ! -f "$_watched_file" ]; then
+                continue
+            fi
+            local _watched_mtime
+            _watched_mtime=$(stat -f %m "$_watched_file" 2>/dev/null \
+                             || stat -c %Y "$_watched_file" 2>/dev/null \
+                             || echo 0)
+            if [ "${_watched_mtime:-0}" -gt "${_img_mtime:-0}" ] && [ "${_img_mtime:-0}" -gt 0 ]; then
+                _backend_should_rebuild=true
+                log_info "${_watched_file} changed since last backend image build — rebuilding"
+                break
+            fi
+        done
     fi
 
     if is_true "${STIMULIR_BUILD_BACKEND:-false}" || [ "$_backend_should_rebuild" = true ]; then
@@ -1322,11 +1250,11 @@ show_status() {
         echo -e "  Agent-Ping (embedded):  ${YELLOW}NOT RUNNING${NC}"
     fi
 
-    local code_runtime_token="${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}"
-    if curl -fsS -H "Authorization: Bearer ${code_runtime_token}" "http://localhost:${CODE_RUNTIME_PORT}/health" > /dev/null 2>&1; then
-        echo -e "  Code Runtime:           ${GREEN}RUNNING${NC} (http://localhost:${CODE_RUNTIME_PORT})"
+    local agent_os_port="${AGENT_OS_RUNTIME_PORT:-2478}"
+    if is_backend_code_runtime_ok; then
+        echo -e "  code-runtime:           ${GREEN}RUNNING${NC} (backend-local :${agent_os_port})"
     else
-        echo -e "  Code Runtime:           ${YELLOW}OPTIONAL/OFF${NC}"
+        echo -e "  code-runtime:           ${YELLOW}EMBEDDED/OFF${NC}"
     fi
 
     if curl -fsS "http://localhost:9010/health" > /dev/null 2>&1; then
@@ -1392,9 +1320,9 @@ usage() {
     echo "Usage: $0 [command]"
     echo ""
     echo "Commands:"
-    echo "  start         Start core services (default; includes code-runtime unless STIMULIR_START_CODE_RUNTIME=false)"
+    echo "  start         Start core services (Agent OS runtime is embedded in backend)"
     echo "  stop          Stop all services"
-    echo "  restart       Restart core services (includes code-runtime unless STIMULIR_START_CODE_RUNTIME=false)"
+    echo "  restart       Restart core services (Agent OS runtime is embedded in backend)"
     echo "  status        Show status of all services"
     echo "  logs          Show logs (add service name to filter)"
     echo ""
@@ -1403,7 +1331,8 @@ usage() {
     echo "  choreo        Start Choreo orchestration server"
     echo "  execution     Start execution-engine core (browser + agent-ping)"
     echo "  tools         Enable embedded tool APIs (mail/accounting/doc)"
-    echo "  code-runtime  Start code-runtime service (optional)"
+    echo "  agent-os      Start backend API with embedded Agent OS runtime"
+    echo "  code-runtime  Compatibility alias for agent-os"
     echo "  oasis         Start oasis simulation service (optional)"
     echo "  backend       Start only backend API"
     echo "  frontend      Start only frontend dev server"
@@ -1428,7 +1357,6 @@ main() {
             start_hybrie
             start_choreo
             start_execution_engine
-            maybe_start_default_code_runtime
             start_oasis_simulation_service
             start_backend
             start_backend_scheduler
@@ -1448,7 +1376,6 @@ main() {
             start_hybrie
             start_choreo
             start_execution_engine
-            maybe_start_default_code_runtime
             start_oasis_simulation_service
             start_backend
             start_backend_scheduler
@@ -1489,7 +1416,7 @@ main() {
             start_execution_tools
             show_status
             ;;
-        code-runtime)
+        agent-os|code-runtime)
             check_docker
             load_env
             start_code_runtime

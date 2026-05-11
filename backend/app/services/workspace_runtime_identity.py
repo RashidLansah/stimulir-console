@@ -38,8 +38,15 @@ _FILE_PATH_HINT_PATTERN = re.compile(
 )
 
 _CONNECTOR_PATTERNS = (
-    re.compile(r"\b(mcp|connector|integration|github|linear|notion|slack|jira)\b", re.IGNORECASE),
-    re.compile(r"\b(connect|use|query|read|sync|inspect)\b.*\b(github|linear|notion|jira|slack)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(mcp|connector|integrations?|github|linear|notion|slack|jira|gmail)\b|\bgoogle\s+(workspace|calendar|docs|sheets)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(connect|use|query|read|sync|inspect|check|status|reconnect)\b.*\b(github|linear|notion|jira|slack|gmail)\b"
+        r"|\b(connect|use|query|read|sync|inspect|check|status|reconnect)\b.*\bgoogle\s+(workspace|calendar|docs|sheets)\b",
+        re.IGNORECASE,
+    ),
 )
 
 _GIT_DELIVERY_PATTERNS = (
@@ -213,6 +220,20 @@ def infer_engineering_coding_intent(user_message: str) -> CodingIntent:
     has_root_cause = any(pattern.search(text) for pattern in _ROOT_CAUSE_PATTERNS)
     has_connector = any(pattern.search(text) for pattern in _CONNECTOR_PATTERNS)
     has_file_hint = bool(_FILE_PATH_HINT_PATTERN.search(text))
+
+    if has_connector and not any(
+        (
+            has_git_delivery,
+            has_test_verify,
+            has_refactor,
+            has_implementation,
+            has_explicit_implementation,
+            has_review,
+            has_file_hint,
+            has_root_cause,
+        )
+    ):
+        return "connector_use"
 
     if has_git_delivery:
         if has_implementation or has_file_hint:

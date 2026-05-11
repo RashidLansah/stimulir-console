@@ -18,6 +18,7 @@ Covers:
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -223,6 +224,116 @@ async def test_llm_spawner_builds_request_with_skill_system_prompt():
     assert "goal for contract-review" in captured_request["messages"][1]["content"]
     assert captured_request["metadata"]["choreo_task"] == "contract-review"
     assert captured_request["metadata"]["choreo_attempt"] == 1
+
+
+@pytest.mark.asyncio
+async def test_llm_spawner_preserves_internal_execution_metadata():
+    captured_request: dict[str, Any] = {}
+
+    async def chat(request):
+        captured_request["metadata"] = request.metadata
+        return _success_response("OK\n")
+
+    fake_router = MagicMock()
+    fake_router.chat = chat
+
+    async def loader(_capability_id):
+        return None
+
+    spawner = LLMSpawner(
+        router=fake_router,
+        skill_text_loader=loader,
+        metadata={"execution_mode": "local"},
+    )
+    await spawner.spawn(task=_worker("contract-review"), session_id="s1", attempt=1)
+
+    assert captured_request["metadata"]["execution_mode"] == "local"
+    assert captured_request["metadata"]["choreo_task"] == "contract-review"
+
+
+@pytest.mark.asyncio
+async def test_llm_spawner_retries_with_hybrie_supported_execution_mode():
+    calls: list[dict[str, Any]] = []
+
+    async def chat(request):
+        calls.append(dict(request.metadata))
+        if len(calls) == 1:
+            return _failure_response(
+                json.dumps(
+                    {
+                        "error": {
+                            "type": "invalid_request",
+                            "field": "x-hybrie-execution-mode",
+                            "message": "execution mode 'local' is not allowed",
+                            "supported_execution_modes": ["cloud"],
+                        }
+                    }
+                )
+            )
+        assert request.metadata["execution_mode"] == "cloud"
+        return _success_response("OK\n")
+
+    fake_router = MagicMock()
+    fake_router.chat = chat
+
+    async def loader(_capability_id):
+        return None
+
+    spawner = LLMSpawner(
+        router=fake_router,
+        skill_text_loader=loader,
+        metadata={"execution_mode": "local"},
+    )
+    handoff = await spawner.spawn(task=_worker("contract-review"), session_id="s1", attempt=1)
+
+    assert handoff.status is HandoffStatus.SUCCESS
+    assert [call["execution_mode"] for call in calls] == ["local", "cloud"]
+    assert calls[1]["choreo_task"] == "contract-review"
+
+
+@pytest.mark.asyncio
+async def test_llm_spawner_does_not_set_execution_mode_without_metadata():
+    captured_request: dict[str, Any] = {}
+
+    async def chat(request):
+        captured_request["metadata"] = request.metadata
+        return _success_response("OK\n")
+
+    fake_router = MagicMock()
+    fake_router.chat = chat
+
+    async def loader(_capability_id):
+        return None
+
+    spawner = LLMSpawner(router=fake_router, skill_text_loader=loader)
+    await spawner.spawn(task=_worker("contract-review"), session_id="s1", attempt=1)
+
+    assert "execution_mode" not in captured_request["metadata"]
+    assert captured_request["metadata"]["choreo_task"] == "contract-review"
+
+
+@pytest.mark.asyncio
+async def test_llm_spawner_passes_configured_model_hint_to_router():
+    captured_request: dict[str, Any] = {}
+
+    async def chat(request):
+        captured_request["model_hint"] = request.model_hint
+        return _success_response("OK\n")
+
+    fake_router = MagicMock()
+    fake_router.chat = chat
+
+    async def loader(_capability_id):
+        return None
+
+    spawner = LLMSpawner(
+        router=fake_router,
+        skill_text_loader=loader,
+        model_hint="MiniMaxAI/MiniMax-M2.5",
+    )
+    await spawner.spawn(task=_worker("contract-review"), session_id="s1", attempt=1)
+
+    assert captured_request["model_hint"] == "MiniMaxAI/MiniMax-M2.5"
 
 
 @pytest.mark.asyncio

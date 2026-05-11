@@ -1,0 +1,28 @@
+{
+  "id": "hybrie_usage_economics_calculator",
+  "name": "Hybrie Usage Economics Calculator",
+  "domain": "engineering_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "hybrie pricing",
+    "hybrie usage",
+    "hybrie usage economics",
+    "usage economics",
+    "token calculator",
+    "token economics",
+    "usage projection",
+    "pricing projection",
+    "cost projection",
+    "byok cost",
+    "byoc cost",
+    "hybrie native cloud",
+    "adaptive compute cost",
+    "openrouter pricing",
+    "model pricing catalog",
+    "seconds usage",
+    "calculate tokens"
+  ],
+  "output_format": "prose",
+  "requires_data": [],
+  "inline": false
+}

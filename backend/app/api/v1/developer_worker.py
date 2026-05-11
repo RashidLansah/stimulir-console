@@ -116,7 +116,7 @@ async def get_capabilities(
 async def list_agents(
     _: str = Depends(_require_engineering_ops_user_id),
 ):
-    """List available agents with credential/installation status from code-runtime."""
+    """List available agents with credential/installation status from the Agent OS runtime."""
     try:
         return await code_runtime_service.list_agents()
     except Exception as exc:
@@ -138,17 +138,15 @@ async def refresh_agent_credentials(
     current_user: dict = Depends(deps.get_current_user),
 ):
     """
-    Trigger credential refresh on code-runtime.
+    Trigger credential refresh on the Agent OS runtime.
 
-    This calls code-runtime's credential re-scan so it picks up tokens
-    from CLI logins (claude auth login / codex auth login) without a
-    server restart.
+    This keeps the existing endpoint shape for the frontend while the runtime
+    is backend-embedded Agent OS + Pi.
 
     Superadmin only — run after authenticating via CLI on the sandbox host.
     """
     try:
-        # POST /v1/credentials/refresh triggers code-runtime to re-scan
-        # config files (~/.claude.json, ~/.codex/auth.json, etc.)
+        # POST /v1/credentials/refresh is kept as a runtime compatibility hook.
         await code_runtime_service._request_json(
             method="POST",
             path="/v1/credentials/refresh",
@@ -170,7 +168,7 @@ async def refresh_agent_credentials(
             return {
                 "success": True,
                 "agents": agents,
-                "message": "Agent status refreshed (credential re-scan not supported on this code-runtime version).",
+                "message": "Agent status refreshed (credential refresh not supported on this Agent OS runtime version).",
             }
         except Exception as exc:
             raise _service_error(exc)
@@ -431,7 +429,7 @@ async def dispatch_task(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Dispatch a pending engineering_linear_issue task to the code-runtime agent (opencode).
+    Dispatch a pending engineering_linear_issue task to the Agent OS Pi runtime.
 
     Steps:
     1. Atomically lease the task (pending → leased)
@@ -545,7 +543,7 @@ async def dispatch_task(
 
     sandbox_session_id = mapping.sandbox_session_id
 
-    # 6. Ensure code-runtime session exists (may have expired upstream)
+    # 6. Ensure Agent OS runtime session exists (may have expired upstream)
     try:
         await code_runtime_service.ensure_remote_session(sandbox_session_id)
     except CodeRuntimeUnavailableError as exc:
@@ -634,7 +632,7 @@ async def dispatch_task(
         ) as trace:
             trace.set_model(
                 getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5"),
-                "code-runtime/opencode",
+                "agent-os/pi",
             )
             trace.set_title(f"EngineeringOps: {str(task.summary or '')[:72]}")
             await trace.log_user_message(f"Dispatched task {task.id}: {task.summary}")

@@ -6,6 +6,17 @@ import { ExtAppCardHost } from '@/components/agent-chat/ExtAppCardHost';
 import type { RuntimeExtAppCard } from '@/lib/api/capabilities';
 
 const executeSpy = vi.hoisted(() => vi.fn());
+const mockUseChoreoPlan = vi.hoisted(() => vi.fn<(...args: unknown[]) => any>(() => ({
+  plan: null,
+  handoffsByTask: {},
+  statuses: {},
+  quiescent: false,
+  andon: false,
+  lastEvent: null,
+  loading: false,
+  error: null,
+  refresh: vi.fn(),
+})));
 
 vi.mock('@/lib/api/capabilities', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api/capabilities')>();
@@ -16,6 +27,26 @@ vi.mock('@/lib/api/capabilities', async (importOriginal) => {
       execute: executeSpy,
     },
   };
+});
+
+vi.mock('@/lib/hooks/useChoreoPlan', () => ({
+  useChoreoPlan: (planId: string | null | undefined) => mockUseChoreoPlan(planId),
+}));
+
+beforeEach(() => {
+  executeSpy.mockReset();
+  mockUseChoreoPlan.mockReset();
+  mockUseChoreoPlan.mockReturnValue({
+    plan: null,
+    handoffsByTask: {},
+    statuses: {},
+    quiescent: false,
+    andon: false,
+    lastEvent: null,
+    loading: false,
+    error: null,
+    refresh: vi.fn(),
+  });
 });
 
 describe('ExtAppCardHost business profile onboarding card', () => {
@@ -239,7 +270,7 @@ describe('ExtAppCardHost capability-backed submit actions', () => {
             kind: 'primary',
             eventType: 'submit',
             payload: {
-              capabilityKey: 'run_growth_radar_search',
+              capabilityKey: 'run_choreo_growth_radar_search',
               platform: 'web_search',
               keywords: ['R-Consulting'],
               maxResults: 10,
@@ -262,7 +293,7 @@ describe('ExtAppCardHost capability-backed submit actions', () => {
     await waitFor(() => {
       expect(executeSpy).toHaveBeenCalledWith(
         expect.objectContaining({
-          key: 'run_growth_radar_search',
+          key: 'run_choreo_growth_radar_search',
           scope: expect.objectContaining({
             businessProfileId: 'bp-1',
             opsDomain: 'growth_ops',
@@ -317,6 +348,558 @@ describe('ExtAppCardHost sync status cards', () => {
 });
 
 describe('ExtAppCardHost financial model worker card', () => {
+  it('renders a pending Choreo workbook artifact from expected artifact metadata', () => {
+    mockUseChoreoPlan.mockReturnValue({
+      plan: {
+        plan_id: 'plan-1',
+        session_id: 'chat-1',
+        root_slug: 'finance-model',
+        goal: 'Build model',
+        summary: 'Financial model build',
+        andon: false,
+        handoffs: [],
+        statuses: {
+          'build-workbook': 'running',
+          'verify-workbook': 'pending',
+        },
+        plan: {
+          session_id: 'chat-1',
+          root_slug: 'finance-model',
+          goal: 'Build model',
+          summary: 'Financial model build',
+          tasks: [
+            {
+              name: 'build-workbook',
+              type: 'worker',
+              scoped_goal: '',
+              depends_on: [],
+              acceptance: [],
+              capability: 'generate_financial_model_workbook',
+              args: {},
+              max_attempts: 2,
+              timeout_seconds: 900,
+            },
+            {
+              name: 'verify-workbook',
+              type: 'verifier',
+              scoped_goal: '',
+              depends_on: ['build-workbook'],
+              acceptance: [],
+              capability: null,
+              args: {},
+              max_attempts: 1,
+              timeout_seconds: 300,
+            },
+          ],
+        },
+      },
+      handoffsByTask: {},
+      statuses: {
+        'build-workbook': 'running',
+        'verify-workbook': 'pending',
+      },
+      quiescent: false,
+      andon: false,
+      lastEvent: null,
+      loading: false,
+      error: null,
+      refresh: vi.fn(),
+    });
+
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-choreo-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'finance_ops',
+          mode: 'chat',
+        },
+        cardId: 'choreo-plan:plan-1',
+        type: 'choreo_orchestrate_plan',
+        status: 'in_progress',
+        title: 'Financial model build for 24-Month Financial Model (GBP)',
+        subtitle: 'Live handoff stream',
+        payload: {
+          planId: 'plan-1',
+          expectedArtifact: {
+            identifier: 'choreo-plan-plan-1:workbook',
+            title: '24-Month Financial Model (GBP)',
+            type: 'application/vnd.stimulir.workbook+json',
+            content: '',
+          },
+        },
+        actions: [],
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('Running')).toBeTruthy();
+    expect(screen.getByText('24-Month Financial Model (GBP)')).toBeTruthy();
+    expect(screen.queryByText('application/vnd.stimulir.workbook+json')).toBeNull();
+    expect(screen.getByText('Artifact queued')).toBeTruthy();
+  });
+
+  it('keeps hook order stable when a Choreo plan loads after the card renders', () => {
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-choreo-loading',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'finance_ops',
+          mode: 'chat',
+        },
+        cardId: 'choreo-plan:plan-loading',
+        type: 'choreo_orchestrate_plan',
+        status: 'in_progress',
+        title: 'Financial model build',
+        subtitle: 'Live handoff stream',
+        payload: {
+          planId: 'plan-loading',
+        },
+        actions: [],
+      },
+    ];
+
+    const renderView = () => (
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    const { rerender } = render(renderView());
+    expect(screen.getByText('Loading plan…')).toBeTruthy();
+
+    mockUseChoreoPlan.mockReturnValue({
+      plan: {
+        plan_id: 'plan-loading',
+        session_id: 'chat-1',
+        root_slug: 'finance-model',
+        goal: 'Build model',
+        summary: 'Financial model build',
+        andon: false,
+        handoffs: [],
+        statuses: {
+          'build-workbook': 'success',
+        },
+        plan: {
+          session_id: 'chat-1',
+          root_slug: 'finance-model',
+          goal: 'Build model',
+          summary: 'Financial model build',
+          tasks: [
+            {
+              name: 'build-workbook',
+              type: 'worker',
+              scoped_goal: '',
+              depends_on: [],
+              acceptance: [],
+              capability: 'generate_financial_model_workbook',
+              args: {},
+              max_attempts: 2,
+              timeout_seconds: 900,
+            },
+          ],
+        },
+      },
+      handoffsByTask: {},
+      statuses: {
+        'build-workbook': 'success',
+      },
+      quiescent: true,
+      andon: false,
+      lastEvent: null,
+      loading: false,
+      error: null,
+      refresh: vi.fn(),
+    });
+
+    expect(() => rerender(renderView())).not.toThrow();
+    expect(screen.getByText('Complete')).toBeTruthy();
+  });
+
+  it('does not render progress-card payloads as a second Choreo artifact', () => {
+    mockUseChoreoPlan.mockReturnValue({
+      plan: {
+        plan_id: 'plan-1',
+        session_id: 'chat-1',
+        root_slug: 'finance-model',
+        goal: 'Build model',
+        summary: 'Financial model build',
+        andon: false,
+        handoffs: [],
+        statuses: {
+          'build-workbook': 'success',
+          'verify-workbook': 'success',
+        },
+        plan: {
+          session_id: 'chat-1',
+          root_slug: 'finance-model',
+          goal: 'Build model',
+          summary: 'Financial model build',
+          tasks: [
+            {
+              name: 'build-workbook',
+              type: 'worker',
+              scoped_goal: '',
+              depends_on: [],
+              acceptance: [],
+              capability: 'generate_financial_model_workbook',
+              args: {},
+              max_attempts: 2,
+              timeout_seconds: 900,
+            },
+            {
+              name: 'verify-workbook',
+              type: 'verifier',
+              scoped_goal: '',
+              depends_on: ['build-workbook'],
+              acceptance: [],
+              capability: null,
+              args: {},
+              max_attempts: 1,
+              timeout_seconds: 300,
+            },
+          ],
+        },
+      },
+      handoffsByTask: {
+        'build-workbook': [
+          {
+            target: 'build-workbook',
+            attempt: 1,
+            status: 'success',
+            artifacts: [
+              {
+                identifier: 'workbook-1',
+                title: '24-Month Financial Model (GBP)',
+                type: 'application/vnd.stimulir.workbook+json',
+                content: '{"model":{"sheets":[]}}',
+              },
+              {
+                type: 'worker_dispatch_progress',
+                payload: {
+                  workerType: 'Financial Model Workbook',
+                  taskId: 'inv-1',
+                },
+              },
+            ],
+          },
+        ],
+      },
+      statuses: {
+        'build-workbook': 'success',
+        'verify-workbook': 'success',
+      },
+      quiescent: true,
+      andon: false,
+      lastEvent: null,
+      loading: false,
+      error: null,
+      refresh: vi.fn(),
+    });
+
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-choreo-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'finance_ops',
+          mode: 'chat',
+        },
+        cardId: 'choreo-plan:plan-1',
+        type: 'choreo_orchestrate_plan',
+        status: 'in_progress',
+        title: 'Financial model build for 24-Month Financial Model (GBP)',
+        subtitle: 'Live handoff stream',
+        payload: {
+          planId: 'plan-1',
+        },
+        actions: [],
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('24-Month Financial Model (GBP)')).toBeTruthy();
+    expect(screen.getByText('application/vnd.stimulir.workbook+json')).toBeTruthy();
+    expect(screen.queryByText('Generated artifact')).toBeNull();
+    expect(screen.queryByText('worker_dispatch_progress')).toBeNull();
+  });
+
+  it('does not label quiescent Choreo plans with failed handoffs as complete', () => {
+    mockUseChoreoPlan.mockReturnValue({
+      plan: {
+        plan_id: 'plan-1',
+        session_id: 'finance:session',
+        root_slug: 'finance-model-test',
+        goal: 'Build workbook',
+        summary: 'Financial model build',
+        andon: false,
+        handoffs: [],
+        statuses: {
+          'build-workbook': 'failure',
+          'verify-workbook': 'pending',
+        },
+        plan: {
+          session_id: 'finance:session',
+          root_slug: 'finance-model-test',
+          goal: 'Build workbook',
+          summary: 'Financial model build',
+          tasks: [
+            {
+              name: 'build-workbook',
+              type: 'worker',
+              scoped_goal: '',
+              depends_on: [],
+              acceptance: [],
+              capability: 'generate_financial_model_workbook',
+              args: {},
+              max_attempts: 2,
+              timeout_seconds: 900,
+            },
+            {
+              name: 'verify-workbook',
+              type: 'verifier',
+              scoped_goal: '',
+              depends_on: ['build-workbook'],
+              acceptance: [],
+              capability: null,
+              args: {},
+              max_attempts: 1,
+              timeout_seconds: 300,
+            },
+          ],
+        },
+      },
+      handoffsByTask: {
+        'build-workbook': [
+          {
+            task_name: 'build-workbook',
+            attempt: 2,
+            status: 'failure',
+            summary: 'assumption extraction failed',
+            artifacts: [],
+            notes: [],
+            follow_ups: [],
+            evidence: {},
+            failure_mode: 'unknown',
+            error_text: 'execution mode cloud is not allowed',
+          },
+        ],
+      },
+      statuses: {
+        'build-workbook': 'failure',
+        'verify-workbook': 'pending',
+      },
+      quiescent: true,
+      andon: false,
+      lastEvent: null,
+      loading: false,
+      error: null,
+      refresh: vi.fn(),
+    });
+
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-choreo-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'finance_ops',
+          mode: 'chat',
+        },
+        cardId: 'choreo-plan:plan-1',
+        type: 'choreo_orchestrate_plan',
+        status: 'in_progress',
+        title: 'Financial model build',
+        subtitle: 'Live handoff stream',
+        payload: { planId: 'plan-1' },
+        actions: [],
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('Completed with errors')).toBeTruthy();
+    expect(screen.getByText('failure')).toBeTruthy();
+    expect(screen.queryByText(/^Complete$/)).toBeNull();
+  });
+
+  it('replaces queued Growth worker dispatch cards with completed Choreo worker cards', () => {
+    mockUseChoreoPlan.mockReturnValue({
+      plan: {
+        plan_id: 'plan-growth-1',
+        session_id: 'growth:session',
+        root_slug: 'growth-content-chain',
+        goal: 'Generate content chain',
+        summary: 'Content Skill Graph dispatch',
+        andon: false,
+        handoffs: [],
+        statuses: {
+          'dispatch-content-chain': 'success',
+          'collect-content-chain': 'success',
+        },
+        plan: {
+          session_id: 'growth:session',
+          root_slug: 'growth-content-chain',
+          goal: 'Generate content chain',
+          summary: 'Content Skill Graph dispatch',
+          tasks: [
+            {
+              name: 'dispatch-content-chain',
+              type: 'worker',
+              scoped_goal: '',
+              depends_on: [],
+              acceptance: [],
+              capability: 'generate_growth_content_chain',
+              args: {},
+              max_attempts: 1,
+              timeout_seconds: 30,
+            },
+            {
+              name: 'collect-content-chain',
+              type: 'verifier',
+              scoped_goal: '',
+              depends_on: ['dispatch-content-chain'],
+              acceptance: [],
+              capability: null,
+              args: {},
+              max_attempts: 1,
+              timeout_seconds: 330,
+            },
+          ],
+        },
+      },
+      handoffsByTask: {
+        'dispatch-content-chain': [
+          {
+            task_name: 'dispatch-content-chain',
+            attempt: 1,
+            status: 'success',
+            summary: 'Content Skill Graph dispatched',
+            artifacts: [],
+            evidence: {
+              cards: [
+                {
+                  type: 'worker_dispatch_progress',
+                  title: 'Content Skill Graph dispatched',
+                  cardId: 'growth-content-chain:task-content-1',
+                  status: 'active',
+                  payload: {
+                    taskId: 'task-content-1',
+                    workerType: 'Content Skill Graph',
+                    keywords: ['Adaptive intelligence'],
+                  },
+                  subtitle: 'Growth worker',
+                  description: 'Queued Content Skill Graph for 8 platform(s)',
+                  actions: [],
+                },
+              ],
+            },
+          },
+        ],
+        'collect-content-chain': [
+          {
+            task_name: 'collect-content-chain',
+            attempt: 1,
+            status: 'success',
+            summary: 'Growth worker completed 1 task(s)',
+            artifacts: [],
+            evidence: {
+              cards: [
+                {
+                  type: 'growth_content_chain',
+                  title: 'Content chain ready',
+                  cardId: 'growth-worker-progress:task-content-1',
+                  status: 'complete',
+                  description: 'Generated 8 platform-native draft(s).',
+                  payload: {
+                    taskId: 'task-content-1',
+                    topic: 'Adaptive intelligence',
+                    artifactId: 'artifact-content-1',
+                    artifactName: 'Adaptive intelligence - Content Chain',
+                    markdownArtifact: {
+                      identifier: 'growth-content-chain-artifact-content-1',
+                      title: 'Adaptive intelligence - Content Chain',
+                      type: 'text/markdown',
+                      content: '# Adaptive intelligence\n',
+                    },
+                    platforms: ['x', 'linkedin'],
+                    platformOutputs: [
+                      { platform: 'x', title: 'Adaptive intelligence is anti-scaling', format: 'Thread' },
+                    ],
+                  },
+                  actions: [],
+                },
+              ],
+            },
+          },
+        ],
+      },
+      statuses: {
+        'dispatch-content-chain': 'success',
+        'collect-content-chain': 'success',
+      },
+      quiescent: true,
+      andon: false,
+      lastEvent: null,
+      loading: false,
+      error: null,
+      refresh: vi.fn(),
+    });
+
+    const cards: RuntimeExtAppCard[] = [
+      {
+        invocationId: 'inv-choreo-growth-1',
+        scope: {
+          businessProfileId: 'bp-1',
+          opsDomain: 'growth_ops',
+          mode: 'chat',
+        },
+        cardId: 'choreo-plan:plan-growth-1',
+        type: 'choreo_orchestrate_plan',
+        status: 'in_progress',
+        title: 'Content Skill Graph dispatch',
+        subtitle: 'Live handoff stream',
+        payload: { planId: 'plan-growth-1' },
+        actions: [],
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ExtAppCardHost cards={cards} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getAllByText('Adaptive intelligence - Content Chain').length).toBeGreaterThan(0);
+    expect(screen.getByText('Generated 8 platform-native draft(s).')).toBeTruthy();
+    expect(screen.queryByText('Artifact queued')).toBeNull();
+    expect(screen.queryByText('Content chain artifact')).toBeNull();
+  });
+
   it('renders queued workbook generation as an artifact placeholder', () => {
     const onOpenArtifact = vi.fn();
     const cards: RuntimeExtAppCard[] = [

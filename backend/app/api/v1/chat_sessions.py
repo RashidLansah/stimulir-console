@@ -6,14 +6,14 @@ from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api import deps, rbac
 from app.core.database import get_db
-from app.models.agent_trace import AgentChat, AgentMessage
+from app.models.agent_trace import AgentChat, AgentChatBranch, AgentMessage, MessageRole
 from app.models.business_operation import BusinessOperation
 from app.models.user import ProfileMember
 from app.services.context_studio_artifacts import (
@@ -96,6 +96,14 @@ class FrontendChatMessageOut(BaseModel):
     runtimeLane: Optional[str] = None
     runtimeLabel: Optional[str] = None
     contentParts: Optional[List[Dict[str, Any]]] = None
+    parentMessageId: Optional[str] = None
+    branchId: Optional[str] = None
+    sourceMessageId: Optional[str] = None
+    versionIndex: Optional[int] = None
+    turnIndex: Optional[int] = None
+    versionCount: Optional[int] = None
+    selectedVersionIndex: Optional[int] = None
+    siblingMessageIds: Optional[List[str]] = None
 
 
 class FrontendChatSessionOut(BaseModel):
@@ -121,6 +129,23 @@ class PersistArtifactRequest(BaseModel):
 class PersistArtifactResponse(BaseModel):
     success: bool
     message: FrontendChatMessageOut
+
+
+class EditChatMessageRequest(BaseModel):
+    content: str = Field(..., min_length=1)
+
+
+class RegenerateChatMessageRequest(BaseModel):
+    pass
+
+
+class BranchMutationResponse(BaseModel):
+    session: FrontendChatSessionOut
+    message: Optional[FrontendChatMessageOut] = None
+    branchId: str
+    replyToMessageId: Optional[str] = None
+    editedFromMessageId: Optional[str] = None
+    regeneratedFromMessageId: Optional[str] = None
 
 
 def _normalize_domain(value: Optional[str]) -> Optional[str]:
@@ -196,6 +221,71 @@ def _sort_messages(messages: List[AgentMessage]) -> List[AgentMessage]:
             getattr(m, "created_at", datetime.min),
         ),
     )
+
+
+def _message_id(value: Any) -> Optional[UUID]:
+    if value is None:
+        return None
+    try:
+        return UUID(str(value))
+    except Exception:
+        return None
+
+
+def _message_sibling_key(message: AgentMessage) -> tuple[str, Optional[UUID], UUID]:
+    source_id = _message_id(getattr(message, "source_message_id", None)) or message.id
+    return (_role_value(message), _message_id(getattr(message, "parent_message_id", None)), source_id)
+
+
+def _message_version_siblings(messages: List[AgentMessage], message: AgentMessage) -> List[AgentMessage]:
+    role, parent_id, source_id = _message_sibling_key(message)
+    siblings = [
+        item
+        for item in messages
+        if _role_value(item) == role
+        and _message_id(getattr(item, "parent_message_id", None)) == parent_id
+        and (_message_id(getattr(item, "source_message_id", None)) or item.id) == source_id
+    ]
+    return sorted(
+        siblings,
+        key=lambda item: (
+            int(getattr(item, "version_index", 0) or 0),
+            getattr(item, "created_at", datetime.min),
+            str(item.id),
+        ),
+    )
+
+
+def _materialize_branch_messages(chat: AgentChat) -> List[AgentMessage]:
+    messages = list(chat.messages or [])
+    if not messages:
+        return []
+
+    branches = list(getattr(chat, "branches", None) or [])
+    active_branch_id = _message_id(getattr(chat, "active_branch_id", None))
+    branch = next((item for item in branches if item.id == active_branch_id), None)
+    if branch is None:
+        return _sort_messages(messages)
+
+    by_id = {message.id: message for message in messages}
+    leaf_id = _message_id(getattr(branch, "active_leaf_message_id", None))
+    if leaf_id is None:
+        branch_messages = [message for message in messages if _message_id(getattr(message, "branch_id", None)) == branch.id]
+        if branch_messages:
+            leaf_id = _sort_messages(branch_messages)[-1].id
+    if leaf_id is None or leaf_id not in by_id:
+        return _sort_messages(messages)
+
+    path: List[AgentMessage] = []
+    seen: set[UUID] = set()
+    cursor_id = leaf_id
+    while cursor_id and cursor_id in by_id and cursor_id not in seen:
+        seen.add(cursor_id)
+        message = by_id[cursor_id]
+        path.append(message)
+        cursor_id = _message_id(getattr(message, "parent_message_id", None))
+    path.reverse()
+    return path or _sort_messages(messages)
 
 
 def _to_summary_lite(
@@ -427,7 +517,13 @@ def _frontend_message_reasoning(message: AgentMessage, payload: Optional[Dict[st
     return "\n".join(collected)
 
 
-def _to_frontend_message(chat: AgentChat, message: AgentMessage, *, session_key: str) -> FrontendChatMessageOut:
+def _to_frontend_message(
+    chat: AgentChat,
+    message: AgentMessage,
+    *,
+    session_key: str,
+    all_messages: Optional[List[AgentMessage]] = None,
+) -> FrontendChatMessageOut:
     raw_payload = message.json_response if isinstance(message.json_response, dict) else {}
     payload = _sanitize_frontend_payload(raw_payload)
     content_parts = payload.get("contentParts") if isinstance(payload.get("contentParts"), list) else None
@@ -442,6 +538,13 @@ def _to_frontend_message(chat: AgentChat, message: AgentMessage, *, session_key:
         ]
     if status == "error" and not _content_parts_have_visible_body(content_parts):
         content_parts = None
+    all_message_rows = all_messages if all_messages is not None else list(chat.messages or [])
+    siblings = _message_version_siblings(all_message_rows, message)
+    selected_version_index = 1
+    for index, sibling in enumerate(siblings, start=1):
+        if sibling.id == message.id:
+            selected_version_index = index
+            break
     return FrontendChatMessageOut(
         id=str(message.id),
         sessionId=session_key,
@@ -460,11 +563,20 @@ def _to_frontend_message(chat: AgentChat, message: AgentMessage, *, session_key:
         runtimeLane=str(payload.get("runtimeLane") or "").strip() or None,
         runtimeLabel=str(payload.get("runtimeLabel") or "").strip() or None,
         contentParts=content_parts,
+        parentMessageId=str(message.parent_message_id) if getattr(message, "parent_message_id", None) else None,
+        branchId=str(message.branch_id) if getattr(message, "branch_id", None) else None,
+        sourceMessageId=str(message.source_message_id) if getattr(message, "source_message_id", None) else None,
+        versionIndex=int(message.version_index) if getattr(message, "version_index", None) is not None else None,
+        turnIndex=int(message.turn_index) if getattr(message, "turn_index", None) is not None else None,
+        versionCount=len(siblings) if len(siblings) > 1 else None,
+        selectedVersionIndex=selected_version_index if len(siblings) > 1 else None,
+        siblingMessageIds=[str(item.id) for item in siblings] if len(siblings) > 1 else None,
     )
 
 
 def _to_frontend_session(chat: AgentChat, *, session_key: str) -> FrontendChatSessionOut:
-    ordered_messages = _sort_messages(list(chat.messages or []))
+    all_messages = list(chat.messages or [])
+    ordered_messages = _materialize_branch_messages(chat)
     updated_at = getattr(ordered_messages[-1], "created_at", None) if ordered_messages else None
     summary = _summary_for_chat(ordered_messages)
     operation = getattr(chat, "business_operation", None)
@@ -482,7 +594,10 @@ def _to_frontend_session(chat: AgentChat, *, session_key: str) -> FrontendChatSe
         title=_title_for_chat(chat, ordered_messages),
         mode="chat",
         status="active" if chat.status == "running" and not _is_stale_running_chat(chat) else "closed",
-        messages=[_to_frontend_message(chat, message, session_key=session_key) for message in ordered_messages],
+        messages=[
+            _to_frontend_message(chat, message, session_key=session_key, all_messages=all_messages)
+            for message in ordered_messages
+        ],
         context={"metadata": cleaned_metadata},
         createdAt=chat.created_at or datetime.utcnow(),
         updatedAt=updated_at or chat.completed_at or chat.created_at or datetime.utcnow(),
@@ -641,6 +756,112 @@ async def _member_profile_ids(db: AsyncSession, user_id: UUID) -> List[UUID]:
     return list(result.scalars().all())
 
 
+async def _load_owned_frontend_chat_by_key(
+    *,
+    session_key: str,
+    db: AsyncSession,
+    current_user: dict,
+    db_user: Any,
+) -> tuple[AgentChat, UUID, str, str]:
+    raw_user_id = str(current_user.get("id") or "").strip()
+    try:
+        user_id = UUID(raw_user_id)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid authenticated user") from exc
+
+    internal_key = build_internal_chat_session_key(user_id=raw_user_id, session_key=session_key)
+    stmt = (
+        select(AgentChat)
+        .where(AgentChat.communication_session_key == internal_key)
+        .options(
+            selectinload(AgentChat.messages).selectinload(AgentMessage.tool_calls),
+            selectinload(AgentChat.branches),
+            selectinload(AgentChat.business_operation),
+        )
+    )
+    chat = (await db.execute(stmt)).scalar_one_or_none()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    if chat.business_profile_id:
+        is_superadmin = bool(getattr(db_user, "is_superadmin", False))
+        if not is_superadmin:
+            memberships = await _member_profile_ids(db, user_id)
+            if chat.business_profile_id not in memberships:
+                raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    external_key = externalize_chat_session_key(
+        user_id=raw_user_id,
+        internal_key=str(chat.communication_session_key or session_key),
+    )
+    return chat, user_id, raw_user_id, external_key
+
+
+async def _load_owned_frontend_chat_by_id(
+    *,
+    session_id: UUID,
+    db: AsyncSession,
+    current_user: dict,
+    db_user: Any,
+) -> tuple[AgentChat, UUID, str]:
+    stmt = (
+        select(AgentChat)
+        .where(AgentChat.id == session_id)
+        .options(
+            selectinload(AgentChat.messages).selectinload(AgentMessage.tool_calls),
+            selectinload(AgentChat.branches),
+            selectinload(AgentChat.business_operation),
+        )
+    )
+    chat = (await db.execute(stmt)).scalar_one_or_none()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    user_id = UUID(current_user["id"])
+    is_superadmin = bool(getattr(db_user, "is_superadmin", False))
+    if not is_superadmin:
+        if chat.business_profile_id:
+            memberships = await _member_profile_ids(db, user_id)
+            if chat.business_profile_id not in memberships:
+                raise HTTPException(status_code=403, detail="Not a member of this business profile")
+        if not _frontend_session_belongs_to_user(chat, user_id):
+            raise HTTPException(status_code=403, detail="Not allowed to restore this chat session")
+
+    return chat, user_id, str(chat.id)
+
+
+async def _ensure_default_branch(db: AsyncSession, chat: AgentChat) -> AgentChatBranch:
+    branches = list(getattr(chat, "branches", None) or [])
+    active_branch_id = _message_id(getattr(chat, "active_branch_id", None))
+    branch = next((item for item in branches if item.id == active_branch_id), None)
+    if branch is not None:
+        return branch
+
+    messages = _sort_messages(list(chat.messages or []))
+    branch = AgentChatBranch(
+        chat_id=chat.id,
+        active_leaf_message_id=messages[-1].id if messages else None,
+    )
+    db.add(branch)
+    await db.flush()
+    chat.active_branch_id = branch.id
+    previous_id: UUID | None = None
+    for index, message in enumerate(messages):
+        if message.branch_id is None:
+            message.branch_id = branch.id
+        if message.parent_message_id is None and index > 0:
+            message.parent_message_id = previous_id
+        if message.source_message_id is None:
+            message.source_message_id = message.id
+        if message.version_index is None:
+            message.version_index = 1
+        if message.turn_index is None:
+            message.turn_index = max(0, index // 2)
+        previous_id = message.id
+    branches.append(branch)
+    return branch
+
+
 @router.get("/by-key/{session_key:path}", response_model=FrontendChatSessionOut)
 async def get_chat_session_by_key(
     session_key: str,
@@ -660,6 +881,7 @@ async def get_chat_session_by_key(
         .where(AgentChat.communication_session_key == internal_key)
         .options(
             selectinload(AgentChat.messages).selectinload(AgentMessage.tool_calls),
+            selectinload(AgentChat.branches),
             selectinload(AgentChat.business_operation),
         )
     )
@@ -676,6 +898,346 @@ async def get_chat_session_by_key(
 
     external_key = externalize_chat_session_key(user_id=raw_user_id, internal_key=str(chat.communication_session_key or session_key))
     return _to_frontend_session(chat, session_key=external_key)
+
+
+async def _next_message_sequence(db: AsyncSession, chat: AgentChat) -> int:
+    result = await db.execute(
+        select(func.max(AgentMessage.sequence_number)).where(AgentMessage.chat_id == chat.id)
+    )
+    return int(result.scalar_one_or_none() or -1) + 1
+
+
+def _next_sibling_version(messages: List[AgentMessage], *, role: str, parent_id: Optional[UUID], source_id: UUID) -> int:
+    versions = [
+        int(getattr(item, "version_index", 0) or 0)
+        for item in messages
+        if _role_value(item) == role
+        and _message_id(getattr(item, "parent_message_id", None)) == parent_id
+        and (_message_id(getattr(item, "source_message_id", None)) or item.id) == source_id
+    ]
+    return max(versions or [0]) + 1
+
+
+@router.post("/by-key/{session_key:path}/messages/{message_id}/edit", response_model=BranchMutationResponse)
+async def edit_chat_message_by_key(
+    session_key: str,
+    message_id: UUID,
+    request: EditChatMessageRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    chat, _user_id, _raw_user_id, external_key = await _load_owned_frontend_chat_by_key(
+        session_key=session_key,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    await _ensure_default_branch(db, chat)
+    messages = list(chat.messages or [])
+    original = next((item for item in messages if item.id == message_id), None)
+    if original is None:
+        raise HTTPException(status_code=404, detail="Chat message not found")
+    if _role_value(original) != "user":
+        raise HTTPException(status_code=400, detail="Only user messages can be edited")
+
+    parent_id = _message_id(getattr(original, "parent_message_id", None))
+    source_id = _message_id(getattr(original, "source_message_id", None)) or original.id
+    branch = AgentChatBranch(
+        chat_id=chat.id,
+        parent_branch_id=_message_id(getattr(original, "branch_id", None)) or chat.active_branch_id,
+        forked_from_message_id=original.id,
+        title=_clip_text(str(request.content or ""), 120),
+    )
+    db.add(branch)
+    await db.flush()
+    new_message = AgentMessage(
+        chat_id=chat.id,
+        branch_id=branch.id,
+        parent_message_id=parent_id,
+        source_message_id=source_id,
+        role=MessageRole.USER,
+        content=str(request.content or "").strip(),
+        sequence_number=await _next_message_sequence(db, chat),
+        version_index=_next_sibling_version(messages, role="user", parent_id=parent_id, source_id=source_id),
+        turn_index=int(original.turn_index) if getattr(original, "turn_index", None) is not None else None,
+    )
+    db.add(new_message)
+    await db.flush()
+    branch.active_leaf_message_id = new_message.id
+    branch.updated_at = datetime.utcnow()
+    chat.active_branch_id = branch.id
+    new_message_id = new_message.id
+    await db.commit()
+
+    refreshed = await _load_owned_frontend_chat_by_key(
+        session_key=session_key,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    chat = refreshed[0]
+    external_key = refreshed[3]
+    refreshed_message = next((item for item in list(chat.messages or []) if item.id == new_message_id), new_message)
+    return BranchMutationResponse(
+        session=_to_frontend_session(chat, session_key=external_key),
+        message=_to_frontend_message(chat, refreshed_message, session_key=external_key, all_messages=list(chat.messages or [])),
+        branchId=str(branch.id),
+        replyToMessageId=str(new_message.id),
+        editedFromMessageId=str(original.id),
+    )
+
+
+@router.post("/by-key/{session_key:path}/messages/{message_id}/regenerate", response_model=BranchMutationResponse)
+async def regenerate_chat_message_by_key(
+    session_key: str,
+    message_id: UUID,
+    _request: RegenerateChatMessageRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    chat, _user_id, _raw_user_id, external_key = await _load_owned_frontend_chat_by_key(
+        session_key=session_key,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    await _ensure_default_branch(db, chat)
+    messages = list(chat.messages or [])
+    original = next((item for item in messages if item.id == message_id), None)
+    if original is None:
+        raise HTTPException(status_code=404, detail="Chat message not found")
+    if _role_value(original) != "assistant":
+        raise HTTPException(status_code=400, detail="Only assistant messages can be regenerated")
+    parent_id = _message_id(getattr(original, "parent_message_id", None))
+    if parent_id is None:
+        raise HTTPException(status_code=400, detail="Assistant message has no parent user message")
+
+    branch = AgentChatBranch(
+        chat_id=chat.id,
+        parent_branch_id=_message_id(getattr(original, "branch_id", None)) or chat.active_branch_id,
+        forked_from_message_id=original.id,
+        active_leaf_message_id=parent_id,
+        title="Regenerated response",
+    )
+    db.add(branch)
+    await db.flush()
+    chat.active_branch_id = branch.id
+    await db.commit()
+
+    refreshed = await _load_owned_frontend_chat_by_key(
+        session_key=session_key,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    chat = refreshed[0]
+    external_key = refreshed[3]
+    return BranchMutationResponse(
+        session=_to_frontend_session(chat, session_key=external_key),
+        branchId=str(branch.id),
+        replyToMessageId=str(parent_id),
+        regeneratedFromMessageId=str(original.id),
+    )
+
+
+@router.post("/by-key/{session_key:path}/messages/{message_id}/select-version", response_model=FrontendChatSessionOut)
+async def select_chat_message_version_by_key(
+    session_key: str,
+    message_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    chat, _user_id, _raw_user_id, external_key = await _load_owned_frontend_chat_by_key(
+        session_key=session_key,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    await _ensure_default_branch(db, chat)
+    message = next((item for item in list(chat.messages or []) if item.id == message_id), None)
+    if message is None:
+        raise HTTPException(status_code=404, detail="Chat message not found")
+    branch_id = _message_id(getattr(message, "branch_id", None))
+    if branch_id is None:
+        raise HTTPException(status_code=400, detail="Selected message is not attached to a branch")
+    chat.active_branch_id = branch_id
+    branch = next((item for item in list(chat.branches or []) if item.id == branch_id), None)
+    if branch is not None:
+        # Selecting a sibling switches to that branch; if the branch has no
+        # descendant path beyond this message, make it the selected leaf.
+        if branch.active_leaf_message_id is None:
+            branch.active_leaf_message_id = message.id
+            branch.updated_at = datetime.utcnow()
+    await db.commit()
+
+    refreshed = await _load_owned_frontend_chat_by_key(
+        session_key=session_key,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    return _to_frontend_session(refreshed[0], session_key=refreshed[3])
+
+
+@router.post("/frontend/{session_id}/messages/{message_id}/edit", response_model=BranchMutationResponse)
+async def edit_chat_message_by_id(
+    session_id: UUID,
+    message_id: UUID,
+    request: EditChatMessageRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    chat, _user_id, session_key = await _load_owned_frontend_chat_by_id(
+        session_id=session_id,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    await _ensure_default_branch(db, chat)
+    messages = list(chat.messages or [])
+    original = next((item for item in messages if item.id == message_id), None)
+    if original is None:
+        raise HTTPException(status_code=404, detail="Chat message not found")
+    if _role_value(original) != "user":
+        raise HTTPException(status_code=400, detail="Only user messages can be edited")
+
+    parent_id = _message_id(getattr(original, "parent_message_id", None))
+    source_id = _message_id(getattr(original, "source_message_id", None)) or original.id
+    branch = AgentChatBranch(
+        chat_id=chat.id,
+        parent_branch_id=_message_id(getattr(original, "branch_id", None)) or chat.active_branch_id,
+        forked_from_message_id=original.id,
+        title=_clip_text(str(request.content or ""), 120),
+    )
+    db.add(branch)
+    await db.flush()
+    new_message = AgentMessage(
+        chat_id=chat.id,
+        branch_id=branch.id,
+        parent_message_id=parent_id,
+        source_message_id=source_id,
+        role=MessageRole.USER,
+        content=str(request.content or "").strip(),
+        sequence_number=await _next_message_sequence(db, chat),
+        version_index=_next_sibling_version(messages, role="user", parent_id=parent_id, source_id=source_id),
+        turn_index=int(original.turn_index) if getattr(original, "turn_index", None) is not None else None,
+    )
+    db.add(new_message)
+    await db.flush()
+    branch.active_leaf_message_id = new_message.id
+    branch.updated_at = datetime.utcnow()
+    chat.active_branch_id = branch.id
+    new_message_id = new_message.id
+    await db.commit()
+
+    refreshed = await _load_owned_frontend_chat_by_id(
+        session_id=session_id,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    chat = refreshed[0]
+    session_key = refreshed[2]
+    refreshed_message = next((item for item in list(chat.messages or []) if item.id == new_message_id), new_message)
+    return BranchMutationResponse(
+        session=_to_frontend_session(chat, session_key=session_key),
+        message=_to_frontend_message(chat, refreshed_message, session_key=session_key, all_messages=list(chat.messages or [])),
+        branchId=str(branch.id),
+        replyToMessageId=str(new_message_id),
+        editedFromMessageId=str(original.id),
+    )
+
+
+@router.post("/frontend/{session_id}/messages/{message_id}/regenerate", response_model=BranchMutationResponse)
+async def regenerate_chat_message_by_id(
+    session_id: UUID,
+    message_id: UUID,
+    _request: RegenerateChatMessageRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    chat, _user_id, session_key = await _load_owned_frontend_chat_by_id(
+        session_id=session_id,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    await _ensure_default_branch(db, chat)
+    original = next((item for item in list(chat.messages or []) if item.id == message_id), None)
+    if original is None:
+        raise HTTPException(status_code=404, detail="Chat message not found")
+    if _role_value(original) != "assistant":
+        raise HTTPException(status_code=400, detail="Only assistant messages can be regenerated")
+    parent_id = _message_id(getattr(original, "parent_message_id", None))
+    if parent_id is None:
+        raise HTTPException(status_code=400, detail="Assistant message has no parent user message")
+
+    branch = AgentChatBranch(
+        chat_id=chat.id,
+        parent_branch_id=_message_id(getattr(original, "branch_id", None)) or chat.active_branch_id,
+        forked_from_message_id=original.id,
+        active_leaf_message_id=parent_id,
+        title="Regenerated response",
+    )
+    db.add(branch)
+    await db.flush()
+    chat.active_branch_id = branch.id
+    await db.commit()
+
+    refreshed = await _load_owned_frontend_chat_by_id(
+        session_id=session_id,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    return BranchMutationResponse(
+        session=_to_frontend_session(refreshed[0], session_key=refreshed[2]),
+        branchId=str(branch.id),
+        replyToMessageId=str(parent_id),
+        regeneratedFromMessageId=str(original.id),
+    )
+
+
+@router.post("/frontend/{session_id}/messages/{message_id}/select-version", response_model=FrontendChatSessionOut)
+async def select_chat_message_version_by_id(
+    session_id: UUID,
+    message_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    db_user=Depends(rbac.get_db_user),
+):
+    chat, _user_id, _session_key = await _load_owned_frontend_chat_by_id(
+        session_id=session_id,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    await _ensure_default_branch(db, chat)
+    message = next((item for item in list(chat.messages or []) if item.id == message_id), None)
+    if message is None:
+        raise HTTPException(status_code=404, detail="Chat message not found")
+    branch_id = _message_id(getattr(message, "branch_id", None))
+    if branch_id is None:
+        raise HTTPException(status_code=400, detail="Selected message is not attached to a branch")
+    chat.active_branch_id = branch_id
+    branch = next((item for item in list(chat.branches or []) if item.id == branch_id), None)
+    if branch is not None and branch.active_leaf_message_id is None:
+        branch.active_leaf_message_id = message.id
+        branch.updated_at = datetime.utcnow()
+    await db.commit()
+
+    refreshed = await _load_owned_frontend_chat_by_id(
+        session_id=session_id,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
+    )
+    return _to_frontend_session(refreshed[0], session_key=refreshed[2])
 
 
 @router.post("/by-key/{session_key:path}/artifacts", response_model=PersistArtifactResponse)
@@ -698,6 +1260,7 @@ async def persist_chat_artifact_by_key(
         .where(AgentChat.communication_session_key == internal_key)
         .options(
             selectinload(AgentChat.messages).selectinload(AgentMessage.tool_calls),
+            selectinload(AgentChat.branches),
             selectinload(AgentChat.business_operation),
         )
     )

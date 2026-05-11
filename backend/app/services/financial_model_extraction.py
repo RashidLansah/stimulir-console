@@ -94,7 +94,10 @@ Schema (use these exact keys; the compiler reads them as-is):
   } | null,
 
   "monthlyCapex": <number> | null,
-  "capex": <number> | null
+  "capex": <number> | null,
+  "capexSchedule": [
+    { "month": <integer 1..60>, "amount": <number>, "label": <string> | null }
+  ] | null
 }
 
 Mapping hints when the user uses different language:
@@ -102,6 +105,8 @@ Mapping hints when the user uses different language:
 - "engineers / contractors / hires" → if the user names them Founder 1 / Founder 2 / FTE, use those slots; otherwise put them in postRaisePayroll.fte (sum) and leave founder1/founder2 null.
 - "marketing", "software", "tooling", "AWS", "legal", "office" → postRaiseNonPayrollOpEx.{marketing,software,legal,office}.
 - A single "total opex" with no breakdown → postRaiseNonPayrollOpEx.total.
+- "CAPEX: Month 1 equipment £5,000; Month 6 setup £10,000" → capexSchedule items with month and amount.
+- "monthly capex £1,000" → monthlyCapex.
 - "Bull / Bear / scenarios" without per-scenario numbers → leave scenarios null. Do not invent the bull/bear deltas.
 - "Pre-raise" cost structure goes to preRaise* keys; everything default-post if the user doesn't say.
 
@@ -151,6 +156,37 @@ def _drop_nulls(value: Any) -> Any:
     return value
 
 
+def _retry_metadata_for_supported_execution_mode(
+    error_text: str,
+    metadata: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Retry with the execution mode HybrIE says is supported.
+
+    The extractor is often run inside local Choreo where the reachable
+    HybrIE may only expose the local lane. Keep the first request
+    environment-driven, then adapt once from HybrIE's fail-closed error
+    instead of hardcoding a lane.
+    """
+    try:
+        payload = json.loads(str(error_text or ""))
+    except Exception:
+        return None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return None
+    if str(error.get("field") or "").strip().lower() != "x-hybrie-execution-mode":
+        return None
+    supported = error.get("supported_execution_modes")
+    if not isinstance(supported, list):
+        return None
+    current = str(metadata.get("execution_mode") or "").strip().lower()
+    for candidate in supported:
+        value = str(candidate or "").strip()
+        if value and value.lower() != current:
+            return {**metadata, "execution_mode": value}
+    return None
+
+
 async def extract_financial_model_assumptions(
     *,
     source_prompt: str,
@@ -185,20 +221,40 @@ async def extract_financial_model_assumptions(
         user_lines.append("Inline structured hints (already captured by the caller):")
         user_lines.extend(hint_lines)
 
-    request = InferenceRequest(
-        messages=[
-            {"role": "system", "content": _EXTRACTION_SYSTEM_PROMPT},
-            {"role": "user", "content": "\n".join(user_lines)},
-        ],
-        model_hint=model_hint,
-        max_tokens=max_tokens,
-        temperature=0.1,  # deterministic-ish extraction
-        response_format="json",
-        metadata={"choreo_role": "financial_model_extraction"},
-    )
+    request_metadata = {"choreo_role": "financial_model_extraction"}
+
+    def _build_request(metadata: dict[str, Any]) -> InferenceRequest:
+        return InferenceRequest(
+            messages=[
+                {"role": "system", "content": _EXTRACTION_SYSTEM_PROMPT},
+                {"role": "user", "content": "\n".join(user_lines)},
+            ],
+            model_hint=model_hint,
+            max_tokens=max_tokens,
+            temperature=0.1,  # deterministic-ish extraction
+            response_format="json",
+            metadata=metadata,
+        )
 
     active_router = router if router is not None else get_inference_router()
+    request = _build_request(request_metadata)
     response = await active_router.chat(request)
+
+    if not getattr(response, "success", False):
+        error_text = (
+            getattr(response, "raw_error", "extraction LLM call failed")
+            or "extraction LLM call failed"
+        )
+        retry_metadata = _retry_metadata_for_supported_execution_mode(
+            error_text,
+            request_metadata,
+        )
+        if retry_metadata is not None:
+            logger.info(
+                "financial_model_extraction: retrying with HybrIE-supported execution_mode=%s",
+                retry_metadata.get("execution_mode"),
+            )
+            response = await active_router.chat(_build_request(retry_metadata))
 
     if not getattr(response, "success", False):
         raise FinancialModelExtractionError(

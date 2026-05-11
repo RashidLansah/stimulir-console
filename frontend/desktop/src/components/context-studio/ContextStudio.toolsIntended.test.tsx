@@ -5,8 +5,13 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import { ContextStudio } from './ContextStudio';
 import { ToastProvider } from '@/components/ui/toaster';
 import { AppDialogProvider } from '@/components/ui/app-dialog';
+import { useAgentChat } from '@/lib/hooks/useAgentChat';
 
 const sendMessageSpy = vi.hoisted(() => vi.fn());
+const cancelStreamingSpy = vi.hoisted(() => vi.fn());
+const editQueuedChatRunSpy = vi.hoisted(() => vi.fn());
+const deleteQueuedChatRunSpy = vi.hoisted(() => vi.fn());
+const advanceQueuedChatRunSpy = vi.hoisted(() => vi.fn());
 const setPlatformModelModeSpy = vi.hoisted(() => vi.fn());
 const capabilitiesExecuteSpy = vi.hoisted(() => vi.fn());
 const setPinnedTrayCollapsedSpy = vi.hoisted(() => vi.fn());
@@ -49,11 +54,16 @@ vi.mock('@/lib/hooks/useAgentChat', () => ({
     isStreaming: false,
     error: null,
     pendingActions: [],
+    queuedChatRuns: [],
     executeAction: vi.fn(async () => ({ ok: true })),
     dismissAction: vi.fn(async () => ({ ok: true })),
     sendMessage: sendMessageSpy,
     createSession: vi.fn(async () => ({ id: 'sess-1' })),
     loadSession: vi.fn(async () => ({})),
+    cancelStreaming: cancelStreamingSpy,
+    editQueuedChatRun: editQueuedChatRunSpy,
+    deleteQueuedChatRun: deleteQueuedChatRunSpy,
+    advanceQueuedChatRun: advanceQueuedChatRunSpy,
   })),
 }));
 
@@ -102,6 +112,32 @@ vi.mock('@/lib/api/client', () => ({
 describe('ContextStudio tool pin visibility', () => {
   beforeEach(() => {
     sendMessageSpy.mockReset();
+    cancelStreamingSpy.mockReset();
+    editQueuedChatRunSpy.mockReset();
+    deleteQueuedChatRunSpy.mockReset();
+    advanceQueuedChatRunSpy.mockReset();
+    vi.mocked(useAgentChat).mockReset();
+    vi.mocked(useAgentChat).mockReturnValue({
+      session: { id: 'sess-1' },
+      messages: [],
+      isLoading: false,
+      isStreaming: false,
+      error: null,
+      pendingActions: [],
+      extAppCards: [],
+      queuedChatRuns: [],
+      executeAction: vi.fn(async () => ({ ok: true })),
+      dismissAction: vi.fn(async () => ({ ok: true })),
+      sendMessage: sendMessageSpy,
+      createSession: vi.fn(async () => ({ id: 'sess-1' })),
+      loadSession: vi.fn(async () => ({})),
+      cancelStreaming: cancelStreamingSpy,
+      editQueuedChatRun: editQueuedChatRunSpy,
+      deleteQueuedChatRun: deleteQueuedChatRunSpy,
+      advanceQueuedChatRun: advanceQueuedChatRunSpy,
+      setExtAppCards: vi.fn(),
+      persistArtifact: vi.fn(),
+    } as any);
     setPlatformModelModeSpy.mockReset();
     capabilitiesExecuteSpy.mockReset();
     setPinnedTrayCollapsedSpy.mockReset();
@@ -301,6 +337,133 @@ describe('ContextStudio tool pin visibility', () => {
       'Build a revenue dashboard for this month and highlight the main drivers.'
     );
     expect(sendMessageSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps the composer active and exposes stop/queue controls while streaming', async () => {
+    vi.mocked(useAgentChat).mockReturnValue({
+      session: { id: 'sess-1' },
+      messages: [
+        {
+          id: 'assistant-streaming',
+          sessionId: 'sess-1',
+          role: 'assistant',
+          content: 'Working',
+          status: 'streaming',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      isLoading: false,
+      isStreaming: true,
+      error: null,
+      pendingActions: [],
+      extAppCards: [],
+      queuedChatRuns: [],
+      executeAction: vi.fn(async () => ({ ok: true })),
+      dismissAction: vi.fn(async () => ({ ok: true })),
+      sendMessage: sendMessageSpy,
+      createSession: vi.fn(async () => ({ id: 'sess-1' })),
+      loadSession: vi.fn(async () => ({})),
+      cancelStreaming: cancelStreamingSpy,
+      editQueuedChatRun: editQueuedChatRunSpy,
+      deleteQueuedChatRun: deleteQueuedChatRunSpy,
+      advanceQueuedChatRun: advanceQueuedChatRunSpy,
+      setExtAppCards: vi.fn(),
+      persistArtifact: vi.fn(),
+    } as any);
+
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {},
+        }}
+      />
+    );
+
+    const stopButton = screen.getByRole('button', { name: 'Stop active chat run' }) as HTMLButtonElement;
+    expect(stopButton.disabled).toBe(false);
+    fireEvent.click(stopButton);
+    expect(cancelStreamingSpy).toHaveBeenCalledTimes(1);
+
+    const textarea = screen.getByPlaceholderText('Message Stimulir...') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: 'next step' } });
+
+    const queueButton = screen.getByRole('button', { name: 'Queue message' }) as HTMLButtonElement;
+    expect(queueButton.disabled).toBe(false);
+    fireEvent.keyDown(textarea, { key: 'Enter', code: 'Enter' });
+
+    await waitFor(() => {
+      expect(sendMessageSpy).toHaveBeenCalled();
+      expect(sendMessageSpy.mock.calls[0]?.[0]).toBe('next step');
+    });
+  });
+
+  it('shows queued chat runs with edit, advance, and delete controls', async () => {
+    vi.mocked(useAgentChat).mockReturnValue({
+      session: { id: 'sess-1' },
+      messages: [],
+      isLoading: false,
+      isStreaming: true,
+      error: null,
+      pendingActions: [],
+      extAppCards: [],
+      queuedChatRuns: [
+        {
+          id: 'run-queued-1',
+          session_key: 'sess-1',
+          domain: 'finance',
+          mode: 'chat',
+          status: 'queued',
+          queue_position: 1,
+          stop_requested: false,
+          latest_user_message: 'make this an artifact too',
+        },
+      ],
+      executeAction: vi.fn(async () => ({ ok: true })),
+      dismissAction: vi.fn(async () => ({ ok: true })),
+      sendMessage: sendMessageSpy,
+      createSession: vi.fn(async () => ({ id: 'sess-1' })),
+      loadSession: vi.fn(async () => ({})),
+      cancelStreaming: cancelStreamingSpy,
+      editQueuedChatRun: editQueuedChatRunSpy,
+      deleteQueuedChatRun: deleteQueuedChatRunSpy,
+      advanceQueuedChatRun: advanceQueuedChatRunSpy,
+      setExtAppCards: vi.fn(),
+      persistArtifact: vi.fn(),
+    } as any);
+
+    renderStudio(
+      <ContextStudio
+        workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
+        chat={{
+          transport: 'finance',
+          sessionTopicId: 'topic-1',
+          sessionMetadata: {},
+        }}
+      />
+    );
+
+    expect(screen.getByText('Queued messages')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run next' }));
+    await waitFor(() => {
+      expect(advanceQueuedChatRunSpy).toHaveBeenCalledWith('run-queued-1');
+    });
+
+    fireEvent.change(screen.getByLabelText('Edit queued message'), {
+      target: { value: 'make this an editable artifact too' },
+    });
+    fireEvent.keyDown(screen.getByLabelText('Edit queued message'), { key: 'Enter', code: 'Enter' });
+    await waitFor(() => {
+      expect(editQueuedChatRunSpy).toHaveBeenCalledWith('run-queued-1', 'make this an editable artifact too');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete queued message' }));
+    await waitFor(() => {
+      expect(deleteQueuedChatRunSpy).toHaveBeenCalledWith('run-queued-1');
+    });
   });
 
   it('autosizes the composer textarea for multiline input and scrolls at the height cap', async () => {

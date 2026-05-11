@@ -64,7 +64,7 @@ export interface ExtAppFieldOption {
 
 export interface ExtAppFieldDefinition {
   id: string;
-  type: 'text' | 'textarea' | 'number' | 'select' | 'radio' | 'hidden';
+  type: 'text' | 'password' | 'textarea' | 'number' | 'select' | 'radio' | 'hidden';
   label: string;
   description?: string;
   placeholder?: string;

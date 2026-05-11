@@ -94,7 +94,8 @@ locals {
   downloads_domain                = "downloads.${var.root_domain}"
   service_discovery_namespace     = trimspace(var.service_discovery_namespace) != "" ? trimspace(var.service_discovery_namespace) : "${var.environment}.stimulir.internal"
   api_internal_url                = "http://stimulir-api.${local.service_discovery_namespace}:8000"
-  code_runtime_internal_url       = "http://stimulir-code-runtime.${local.service_discovery_namespace}:2468"
+  agent_os_runtime_url            = "http://127.0.0.1:2478"
+  agent_os_s3_bucket              = "stimulir-agent-os-231127565109-eu-west-2"
   choreo_internal_url             = "http://stimulir-choreo.${local.service_discovery_namespace}:8080"
   execution_engine_internal_host  = "stimulir-execution-engine.${local.service_discovery_namespace}"
   execution_engine_internal_url   = "http://${local.execution_engine_internal_host}"
@@ -112,8 +113,6 @@ locals {
     "stimulir-worker-bookkeeper",
     "stimulir-worker-growth",
     "stimulir-scheduler",
-    "stimulir-code-runtime",
-    # Keep repository while historical images remain; can delete after explicit purge.
     "stimulir-sandbox-agent",
     "stimulir-choreo",
     # Keep repository while historical images remain; can delete after explicit purge.
@@ -171,12 +170,23 @@ locals {
     PLAID_SYNC_SCHEDULER_ENABLED                  = var.enable_plaid_sync_scheduler ? "true" : "false"
     TRUELAYER_CONSENT_REMINDER_ENABLED            = var.enable_truelayer_consent_reminder ? "true" : "false"
     ENGINEERING_OPS_ENABLED                       = "true"
-    CODE_RUNTIME_DEFAULT_AGENT                    = "opencode"
+    AGENT_OS_RUNTIME_ENABLED                      = "true"
+    AGENT_OS_RUNTIME_AUTOSTART                    = "true"
+    AGENT_OS_RUNTIME_HOST                         = "127.0.0.1"
+    AGENT_OS_RUNTIME_PORT                         = "2478"
+    AGENT_OS_RUNTIME_PROVIDER                     = "hybrie"
+    AGENT_OS_RUNTIME_MODEL                        = "MiniMaxAI/MiniMax-M2.5"
+    AGENT_OS_RUNTIME_THINKING_LEVEL               = "off"
+    AGENT_OS_RUNTIME_HYBRIE_BASE_URL              = local.hybrie_internal_url
+    STIMULIR_AGENT_OS_S3_BUCKET                   = local.agent_os_s3_bucket
+    STIMULIR_AGENT_OS_S3_PREFIX                   = "agent-os/${var.environment}"
+    STIMULIR_AGENT_OS_S3_REGION                   = var.aws_region
+    CODE_RUNTIME_DEFAULT_AGENT                    = "pi"
     CODE_RUNTIME_DEFAULT_MODEL                    = "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5"
     CODE_RUNTIME_DEFAULT_PERMISSION_MODE          = "bypass"
     CODE_RUNTIME_DEFAULT_AGENT_MODE               = "build"
     CODE_RUNTIME_TIMEOUT_SECONDS                  = "90"
-    CODE_RUNTIME_BASE_URL                         = local.code_runtime_internal_url
+    CODE_RUNTIME_BASE_URL                         = local.agent_os_runtime_url
     CODE_RUNTIME_USE_REST_API                     = "true"
     HYBRIE_API_URL                                = local.hybrie_internal_url
     HYBRIE_ENDPOINT                               = local.hybrie_internal_url
@@ -295,33 +305,6 @@ locals {
         # Keep one API task when APP_ROLE=all to avoid duplicate background loops.
         max_capacity       = 1
         cpu_target         = 55
-        memory_target      = 70
-        scale_in_cooldown  = 120
-        scale_out_cooldown = 60
-      }
-    }
-    "stimulir-code-runtime" = {
-      image         = "${try(module.ecr.repository_urls["stimulir-code-runtime"], "")}:${var.image_tag}"
-      cpu           = 512
-      memory        = 1024
-      port          = 2468
-      desired_count = var.code_runtime_desired_count
-      environment = merge(local.runtime_env_base, {
-        APP_ROLE                           = "api"
-        CODING_RUNTIME_MODEL               = "MiniMaxAI/MiniMax-M2.5"
-        OPENAI_BASE_URL                    = "${local.hybrie_internal_url}/v1"
-        STIMULIR_BACKEND_INTERNAL_BASE_URL = local.api_internal_url
-      })
-      secrets = {
-        # Compatibility bridge: notification secret still stores the old key name.
-        CODE_RUNTIME_API_KEY              = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
-        OPENAI_API_KEY                    = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
-        STIMULIR_BACKEND_INTERNAL_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
-      }
-      autoscaling = {
-        min_capacity       = 1
-        max_capacity       = 2
-        cpu_target         = 60
         memory_target      = 70
         scale_in_cooldown  = 120
         scale_out_cooldown = 60
@@ -586,8 +569,9 @@ module "vpc" {
 module "iam" {
   source = "../../modules/iam"
 
-  name_prefix = local.name_prefix
-  tags        = local.tags
+  name_prefix                   = local.name_prefix
+  agent_os_workspace_bucket_arn = "arn:aws:s3:::${local.agent_os_s3_bucket}"
+  tags                          = local.tags
 }
 
 module "ecr" {
@@ -940,7 +924,7 @@ resource "aws_security_group_rule" "alb_to_agent_auth_ecs_novnc" {
 
 # Allow ECS services to talk to each other via Cloud Map service discovery.
 # Without this, the API can't reach internal dependencies like Choreo, browser-services,
-# code-runtime, or agent-ping, and the UI may report workers as "down".
+# or agent-ping, and the UI may report workers as "down".
 resource "aws_security_group_rule" "ecs_to_ecs_api" {
   type                     = "ingress"
   description              = "Allow ECS tasks to reach API tasks (8000)"
@@ -976,16 +960,6 @@ resource "aws_security_group_rule" "ecs_to_ecs_browser_service" {
   description              = "Allow ECS tasks to reach browser-services (8888)"
   from_port                = 8888
   to_port                  = 8888
-  protocol                 = "tcp"
-  security_group_id        = module.ecs.service_security_group_id
-  source_security_group_id = module.ecs.service_security_group_id
-}
-
-resource "aws_security_group_rule" "ecs_to_ecs_code_runtime" {
-  type                     = "ingress"
-  description              = "Allow ECS tasks to reach code-runtime (2468)"
-  from_port                = 2468
-  to_port                  = 2468
   protocol                 = "tcp"
   security_group_id        = module.ecs.service_security_group_id
   source_security_group_id = module.ecs.service_security_group_id

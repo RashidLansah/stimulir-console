@@ -22,9 +22,10 @@ Design choices:
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
-from typing import Awaitable, Callable, Protocol
+from typing import Any, Awaitable, Callable, Protocol
 
 from app.services.choreo_orchestrate.handoff import (
     Handoff,
@@ -65,6 +66,36 @@ _HEADING_VERDICT_RE = re.compile(
     r"^\s*#{1,6}\s*(?:verdict|verification)\s*$\s*\n\s*([A-Za-z][A-Za-z0-9\-_]*)\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
+
+
+def _retry_metadata_for_supported_execution_mode(
+    error_text: str,
+    metadata: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Use HybrIE's fail-closed mode error as the source of truth.
+
+    Local dev can expose only `local`, while hosted routes can expose only
+    `cloud`. Rather than hardcoding either lane, retry once with the first
+    mode HybrIE explicitly advertises as supported.
+    """
+    try:
+        payload = json.loads(str(error_text or ""))
+    except Exception:
+        return None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return None
+    if str(error.get("field") or "").strip().lower() != "x-hybrie-execution-mode":
+        return None
+    supported = error.get("supported_execution_modes")
+    if not isinstance(supported, list):
+        return None
+    current = str(metadata.get("execution_mode") or "").strip().lower()
+    for candidate in supported:
+        value = str(candidate or "").strip()
+        if value and value.lower() != current:
+            return {**metadata, "execution_mode": value}
+    return None
 
 
 class _RouterProtocol(Protocol):
@@ -174,6 +205,7 @@ class LLMSpawner:
         temperature: float = _DEFAULT_TEMPERATURE,
         model_hint: str | None = None,
         provider_hint: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         self._router = router
         self._skill_text_loader = skill_text_loader or _default_skill_text_loader
@@ -181,6 +213,7 @@ class LLMSpawner:
         self._temperature = temperature
         self._model_hint = model_hint
         self._provider_hint = provider_hint
+        self._metadata = dict(metadata or {})
 
     async def _resolved_router(self):
         if self._router is not None:
@@ -222,24 +255,44 @@ class LLMSpawner:
             arg_lines = "\n".join(f"  {k}: {v}" for k, v in task.args.items())
             user_content = f"{task.scoped_goal}\n\nargs:\n{arg_lines}"
 
-        request = InferenceRequest(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-            model_hint=self._model_hint,
-            provider_hint=self._provider_hint,
-            max_tokens=self._max_tokens,
-            temperature=self._temperature,
-            metadata={
-                "choreo_task": task.name,
-                "choreo_session_id": session_id,
-                "choreo_attempt": attempt,
-            },
-        )
+        request_metadata = {
+            **self._metadata,
+            "choreo_task": task.name,
+            "choreo_session_id": session_id,
+            "choreo_attempt": attempt,
+        }
+
+        def _build_request(metadata: dict[str, Any]):
+            return InferenceRequest(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                model_hint=self._model_hint,
+                provider_hint=self._provider_hint,
+                max_tokens=self._max_tokens,
+                temperature=self._temperature,
+                metadata=metadata,
+            )
+
+        request = _build_request(request_metadata)
 
         router = await self._resolved_router()
         response = await router.chat(request)
+
+        if not getattr(response, "success", False):
+            error_text = getattr(response, "raw_error", "LLM request failed") or "LLM request failed"
+            retry_metadata = _retry_metadata_for_supported_execution_mode(
+                error_text,
+                request_metadata,
+            )
+            if retry_metadata is not None:
+                logger.info(
+                    "LLMSpawner: retrying task=%s with HybrIE-supported execution_mode=%s",
+                    task.name,
+                    retry_metadata.get("execution_mode"),
+                )
+                response = await router.chat(_build_request(retry_metadata))
 
         if not getattr(response, "success", False):
             error_text = getattr(response, "raw_error", "LLM request failed") or "LLM request failed"

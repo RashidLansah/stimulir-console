@@ -7,6 +7,10 @@ Priority cascade:
 1. Task-level override  (task.extracted_data.agent_preference)
 2. Business-level override  (business_settings.ai_workspace_overrides.engineering_agent)
 3. Platform default  (settings.CODE_RUNTIME_DEFAULT_AGENT)
+
+The current runtime is the in-repo Agent OS TypeScript runtime, and Pi is the
+only supported execution agent. Older OpenCode/Claude/Codex preferences are
+accepted as aliases so stale business/task settings do not route around Agent OS.
 """
 from __future__ import annotations
 
@@ -23,24 +27,19 @@ from app.models.task import Task
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_AGENTS = {"opencode", "claude", "codex"}
-DEFAULT_AGENT = "opencode"
+SUPPORTED_AGENTS = {"pi"}
+DEFAULT_AGENT = "pi"
 
-# Maps agent name → code-runtime naming convention
-# API keys are configured on the code-runtime server via env vars
-# (ANTHROPIC_API_KEY, OPENAI_API_KEY), not in Stimulir.
 AGENT_DISPLAY_NAMES = {
-    "opencode": "OpenCode",
-    "claude": "Claude Code",
-    "codex": "Codex",
+    "pi": "Pi",
 }
 
 
 def _normalize_agent(value: Any) -> Optional[str]:
     raw = str(value or "").strip().lower()
-    # Normalize aliases to code-runtime naming
-    if raw == "claude-code":
-        raw = "claude"
+    # Normalize legacy agent preferences to the Agent OS Pi runtime.
+    if raw in {"opencode", "open-code", "claude", "claude-code", "codex"}:
+        raw = "pi"
     if raw in SUPPORTED_AGENTS:
         return raw
     return None

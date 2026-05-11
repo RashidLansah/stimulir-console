@@ -200,7 +200,7 @@ export const topicsApi = {
     const scopedBusinessProfileId = resolveGrowthBusinessProfileId(businessProfileId);
     if (scopedBusinessProfileId) {
       const response = await capabilitiesApi.execute({
-        key: 'run_growth_radar',
+        key: 'run_choreo_growth_radar',
         scope: {
           businessProfileId: scopedBusinessProfileId,
           opsDomain: 'growth_ops',
@@ -579,7 +579,7 @@ export const growthOpsApi = {
 
   runRadar: async (payload: { topic_ids?: string[]; platforms?: string[]; business_profile_id: string }): Promise<{ success: boolean; message: string }> => {
     const response = await capabilitiesApi.execute({
-      key: 'run_growth_radar',
+      key: 'run_choreo_growth_radar',
       scope: {
         businessProfileId: payload.business_profile_id,
         opsDomain: 'growth_ops',
@@ -629,7 +629,7 @@ export const contentChainApi = {
     };
     if (scopedBusinessProfileId) {
       const response = await capabilitiesApi.execute({
-        key: 'generate_growth_content_chain',
+        key: 'run_choreo_growth_content_chain',
         scope: growthCapabilityScope(scopedBusinessProfileId),
         args,
         confirmed: true,
@@ -672,7 +672,7 @@ export const growthResearchApi = {
     };
     if (scopedBusinessProfileId) {
       const response = await capabilitiesApi.execute({
-        key: 'run_growth_research',
+        key: 'run_choreo_growth_research',
         scope: growthCapabilityScope(scopedBusinessProfileId),
         args,
         confirmed: true,
@@ -1290,7 +1290,7 @@ export const experimentsApi = {
     const scopedBusinessProfileId = resolveGrowthBusinessProfileId(options?.businessProfileId);
     if (scopedBusinessProfileId) {
       const response = await capabilitiesApi.execute({
-        key: 'run_growth_experiment',
+        key: 'run_choreo_growth_experiment',
         scope: {
           businessProfileId: scopedBusinessProfileId,
           opsDomain: 'growth_ops',

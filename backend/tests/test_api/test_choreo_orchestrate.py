@@ -14,6 +14,7 @@ Multi-tenancy
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
@@ -357,6 +358,119 @@ async def test_publish_plan_returns_201_when_event_emission_fails(monkeypatch):
     assert resp.json()["event_id"] is None
 
 
+# --------------------------- GET /plans ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_list_plans_active_only_overfetches_and_parses_json_string_state(monkeypatch):
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "_assert_user_in_profile",
+        _noop_member_assert,
+    )
+
+    now = datetime.now(timezone.utc)
+    terminal_row = MagicMock()
+    terminal_row.id = uuid4()
+    terminal_row.session_id = "finance:terminal"
+    terminal_row.root_slug = "terminal"
+    terminal_row.summary = "newer terminal plan"
+    terminal_row.state_json = {"build": "error", "verify": "blocked"}
+    terminal_row.andon = False
+    terminal_row.created_at = now
+    terminal_row.updated_at = now
+
+    active_row = MagicMock()
+    active_row.id = uuid4()
+    active_row.session_id = "finance:active"
+    active_row.root_slug = "active"
+    active_row.summary = "older active plan"
+    active_row.state_json = '{"build": "running", "verify": "pending"}'
+    active_row.andon = False
+    active_row.created_at = now
+    active_row.updated_at = now
+
+    scalars = MagicMock()
+    scalars.all = MagicMock(return_value=[terminal_row, active_row])
+    result = MagicMock()
+    result.scalars = MagicMock(return_value=scalars)
+    fake_db = AsyncMock()
+    fake_db.execute = AsyncMock(return_value=result)
+
+    out = await choreo_orchestrate_api.list_plans_endpoint(
+        business_profile_id=UUID(_FIXED_BP_ID),
+        active_only=True,
+        limit=1,
+        db=fake_db,
+        current_user={"id": _FIXED_USER_ID},
+    )
+
+    assert out.active_count == 1
+    assert [item.plan_id for item in out.plans] == [str(active_row.id)]
+    assert out.plans[0].is_active is True
+    assert out.plans[0].statuses == {"build": "running", "verify": "pending"}
+    assert out.total_count == 1
+    assert out.offset == 0
+    assert out.limit == 1
+    assert out.has_next is False
+
+
+@pytest.mark.asyncio
+async def test_list_plans_returns_pagination_metadata(monkeypatch):
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "_assert_user_in_profile",
+        _noop_member_assert,
+    )
+
+    now = datetime.now(timezone.utc)
+    page_row = MagicMock()
+    page_row.id = uuid4()
+    page_row.session_id = "engineering:page"
+    page_row.root_slug = "engineering"
+    page_row.summary = "middle page row"
+    page_row.state_json = {"build": "success", "verify": "success"}
+    page_row.andon = False
+    page_row.created_at = now
+    page_row.updated_at = now
+
+    count_result = MagicMock()
+    count_result.scalar_one = MagicMock(return_value=3)
+
+    active_result = MagicMock()
+    active_result.all = MagicMock(
+        return_value=[
+            ({"build": "success"}, False),
+            ({"build": "running"}, False),
+            ({"build": "pending"}, True),
+        ]
+    )
+
+    scalars = MagicMock()
+    scalars.all = MagicMock(return_value=[page_row])
+    page_result = MagicMock()
+    page_result.scalars = MagicMock(return_value=scalars)
+
+    fake_db = AsyncMock()
+    fake_db.execute = AsyncMock(side_effect=[count_result, active_result, page_result])
+
+    out = await choreo_orchestrate_api.list_plans_endpoint(
+        business_profile_id=UUID(_FIXED_BP_ID),
+        active_only=False,
+        limit=1,
+        offset=1,
+        db=fake_db,
+        current_user={"id": _FIXED_USER_ID},
+    )
+
+    assert out.total_count == 3
+    assert out.active_count == 1
+    assert out.offset == 1
+    assert out.limit == 1
+    assert out.has_next is True
+    assert [item.plan_id for item in out.plans] == [str(page_row.id)]
+
+
 # --------------------------- GET /plans/{id} ---------------------------
 
 
@@ -600,6 +714,79 @@ async def test_toggle_andon_returns_404_for_cross_tenant(monkeypatch):
         )
 
     assert resp.status_code == 404
+
+
+# --------------------------- DELETE /plans/{id} ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_purge_plan_stops_then_deletes(monkeypatch):
+    fake_repo = MagicMock()
+    fake_repo.get_plan_business_profile_id = AsyncMock(return_value=UUID(_FIXED_BP_ID))
+    fake_repo.set_andon = AsyncMock()
+    fake_repo.purge_plan = AsyncMock()
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "ChoreoOrchestrateRepository",
+        lambda: fake_repo,
+    )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "_assert_user_in_profile",
+        _noop_member_assert,
+    )
+
+    fake_db = AsyncMock()
+    fake_db.commit = AsyncMock()
+    fake_db.rollback = AsyncMock()
+
+    async def db_override():
+        return fake_db
+
+    app = _build_test_app(db_override=db_override)
+    transport = ASGITransport(app=app)
+    plan_id = uuid4()
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.delete(f"/choreo-orchestrate/plans/{plan_id}")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body == {"plan_id": str(plan_id), "purged": True, "stopped": True}
+    fake_repo.set_andon.assert_awaited_once_with(fake_db, plan_id, True)
+    fake_repo.purge_plan.assert_awaited_once_with(fake_db, plan_id)
+    assert fake_db.commit.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_purge_plan_returns_404_for_cross_tenant(monkeypatch):
+    fake_repo = MagicMock()
+    fake_repo.get_plan_business_profile_id = AsyncMock(
+        return_value=UUID("99999999-9999-9999-9999-999999999999"),
+    )
+    fake_repo.set_andon = AsyncMock()
+    fake_repo.purge_plan = AsyncMock()
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "ChoreoOrchestrateRepository",
+        lambda: fake_repo,
+    )
+
+    fake_result = MagicMock()
+    fake_result.scalar_one_or_none = MagicMock(return_value=None)
+    fake_db = MagicMock()
+    fake_db.execute = AsyncMock(return_value=fake_result)
+
+    async def db_override():
+        return fake_db
+
+    app = _build_test_app(db_override=db_override)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.delete(f"/choreo-orchestrate/plans/{uuid4()}")
+
+    assert resp.status_code == 404
+    fake_repo.set_andon.assert_not_awaited()
+    fake_repo.purge_plan.assert_not_awaited()
 
 
 # --------------------------- SSE event stream ---------------------------
