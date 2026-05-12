@@ -1,0 +1,46 @@
+{
+  "id": "ai_pricing_analysis",
+  "name": "AI Pricing Analysis",
+  "domain": "engineering_ops",
+  "version": "1.0.0",
+  "trigger_patterns": [
+    "ai pricing analysis",
+    "ai cost analysis",
+    "cost model for an ai agent",
+    "cost model for a voice agent",
+    "cost model for a chat agent",
+    "cost model for an extraction agent",
+    "price out an agent",
+    "pricing model for an ai product",
+    "unit economics for ai",
+    "cogs for inference",
+    "inference workload cost",
+    "compare openai azure gemini bedrock",
+    "compare gemini openai azure aws bedrock",
+    "should we run this locally",
+    "how much will hybrie save",
+    "hybrie adaptive routing cost",
+    "hybrie adaptive compute savings",
+    "build a pricing model",
+    "build a cost model",
+    "ai usage economics",
+    "ai pricing pack",
+    "model pricing projection",
+    "multimodal ai cost"
+  ],
+  "output_format": "prose",
+  "requires_data": [],
+  "context_vars": {},
+  "inline": false,
+  "artifact_outputs": [
+    "text/markdown",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+  ],
+  "resource_paths": {
+    "runner": "scripts/run_analysis.py",
+    "workload_schema": "templates/workload_shape.schema.json",
+    "example": "examples/generic_workload.json",
+    "smoke_example": "examples/naars_workload.json",
+    "rate_card": "scripts/vendor_rates.json"
+  }
+}

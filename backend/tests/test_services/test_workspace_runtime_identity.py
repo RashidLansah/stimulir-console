@@ -123,6 +123,19 @@ def test_hybrie_prose_skills_are_advisory_runtime_tasks():
     assert "Do NOT run bash/shell commands" in contract
     assert "visible assistant prose" in contract
 
+    script_meta = {
+        "skill_id": "ai_pricing_analysis",
+        "skill_name": "AI Pricing Analysis",
+        "output_format": "prose",
+    }
+
+    assert is_engineering_advisory_skill(script_meta)
+    script_contract = build_engineering_advisory_skill_runtime_contract(script_meta)
+    assert "script-backed" in script_contract
+    assert "run_analysis.py" in script_contract
+    assert "Keep shell/file access scoped" in script_contract
+    assert "Do NOT run bash/shell commands" not in script_contract
+
     assert not is_engineering_advisory_skill(
         {
             "skill_id": "implementation",

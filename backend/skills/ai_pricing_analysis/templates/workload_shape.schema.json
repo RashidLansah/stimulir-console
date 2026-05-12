@@ -1,0 +1,175 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AI Pricing Analysis — Workload Shape",
+  "description": "Canonical input for the ai-pricing-analysis skill. Captures everything the cost stack and narrative need to be computed and drafted.",
+  "type": "object",
+  "required": ["title", "audience", "currency", "workload", "candidate_rails"],
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "Short slug used in output filenames. snake_case preferred.",
+      "examples": ["support_voice_bot_v2", "fin_extraction_agent", "multimodal_claims_triage"]
+    },
+    "audience": {
+      "type": "string",
+      "enum": ["internal", "client"],
+      "description": "internal = engineering / leadership review. client = polished for external sharing."
+    },
+    "currency": {
+      "type": "string",
+      "enum": ["USD", "CAD", "GBP", "EUR"],
+      "default": "USD"
+    },
+    "free_text_brief": {
+      "type": "string",
+      "description": "Optional plain-English context the skill passes to HybrIE for narrative drafting."
+    },
+    "workload": {
+      "type": "object",
+      "required": ["modality", "monthly_volume"],
+      "properties": {
+        "modality": {
+          "type": "string",
+          "enum": ["voice", "text", "multimodal", "extraction-only"]
+        },
+        "session_duration_min": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Avg wall-clock minutes per session. For voice. Defaults to 0 for text/extraction."
+        },
+        "monthly_volume": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Expected sessions / requests per month."
+        },
+        "user_speech_min": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Voice only — minutes of user audio per session."
+        },
+        "ai_speech_min": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Voice only — minutes of AI TTS output per session."
+        },
+        "prompts_per_session": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of discrete model calls per session. For one-shot text tasks, use 1."
+        },
+        "system_prompt_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 5000
+        },
+        "cache_hit_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.8
+        },
+        "text_out_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total structured output tokens per session."
+        },
+        "tts_chars": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "For voice composed pipelines — chars sent to TTS per session."
+        },
+        "stt_min": {
+          "type": "number",
+          "minimum": 0,
+          "description": "For composed pipelines — minutes of STT (typically = user_speech_min)."
+        }
+      }
+    },
+    "target_price_per_request": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Optional. Revenue per session/request, for margin math."
+    },
+    "monthly_subscription_revenue": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Optional. Flat monthly revenue if priced as a subscription."
+    },
+    "candidate_rails": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "openai_gpt_realtime_2",
+          "openai_gpt_4o_mini_realtime",
+          "azure_gpt_realtime_payg",
+          "azure_gpt_realtime_ptu",
+          "gemini_3_1_flash_live",
+          "gemini_2_5_flash_lite_live",
+          "aws_nova_2_sonic",
+          "aws_transcribe_polly_bedrock",
+          "openai_gpt_realtime_translate",
+          "openai_gpt_realtime_whisper",
+          "hybrie_local",
+          "prd_composed",
+          "anthropic_claude_haiku",
+          "anthropic_claude_sonnet",
+          "openai_gpt_4o",
+          "openai_gpt_4o_mini",
+          "gemini_2_5_pro",
+          "gemini_2_5_flash"
+        ]
+      },
+      "minItems": 1,
+      "description": "Rails to include in the cost stack. Must match IDs in vendor_rates.json."
+    },
+    "hybrie": {
+      "type": "object",
+      "properties": {
+        "enable": {
+          "type": "boolean",
+          "default": true
+        },
+        "routing": {
+          "type": "object",
+          "properties": {
+            "local": { "type": "number", "minimum": 0, "maximum": 1 },
+            "cloud_mid": { "type": "number", "minimum": 0, "maximum": 1 },
+            "cloud_premium": { "type": "number", "minimum": 0, "maximum": 1 },
+            "sovereign_local": { "type": "number", "minimum": 0, "maximum": 1 }
+          },
+          "description": "Shares must sum to 1.0. Default: 0.65 / 0.20 / 0.10 / 0.05."
+        },
+        "cloud_mid_rail": {
+          "type": "string",
+          "description": "Which rail HybrIE routes cloud-mid traffic to. Default: gemini_3_1_flash_live."
+        },
+        "cloud_premium_rail": {
+          "type": "string",
+          "description": "Which rail HybrIE routes cloud-premium traffic to. Default: openai_gpt_realtime_2."
+        },
+        "hardware_amort_per_session": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0.05,
+          "description": "USD-equivalent hardware amortization per session for the local fleet."
+        },
+        "sovereign_mode": {
+          "type": "object",
+          "properties": {
+            "local_share": { "type": "number", "default": 0.9 },
+            "cloud_share": { "type": "number", "default": 0.1 }
+          }
+        }
+      }
+    },
+    "compliance": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["PIPEDA", "BC PIPA", "HIPAA", "GDPR", "SOC2", "FedRAMP", "ISO27001", "IRCC AI Strategy"]
+      },
+      "description": "Triggers compliance footnotes in the narrative (e.g. Azure BAA caveat on realtime audio for HIPAA workloads)."
+    }
+  }
+}

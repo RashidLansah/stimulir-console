@@ -536,6 +536,14 @@ def test_engineering_workspace_allows_advisory_skills_inside_code_runtime():
         },
         "Use the Hybrie usage economics calculator skill.",
     )
+    assert _workspace_mode_allows_skill(
+        {
+            "skill_id": "ai_pricing_analysis",
+            "skill_name": "AI Pricing Analysis",
+            "output_format": "prose",
+        },
+        "Use the AI pricing analysis skill to build a cost model.",
+    )
 
 
 def test_engineering_workspace_does_not_enable_non_tool_intent_skill_bridge():

@@ -16,7 +16,7 @@ describe('google workspace ui helpers', () => {
         'https://www.googleapis.com/auth/drive.file',
         'https://www.googleapis.com/auth/spreadsheets.readonly',
       ]),
-    ).toEqual(['Gmail', 'Google Sheets', 'Google Docs']);
+    ).toEqual(['Gmail', 'Google Docs & Sheets']);
   });
 
   it('describes reconnect state with connected email and missing capabilities', () => {
@@ -34,7 +34,7 @@ describe('google workspace ui helpers', () => {
       connected: false,
       needsReconnect: true,
       detail:
-        'Connected as tosin94.td@gmail.com, but missing Google Sheets and Google Docs. Reconnect to finish chat, scheduling, and export actions.',
+        'Connected as tosin94.td@gmail.com, but missing Google Docs & Sheets. Reconnect to finish chat, scheduling, and export actions.',
     });
   });
 
@@ -51,7 +51,7 @@ describe('google workspace ui helpers', () => {
       connected: false,
       needsReconnect: true,
       detail:
-        'Connected as tosin94.td@gmail.com, but this connection was saved without Google access metadata. Reconnect once to refresh Gmail, Calendar, Google Sheets, and Google Docs access.',
+        'Connected as tosin94.td@gmail.com, but this connection was saved without Google access metadata. Reconnect once to refresh Gmail, Calendar, and Google Docs & Sheets access.',
     });
   });
 

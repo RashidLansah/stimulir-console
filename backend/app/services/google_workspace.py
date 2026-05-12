@@ -25,6 +25,7 @@ from app.services.grid_to_xlsx import (
     _extract_columns,
     _extract_record_rows,
     _extract_sheet_rows,
+    grid_artifact_to_xlsx,
     parse_grid_artifact_payload,
 )
 from app.services.integration_crypto import decrypt_secret, encrypt_secret
@@ -231,7 +232,6 @@ def build_google_authorize_url(*, state: str, redirect_uri: Optional[str] = None
         "state": state,
         "scope": " ".join(google_oauth_scopes()),
         "access_type": "offline",
-        "include_granted_scopes": "true",
         "prompt": "consent",
     }
     return f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(query)}"
@@ -836,52 +836,25 @@ async def publish_grid_artifact_to_google_sheet(
         business_profile_id=business_profile_id,
         owner_user_id=owner_user_id,
     )
-    sheets = _grid_artifact_to_sheet_payloads(artifact_content, artifact_title)
-    if not sheets:
-        raise GoogleWorkspaceError("This artifact does not contain spreadsheet data that can be exported.", status_code=422)
-
-    create_payload: dict[str, Any] = {
-        "properties": {
-            "title": str(artifact_title or "Stimulir export").strip() or "Stimulir export",
-        }
-    }
-    if sheets:
-        create_payload["sheets"] = [
-            {"properties": {"title": sheet["title"][:100] or f"Sheet {index + 1}"}}
-            for index, sheet in enumerate(sheets)
-        ]
-
-    spreadsheet = await _google_api_request(
-        "POST",
-        "https://sheets.googleapis.com/v4/spreadsheets",
+    filename, workbook_bytes = grid_artifact_to_xlsx(artifact_content, artifact_title)
+    spreadsheet = await _google_drive_multipart_upload(
         access_token=access_token,
-        json_body=create_payload,
+        metadata={
+            "name": str(artifact_title or "Stimulir export").strip() or "Stimulir export",
+            "mimeType": "application/vnd.google-apps.spreadsheet",
+        },
+        filename=filename,
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        file_bytes=workbook_bytes,
     )
-    spreadsheet_id = str(spreadsheet.get("spreadsheetId") or "").strip()
+    spreadsheet_id = str(spreadsheet.get("id") or spreadsheet.get("spreadsheetId") or "").strip()
     if not spreadsheet_id:
         raise GoogleWorkspaceError("Google Sheets did not return a spreadsheet id.", status_code=502)
-
-    data = [
-        {
-            "range": f"'{_escape_sheet_title(sheet['title'])}'!A1",
-            "majorDimension": "ROWS",
-            "values": sheet["values"],
-        }
-        for sheet in sheets
-    ]
-    await _google_api_request(
-        "POST",
-        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values:batchUpdate",
-        access_token=access_token,
-        json_body={
-            "valueInputOption": "USER_ENTERED",
-            "data": data,
-        },
-    )
+    sheets = _grid_artifact_to_sheet_payloads(artifact_content, artifact_title)
 
     return {
         "spreadsheet_id": spreadsheet_id,
-        "url": str(spreadsheet.get("spreadsheetUrl") or f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit"),
+        "url": str(spreadsheet.get("webViewLink") or spreadsheet.get("spreadsheetUrl") or f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit"),
         "sheet_count": len(sheets),
     }
 

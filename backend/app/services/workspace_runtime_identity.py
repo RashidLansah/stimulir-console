@@ -105,10 +105,12 @@ _WORKSPACE_SKILLS_DIR = Path(__file__).resolve().parent.parent.parent / "skills"
 _DEVELOPER_WORKER_RUNTIME_SKILL_ID = "developer_worker_runtime"
 _ENGINEERING_ADVISORY_SKILL_IDS = frozenset(
     {
+        "ai_pricing_analysis",
         "hybrie_multimodal_integration",
         "hybrie_usage_economics_calculator",
     }
 )
+_ENGINEERING_SCRIPT_BACKED_SKILL_IDS = frozenset({"ai_pricing_analysis"})
 
 _DEFAULT_WORKSPACE_CODING_PROMPT_PACKS: dict[CodingIntent, str] = {
     "repo_orientation": (
@@ -330,12 +332,25 @@ def build_engineering_advisory_skill_runtime_contract(skill_meta: Dict[str, Any]
         or skill_id
         or "Engineering skill"
     ).strip()
+    script_backed_rules = ""
+    if skill_id in _ENGINEERING_SCRIPT_BACKED_SKILL_IDS:
+        script_backed_rules = (
+            "- This skill is script-backed. It is permitted to run the bundled Python harness under `backend/skills/ai_pricing_analysis/scripts/` and write requested pricing artifacts.\n"
+            "- Prefer `python3 backend/skills/ai_pricing_analysis/scripts/run_analysis.py <workload.json> <output_dir>` after creating or receiving a valid workload JSON.\n"
+            "- Do not inspect unrelated repo files or git state unless the user asks for implementation evidence.\n"
+        )
+    tool_boundary_rule = (
+        "- Do NOT run bash/shell commands, list/read/write workspace files, inspect git, or probe `/workspace` unless the user explicitly asks for repo/file/command evidence.\n"
+        if skill_id not in _ENGINEERING_SCRIPT_BACKED_SKILL_IDS
+        else "- Keep shell/file access scoped to the bundled skill harness, workload JSON, and output artifacts unless the user explicitly asks for broader repo evidence.\n"
+    )
     return (
         "<workspace_advisory_skill_contract>\n"
         f"Active Engineering skill: `{skill_name}` (`{skill_id}`).\n"
         "- This is a skill-response task running through code-runtime, not a repository implementation task.\n"
         "- Use the active SKILL.md instructions injected in the system prompt as the source of truth for structure and content.\n"
-        "- Do NOT run bash/shell commands, list/read/write workspace files, inspect git, or probe `/workspace` unless the user explicitly asks for repo/file/command evidence.\n"
+        f"{tool_boundary_rule}"
+        f"{script_backed_rules}"
         "- For HybrIE planning and economics requests, use the user's supplied assumptions, label any missing assumptions, and provide the requested prose deliverable directly.\n"
         "- If an external Stimulir capability is required for live provider state, emit the capability intent; otherwise answer without tool calls.\n"
         "- End with visible assistant prose. Do not finish with only hidden reasoning, tool calls, or an empty Agent OS turn.\n"

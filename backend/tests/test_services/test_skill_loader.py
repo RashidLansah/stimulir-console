@@ -1,6 +1,10 @@
-from app.services import skill_loader
+from pathlib import Path
+import subprocess
+import sys
+
 import pytest
 
+from app.services import skill_loader
 from app.services.skill_loader import (
     SkillDefinition,
     detect_forced_skill_id_from_messages,
@@ -230,6 +234,7 @@ def test_hybrie_engineering_skills_are_registered():
 
     integration = skills.get("hybrie_multimodal_integration")
     calculator = skills.get("hybrie_usage_economics_calculator")
+    pricing = skills.get("ai_pricing_analysis")
 
     assert integration is not None
     assert integration["domain"] == "engineering_ops"
@@ -240,6 +245,19 @@ def test_hybrie_engineering_skills_are_registered():
     assert calculator["domain"] == "engineering_ops"
     assert calculator["output_format"] == "prose"
     assert "token calculator" in calculator["trigger_patterns"]
+
+    assert pricing is not None
+    assert pricing["domain"] == "engineering_ops"
+    assert pricing["output_format"] == "prose"
+    assert "ai pricing analysis" in pricing["trigger_patterns"]
+
+    pricing_definition = skill_loader.get_skill_definition("ai_pricing_analysis")
+    assert pricing_definition is not None
+    assert pricing_definition.schema["resource_paths"]["runner"] == "scripts/run_analysis.py"
+    assert pricing_definition.schema["artifact_outputs"] == [
+        "text/markdown",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ]
 
 
 @pytest.mark.asyncio
@@ -296,3 +314,40 @@ async def test_match_skill_routes_hybrie_cost_requests_to_economics_calculator()
 
     assert skill is not None
     assert skill.id == "hybrie_usage_economics_calculator"
+
+
+@pytest.mark.asyncio
+async def test_match_skill_routes_ai_pricing_pack_requests_to_ai_pricing_analysis():
+    skill_loader.reload_skills()
+
+    skill = await match_skill(
+        "Build an AI pricing analysis cost model for a voice agent and compare OpenAI, Gemini, Azure, AWS Bedrock, and HybrIE adaptive routing.",
+        domain="engineering_ops",
+        use_semantic=False,
+    )
+
+    assert skill is not None
+    assert skill.id == "ai_pricing_analysis"
+
+
+def test_ai_pricing_analysis_example_harness_runs(tmp_path):
+    skill_loader.reload_skills()
+    skill_dir = Path(__file__).resolve().parents[2] / "skills" / "ai_pricing_analysis"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(skill_dir / "scripts" / "run_analysis.py"),
+            str(skill_dir / "examples" / "naars_workload.json"),
+            str(tmp_path),
+            "--no-hybrie",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert '"status": "ok"' in proc.stdout
+    assert (tmp_path / "naars_voice_cost_model.xlsx").exists()
+    assert (tmp_path / "naars_voice_analysis.md").exists()

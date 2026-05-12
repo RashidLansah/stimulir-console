@@ -7,7 +7,7 @@ type GoogleWorkspaceStatusLike = {
   last_error?: string | null;
 };
 
-const GOOGLE_WORKSPACE_CAPABILITY_ORDER = ['Gmail', 'Calendar', 'Google Sheets', 'Google Docs'] as const;
+const GOOGLE_WORKSPACE_CAPABILITY_ORDER = ['Gmail', 'Calendar', 'Google Docs & Sheets'] as const;
 
 function normalizeMissingScopes(missingScopes: readonly string[] | null | undefined): string[] {
   return Array.isArray(missingScopes)
@@ -29,15 +29,15 @@ export function googleWorkspaceMissingCapabilityLabels(
       continue;
     }
     if (scope.includes('/spreadsheets')) {
-      labels.add('Google Sheets');
+      labels.add('Google Docs & Sheets');
       continue;
     }
     if (scope.includes('/drive.')) {
-      labels.add('Google Docs');
+      labels.add('Google Docs & Sheets');
       continue;
     }
     if (scope.includes('/documents')) {
-      labels.add('Google Docs');
+      labels.add('Google Docs & Sheets');
     }
   }
   return GOOGLE_WORKSPACE_CAPABILITY_ORDER.filter((label) => labels.has(label));
@@ -90,8 +90,8 @@ export function describeGoogleWorkspaceConnection(status: GoogleWorkspaceStatusL
       connected: false,
       needsReconnect: true,
       detail: connectedEmail
-        ? `Connected as ${connectedEmail}, but this connection was saved without Google access metadata. Reconnect once to refresh Gmail, Calendar, Google Sheets, and Google Docs access.`
-        : 'Google Workspace is connected, but this connection was saved without Google access metadata. Reconnect once to refresh Gmail, Calendar, Google Sheets, and Google Docs access.',
+        ? `Connected as ${connectedEmail}, but this connection was saved without Google access metadata. Reconnect once to refresh Gmail, Calendar, and Google Docs & Sheets access.`
+        : 'Google Workspace is connected, but this connection was saved without Google access metadata. Reconnect once to refresh Gmail, Calendar, and Google Docs & Sheets access.',
     };
   }
 
@@ -112,7 +112,7 @@ export function describeGoogleWorkspaceConnection(status: GoogleWorkspaceStatusL
     needsReconnect: false,
     detail: connectedEmail
       ? `Connected as ${connectedEmail}.`
-      : 'Ready for Gmail, Calendar, Google Sheets, and Google Docs.',
+      : 'Ready for Gmail, Calendar, and Google Docs & Sheets.',
   };
 }
 

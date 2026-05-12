@@ -1009,7 +1009,7 @@ module "secrets_manager" {
       GMAIL_SCOPE                  = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"
       GOOGLE_OAUTH_CLIENT_ID       = "REPLACE_ME"
       GOOGLE_OAUTH_CLIENT_SECRET   = "REPLACE_ME"
-      GOOGLE_OAUTH_SCOPES          = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.events.readonly https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/spreadsheets.readonly https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/documents.readonly https://www.googleapis.com/auth/drive.file"
+      GOOGLE_OAUTH_SCOPES          = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/drive.file"
       GMAIL_AUTHORIZATION_URL      = "https://accounts.google.com/o/oauth2/v2/auth"
       GMAIL_TOKEN_URL              = "https://oauth2.googleapis.com/token"
       GMAIL_BASE_URL               = "https://gmail.googleapis.com"

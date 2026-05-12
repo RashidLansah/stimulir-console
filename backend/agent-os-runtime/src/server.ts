@@ -21,6 +21,7 @@ const STIMULIR_CONTEXT_DIR = `${WORKSPACE_MOUNT}/.stimulir`;
 const HYBRIE_API_KEY_ENV = "HYBRIE_API_KEY";
 const STIMULIR_PI_ADAPTER_PACKAGE = "@stimulir/agent-os-pi";
 const RUNTIME_PACKAGE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const AGENT_OS_DESCRIPTION_MAX = 200;
 
 const stimulirPi = defineSoftware({
   name: "stimulir-pi",
@@ -125,6 +126,29 @@ let openAiWebhooksPatchPromise: Promise<void> | null = null;
 
 function env(name: string, fallback = ""): string {
   return (process.env[name] ?? fallback).trim();
+}
+
+function agentOsDescription(description: string): string {
+  if (description.length > AGENT_OS_DESCRIPTION_MAX) {
+    throw new Error(
+      `Agent OS tool description is ${description.length} characters; max is ${AGENT_OS_DESCRIPTION_MAX}`,
+    );
+  }
+  return description;
+}
+
+function backendInternalApiBaseUrl(): string {
+  const raw =
+    env("CODE_RUNTIME_INTERNAL_API_BASE_URL") ||
+    env("STIMULIR_BACKEND_INTERNAL_API_URL") ||
+    env("BACKEND_INTERNAL_API_URL") ||
+    env("STIMULIR_BACKEND_INTERNAL_URL") ||
+    env("BACKEND_PUBLIC_ORIGIN") ||
+    "http://127.0.0.1:8000";
+  const base = raw.replace(/\/+$/g, "");
+  return base.endsWith("/api/v1/internal/coding-runtime")
+    ? base
+    : `${base}/api/v1/internal/coding-runtime`;
 }
 
 function bucketName(): string {
@@ -263,6 +287,68 @@ function sanitizeForAgent(value: unknown, depth = 0): unknown {
     redacted[key] = sanitizeForAgent(raw, depth + 1) as JsonObject[string];
   }
   return redacted;
+}
+
+async function postInternalRuntimeJson(pathname: string, payload: JsonObject): Promise<JsonObject> {
+  const apiKey = env("CODE_RUNTIME_API_KEY");
+  if (!apiKey) {
+    return { ok: false, error: "CODE_RUNTIME_API_KEY_NOT_CONFIGURED" };
+  }
+  const response = await fetch(`${backendInternalApiBaseUrl()}${pathname}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-internal-api-key": apiKey,
+    },
+    body: JSON.stringify(payload),
+  });
+  const text = await response.text();
+  let parsed: unknown = {};
+  if (text.trim()) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = { raw: text };
+    }
+  }
+  if (!response.ok) {
+    return {
+      ok: false,
+      status: response.status,
+      error: typeof parsed === "object" && parsed && "detail" in parsed ? (parsed as JsonObject).detail : parsed,
+    };
+  }
+  return (parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { result: parsed }) as JsonObject;
+}
+
+function capabilityOpsDomain(value: string): string {
+  const raw = String(value || "").trim();
+  if (raw.endsWith("_ops")) return raw;
+  if (raw === "finance") return "finance_ops";
+  if (raw === "growth") return "growth_ops";
+  if (raw === "legal") return "legal_ops";
+  return "engineering_ops";
+}
+
+function runtimeToolPayload(
+  session: RuntimeSession,
+  extra: JsonObject = {},
+  opsDomain?: unknown,
+): JsonObject {
+  const explicitOpsDomain = typeof opsDomain === "string" && opsDomain.trim() ? opsDomain.trim() : "";
+  return {
+    user_id: session.metadata.userId,
+    business_profile_id: session.metadata.businessProfileId,
+    ops_domain: explicitOpsDomain || capabilityOpsDomain(session.metadata.opsDomain),
+    scope: {
+      chatSessionId: session.externalId,
+      sessionId: session.externalId,
+      codeRuntimeSessionId: session.externalId,
+      modeContext: session.metadata.chatMode || "workspace",
+      surfaceMode: "chat",
+    },
+    ...extra,
+  };
 }
 
 function jsonObject(value: unknown): JsonObject {
@@ -674,12 +760,13 @@ async function writeWorkspaceContextFiles(
 }
 
 function createStimulirToolKit(sessionId: string): ToolKit {
+  const toolkitSession = (): RuntimeSession | null => sessions.get(sessionId) || null;
   return toolKit({
     name: "stimulir",
-    description: "Stimulir workspace context tools",
+    description: agentOsDescription("Stimulir workspace context, capability gateway, Choreo, research, and browser tools"),
     tools: {
       context: hostTool({
-        description: "Return sanitized workspace, GitHub, and Linear context for this session.",
+        description: agentOsDescription("Return sanitized workspace, GitHub, and Linear context for this session."),
         inputSchema: z.object({}),
         execute: () => {
           const session = sessions.get(sessionId);
@@ -699,7 +786,7 @@ function createStimulirToolKit(sessionId: string): ToolKit {
         timeout: 5000,
       }),
       repo: hostTool({
-        description: "Return sanitized GitHub repo context for this workspace, if one is attached.",
+        description: agentOsDescription("Return sanitized GitHub repo context for this workspace, if one is attached."),
         inputSchema: z.object({}),
         execute: () => {
           const session = sessions.get(sessionId);
@@ -712,7 +799,7 @@ function createStimulirToolKit(sessionId: string): ToolKit {
         timeout: 5000,
       }),
       linear: hostTool({
-        description: "Return sanitized Linear issue identifiers and pinned task context.",
+        description: agentOsDescription("Return sanitized Linear issue identifiers and pinned task context."),
         inputSchema: z.object({}),
         execute: () => {
           const session = sessions.get(sessionId);
@@ -727,6 +814,153 @@ function createStimulirToolKit(sessionId: string): ToolKit {
           };
         },
         timeout: 5000,
+      }),
+      capabilities: hostTool({
+        description: agentOsDescription(
+          "List scoped Stimulir capability-gateway tools for this code-runtime session before live integration, ext-app, widget, search, research, or connector actions.",
+        ),
+        inputSchema: z.object({
+          opsDomain: z.string().optional(),
+        }),
+        execute: async ({ opsDomain }) => {
+          const session = toolkitSession();
+          if (!session) return { ok: false, error: "SESSION_NOT_FOUND" };
+          const result = await postInternalRuntimeJson(
+            "/capabilities/list",
+            runtimeToolPayload(session, {}, opsDomain),
+          );
+          return { ok: Boolean(result.capabilities), result: sanitizeForAgent(result) };
+        },
+        timeout: 15000,
+      }),
+      capability: hostTool({
+        description: agentOsDescription(
+          "Execute one scoped Stimulir capability-gateway tool. Returns cards, artifacts, Choreo plan ids, reconnect/confirmation cards, or data.",
+        ),
+        inputSchema: z.object({
+          key: z.string(),
+          args: z.record(z.string(), z.unknown()).optional(),
+          opsDomain: z.string().optional(),
+        }),
+        execute: async ({ key, args, opsDomain }) => {
+          const session = toolkitSession();
+          if (!session) return { ok: false, error: "SESSION_NOT_FOUND" };
+          const result = await postInternalRuntimeJson(
+            "/capabilities/execute",
+            runtimeToolPayload(
+              session,
+              {
+                key,
+                args: args || {},
+              },
+              opsDomain,
+            ),
+          );
+          return { ok: result.ok !== false, result: sanitizeForAgent(result) };
+        },
+        timeout: 120000,
+      }),
+      quick_search: hostTool({
+        description: agentOsDescription(
+          "Search Stimulir growth signals or queue a fresh Choreo radar search for quick evidence before analysis or content work.",
+        ),
+        inputSchema: z.object({
+          query: z.string(),
+          source: z.string().optional(),
+          stage: z.string().optional(),
+          limit: z.number().int().min(1).max(100).optional(),
+          fresh: z.boolean().optional(),
+          platform: z.string().optional(),
+          keywords: z.array(z.string()).optional(),
+          lookbackWindow: z.string().optional(),
+          useAuth: z.boolean().optional(),
+          maxResults: z.number().int().min(1).max(100).optional(),
+          exaMaxResults: z.number().int().min(1).max(100).optional(),
+        }),
+        execute: async (input) => {
+          const session = toolkitSession();
+          if (!session) return { ok: false, error: "SESSION_NOT_FOUND" };
+          const result = await postInternalRuntimeJson(
+            "/growth/search/quick",
+            runtimeToolPayload(session, { ...input }, "growth_ops"),
+          );
+          return { ok: result.ok !== false, result: sanitizeForAgent(result) };
+        },
+        timeout: 120000,
+      }),
+      deep_research: hostTool({
+        description: agentOsDescription(
+          "Queue Stimulir's Choreo-backed Growth Research worker for company, prospect, or source discovery with search, browser enrichment, artifacts, and cards.",
+        ),
+        inputSchema: z.object({
+          query: z.string().optional(),
+          companies: z.array(z.string()).optional(),
+          targetUrls: z.array(z.string()).optional(),
+          icpContext: z.string().optional(),
+          maxResults: z.number().int().min(1).max(250).optional(),
+          artifactName: z.string().optional(),
+          useBrowser: z.boolean().optional(),
+          browserEnrichmentLimit: z.number().int().min(0).max(25).optional(),
+          browserTimeoutSeconds: z.number().int().min(15).max(600).optional(),
+        }),
+        execute: async (input) => {
+          const session = toolkitSession();
+          if (!session) return { ok: false, error: "SESSION_NOT_FOUND" };
+          const result = await postInternalRuntimeJson(
+            "/growth/research",
+            runtimeToolPayload(session, { ...input }, "growth_ops"),
+          );
+          return { ok: result.ok !== false, result: sanitizeForAgent(result) };
+        },
+        timeout: 120000,
+      }),
+      browser_use: hostTool({
+        description: agentOsDescription(
+          "Run a bounded Stimulir browser-use task through the backend worker. Prefer Choreo/research when they fit; use for explicit browser automation.",
+        ),
+        inputSchema: z.object({
+          task: z.string(),
+          cookies: z.array(z.record(z.string(), z.unknown())).optional(),
+          localStorage: z.array(z.record(z.string(), z.unknown())).optional(),
+          extensionContext: z.record(z.string(), z.unknown()).optional(),
+          userProvidedInput: z.record(z.string(), z.unknown()).optional(),
+          taskId: z.string().optional(),
+          recordSession: z.boolean().optional(),
+          attemptCount: z.number().int().min(1).optional(),
+          browserServiceUrl: z.string().optional(),
+          opsDomain: z.string().optional(),
+        }),
+        execute: async ({ opsDomain, ...input }) => {
+          const session = toolkitSession();
+          if (!session) return { ok: false, error: "SESSION_NOT_FOUND" };
+          const result = await postInternalRuntimeJson(
+            "/browser/task",
+            runtimeToolPayload(session, { ...input }, opsDomain),
+          );
+          return { ok: result.ok !== false && result.success !== false, result: sanitizeForAgent(result) };
+        },
+        timeout: 600000,
+      }),
+      ai_pricing_analysis: hostTool({
+        description: agentOsDescription(
+          "Run Stimulir's generic AI Pricing Analysis skill harness for a workload object; returns markdown/xlsx artifact paths and computed rail costs.",
+        ),
+        inputSchema: z.object({
+          workload: z.record(z.string(), z.unknown()),
+          outputDir: z.string().optional(),
+          noHybrie: z.boolean().optional(),
+          opsDomain: z.string().optional(),
+        }),
+        execute: async ({ opsDomain, ...input }) => {
+          const session = toolkitSession();
+          if (!session) return { ok: false, error: "SESSION_NOT_FOUND" };
+          const result = await postInternalRuntimeJson(
+            "/skills/ai-pricing-analysis/run",
+            runtimeToolPayload(session, { ...input }, opsDomain || "engineering_ops"),
+          );
+          return { ok: result.ok !== false && result.success !== false, result: sanitizeForAgent(result) };
+        },
+        timeout: 300000,
       }),
     },
   });
@@ -754,6 +988,13 @@ function createVmOptions(businessProfileId: string, sessionId: string, runtime: 
       [
         "You are running inside Stimulir Agent OS. Keep all project work under /workspace. Use concise checkpointed replies.",
         "Use `agentos-stimulir context`, `agentos-stimulir repo`, and `agentos-stimulir linear` for Stimulir workspace context. These tools never expose credentials.",
+        "For live workspace data, integrations, provider status, widgets, ext-app cards, artifacts, search, or connector actions, use Stimulir host tools before shell/repo probes:",
+        "- `agentos-stimulir capabilities` lists scoped capability-gateway tools.",
+        "- `agentos-stimulir capability --key <capability> --args '{...}'` executes a Stimulir capability and returns cards/artifacts/status.",
+        "- `agentos-stimulir quick_search --query <query>` searches existing signals; pass `--fresh true` for a Choreo-backed fresh radar search.",
+        "- `agentos-stimulir deep_research` queues Choreo Growth Research with search/browser-use/artifacts.",
+        "- `agentos-stimulir browser_use` runs a bounded browser-use task only when a browser flow is explicitly needed.",
+        "- `agentos-stimulir ai_pricing_analysis` runs the generic AI pricing/cost-model harness for any AI workload; NAARS is only a fixture unless the user asks for it.",
       ].join("\n"),
   };
 }

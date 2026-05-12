@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+import sys
+import tempfile
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -20,10 +25,14 @@ from app.services.capabilities_gateway import (
     _resolve_github_access_token,
     _resolve_github_repo_targets,
     execute_capability,
+    list_capability_definitions,
+    serialize_definition,
 )
+from app.services.browser_use import browser_use_service
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+AI_PRICING_SKILL_DIR = Path(__file__).resolve().parents[3] / "skills" / "ai_pricing_analysis"
 
 
 def _require_internal_runtime_key(request: Request) -> None:
@@ -61,6 +70,18 @@ class GrowthRuntimeRequest(BaseModel):
     business_profile_id: str
 
 
+class CapabilityRuntimeRequest(BaseModel):
+    user_id: str
+    business_profile_id: str
+    ops_domain: str | None = "engineering_ops"
+    scope: dict[str, Any] | None = None
+
+
+class CapabilityExecuteRuntimeRequest(CapabilityRuntimeRequest):
+    key: str
+    args: dict[str, Any] | None = None
+
+
 class GrowthSignalsRuntimeRequest(GrowthRuntimeRequest):
     query: str | None = None
     source: str | None = None
@@ -91,6 +112,50 @@ class GrowthRadarSearchRuntimeRequest(GrowthRuntimeRequest):
     use_auth: bool | None = None
     max_results: int | None = None
     exa_max_results: int | None = None
+
+
+class GrowthQuickSearchRuntimeRequest(GrowthRuntimeRequest):
+    query: str
+    source: str | None = None
+    stage: str | None = None
+    limit: int | None = None
+    fresh: bool | None = False
+    platform: str | None = "web_search"
+    keywords: list[str] | None = None
+    lookbackWindow: str | None = None
+    useAuth: bool | None = None
+    maxResults: int | None = None
+    exaMaxResults: int | None = None
+
+
+class GrowthResearchRuntimeRequest(GrowthRuntimeRequest):
+    query: str | None = None
+    companies: list[str] | None = None
+    targetUrls: list[str] | None = None
+    icpContext: str | None = None
+    maxResults: int | None = None
+    artifactName: str | None = None
+    useBrowser: bool | None = None
+    browserEnrichmentLimit: int | None = None
+    browserTimeoutSeconds: int | None = None
+
+
+class BrowserUseRuntimeRequest(CapabilityRuntimeRequest):
+    task: str
+    cookies: list[dict[str, Any]] | None = None
+    localStorage: list[dict[str, Any]] | None = None
+    extensionContext: dict[str, Any] | None = None
+    userProvidedInput: dict[str, Any] | None = None
+    taskId: str | None = None
+    recordSession: bool | None = True
+    attemptCount: int | None = None
+    browserServiceUrl: str | None = None
+
+
+class AiPricingAnalysisRuntimeRequest(CapabilityRuntimeRequest):
+    workload: dict[str, Any]
+    outputDir: str | None = None
+    noHybrie: bool | None = True
 
 
 async def _resolve_runtime_github_context(
@@ -211,6 +276,81 @@ async def _resolve_runtime_growth_scope(
     )
 
 
+async def _resolve_runtime_business_scope(
+    *,
+    db: AsyncSession,
+    user_id: str,
+    business_profile_id: str,
+) -> tuple[dict[str, Any], BusinessScope]:
+    try:
+        business_uuid = UUID(str(business_profile_id))
+        user_uuid = UUID(str(user_id))
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Invalid runtime capability identifiers") from exc
+
+    current_user = {"id": str(user_uuid)}
+    profile = await authorize_business_profile_access_or_superadmin(
+        db=db,
+        business_profile_id=business_uuid,
+        current_user=current_user,
+    )
+    user_result = await db.execute(select(User.is_superadmin).where(User.id == user_uuid))
+    current_user["is_superadmin"] = bool(user_result.scalar_one_or_none())
+    return current_user, BusinessScope(
+        business_profile_id=business_uuid,
+        profile=profile,
+    )
+
+
+def _runtime_capability_scope(
+    *,
+    payload: CapabilityRuntimeRequest,
+    authorized_scope: BusinessScope,
+) -> dict[str, Any]:
+    ops_domain = str(payload.ops_domain or "engineering_ops").strip() or "engineering_ops"
+    scope = dict(payload.scope or {})
+    scope.update(
+        {
+            "opsDomain": ops_domain,
+            "businessProfileId": str(authorized_scope.business_profile_id),
+            "modeContext": scope.get("modeContext") or "workspace",
+            "surfaceMode": scope.get("surfaceMode") or "chat",
+            "runtime": "code-runtime",
+            "agentRuntime": "agent-os-pi",
+        }
+    )
+    return scope
+
+
+async def _execute_runtime_capability(
+    *,
+    db: AsyncSession,
+    request: Request,
+    payload: CapabilityRuntimeRequest,
+    capability_key: str,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    current_user, authorized_scope = await _resolve_runtime_business_scope(
+        db=db,
+        user_id=payload.user_id,
+        business_profile_id=payload.business_profile_id,
+    )
+    invocation, result = await execute_capability(
+        db=db,
+        request=request,
+        current_user=current_user,
+        key=capability_key,
+        scope=_runtime_capability_scope(payload=payload, authorized_scope=authorized_scope),
+        args=args,
+        authorized_scope=authorized_scope,
+    )
+    return {
+        "invocation_id": str(invocation.id),
+        "capability_key": capability_key,
+        **(result if isinstance(result, dict) else {"result": result}),
+    }
+
+
 async def _execute_runtime_growth_capability(
     *,
     db: AsyncSession,
@@ -242,6 +382,49 @@ async def _execute_runtime_growth_capability(
         "invocation_id": str(invocation.id),
         **(result if isinstance(result, dict) else {"result": result}),
     }
+
+
+@router.post("/capabilities/list")
+async def capability_list(
+    payload: CapabilityRuntimeRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    _require_internal_runtime_key(request)
+    current_user, authorized_scope = await _resolve_runtime_business_scope(
+        db=db,
+        user_id=payload.user_id,
+        business_profile_id=payload.business_profile_id,
+    )
+    definitions = list_capability_definitions(
+        scope=_runtime_capability_scope(payload=payload, authorized_scope=authorized_scope),
+        current_user=current_user,
+    )
+    return {
+        "capabilities": [serialize_definition(definition) for definition in definitions],
+        "count": len(definitions),
+        "ops_domain": str(payload.ops_domain or "engineering_ops").strip() or "engineering_ops",
+        "business_profile_id": str(authorized_scope.business_profile_id),
+    }
+
+
+@router.post("/capabilities/execute")
+async def capability_execute(
+    payload: CapabilityExecuteRuntimeRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    _require_internal_runtime_key(request)
+    key = str(payload.key or "").strip()
+    if not key:
+        raise HTTPException(status_code=422, detail="key is required")
+    return await _execute_runtime_capability(
+        db=db,
+        request=request,
+        payload=payload,
+        capability_key=key,
+        args=payload.args or {},
+    )
 
 
 @router.post("/github/context")
@@ -482,3 +665,175 @@ async def growth_run_radar_search(
             "exaMaxResults": payload.exa_max_results,
         },
     )
+
+
+@router.post("/growth/search/quick")
+async def growth_quick_search(
+    payload: GrowthQuickSearchRuntimeRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    _require_internal_runtime_key(request)
+    if payload.fresh:
+        keywords = payload.keywords or [payload.query]
+        return await _execute_runtime_growth_capability(
+            db=db,
+            request=request,
+            payload=payload,
+            capability_key="run_choreo_growth_radar_search",
+            args={
+                "platform": payload.platform or "web_search",
+                "keywords": keywords,
+                "lookbackWindow": payload.lookbackWindow,
+                "useAuth": payload.useAuth,
+                "maxResults": payload.maxResults or payload.limit,
+                "exaMaxResults": payload.exaMaxResults,
+            },
+        )
+
+    return await _execute_runtime_growth_capability(
+        db=db,
+        request=request,
+        payload=payload,
+        capability_key="search_growth_signals",
+        args={
+            "query": payload.query,
+            "source": payload.source,
+            "stage": payload.stage,
+            "limit": payload.limit,
+        },
+    )
+
+
+@router.post("/growth/research")
+async def growth_research(
+    payload: GrowthResearchRuntimeRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    _require_internal_runtime_key(request)
+    return await _execute_runtime_growth_capability(
+        db=db,
+        request=request,
+        payload=payload,
+        capability_key="run_choreo_growth_research",
+        args={
+            "query": payload.query,
+            "companies": payload.companies,
+            "targetUrls": payload.targetUrls,
+            "icpContext": payload.icpContext,
+            "maxResults": payload.maxResults,
+            "artifactName": payload.artifactName,
+            "useBrowser": payload.useBrowser,
+            "browserEnrichmentLimit": payload.browserEnrichmentLimit,
+            "browserTimeoutSeconds": payload.browserTimeoutSeconds,
+        },
+    )
+
+
+@router.post("/browser/task")
+async def browser_task(
+    payload: BrowserUseRuntimeRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    _require_internal_runtime_key(request)
+    current_user, authorized_scope = await _resolve_runtime_business_scope(
+        db=db,
+        user_id=payload.user_id,
+        business_profile_id=payload.business_profile_id,
+    )
+    task = str(payload.task or "").strip()
+    if not task:
+        raise HTTPException(status_code=422, detail="task is required")
+    extension_context = dict(payload.extensionContext or {})
+    extension_context.setdefault("runtime", "code-runtime")
+    extension_context.setdefault("agentRuntime", "agent-os-pi")
+    extension_context.setdefault("opsDomain", str(payload.ops_domain or "engineering_ops"))
+    extension_context.setdefault("businessProfileId", str(authorized_scope.business_profile_id))
+    extension_context.setdefault("userId", str(current_user.get("id") or payload.user_id))
+    result = await browser_use_service.execute_task(
+        task_description=task,
+        cookies=payload.cookies or [],
+        local_storage=payload.localStorage or [],
+        extension_context=extension_context,
+        user_provided_input=payload.userProvidedInput,
+        task_id=payload.taskId,
+        record_session=payload.recordSession is not False,
+        attempt_count=payload.attemptCount,
+        browser_service_url=payload.browserServiceUrl,
+    )
+    return {
+        "success": bool(isinstance(result, dict) and result.get("success")),
+        "browser_use": result,
+        "business_profile_id": str(authorized_scope.business_profile_id),
+    }
+
+
+@router.post("/skills/ai-pricing-analysis/run")
+async def run_ai_pricing_analysis(
+    payload: AiPricingAnalysisRuntimeRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    _require_internal_runtime_key(request)
+    _, authorized_scope = await _resolve_runtime_business_scope(
+        db=db,
+        user_id=payload.user_id,
+        business_profile_id=payload.business_profile_id,
+    )
+    if not isinstance(payload.workload, dict) or not payload.workload:
+        raise HTTPException(status_code=422, detail="workload is required")
+
+    runner = AI_PRICING_SKILL_DIR / "scripts" / "run_analysis.py"
+    if not runner.exists():
+        raise HTTPException(status_code=500, detail="AI pricing analysis runner is not installed")
+
+    output_dir = Path(payload.outputDir).expanduser() if payload.outputDir else Path(
+        tempfile.mkdtemp(prefix="stimulir-ai-pricing-")
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    workload_path = output_dir / "workload.json"
+    workload_path.write_text(json.dumps(payload.workload, indent=2) + "\n", encoding="utf-8")
+
+    cmd = [sys.executable, str(runner), str(workload_path), str(output_dir)]
+    if payload.noHybrie is not False:
+        cmd.append("--no-hybrie")
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        cwd=str(AI_PRICING_SKILL_DIR),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_raw, stderr_raw = await proc.communicate()
+    stdout = stdout_raw.decode("utf-8", errors="replace")
+    stderr = stderr_raw.decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": "AI pricing analysis runner failed",
+                "exit_code": proc.returncode,
+                "stdout": stdout[-4000:],
+                "stderr": stderr[-4000:],
+            },
+        )
+
+    manifest: dict[str, Any] = {}
+    try:
+        parsed = json.loads(stdout)
+        if isinstance(parsed, dict):
+            manifest = parsed
+    except Exception:
+        manifest = {"stdout": stdout}
+
+    return {
+        "success": True,
+        "skill": "ai_pricing_analysis",
+        "business_profile_id": str(authorized_scope.business_profile_id),
+        "output_dir": str(output_dir),
+        "workload_path": str(workload_path),
+        "manifest": manifest,
+        "stderr": stderr[-4000:],
+    }

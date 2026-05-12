@@ -1,0 +1,46 @@
+{
+  "title": "support_voice_bot_v2",
+  "audience": "internal",
+  "currency": "USD",
+  "free_text_brief": "Generic customer-support voice agent pricing model for 50 seats, 20 requests per user per day, average 2k input tokens and 800 output tokens per request, with 20% vision requests and 10% audio requests. Compare BYOK, BYOC, HybrIE native cloud, and adaptive local/cloud routing.",
+  "workload": {
+    "modality": "multimodal",
+    "session_duration_min": 4,
+    "monthly_volume": 30000,
+    "user_speech_min": 0.4,
+    "ai_speech_min": 0.3,
+    "prompts_per_session": 1,
+    "system_prompt_tokens": 2000,
+    "cache_hit_rate": 0.65,
+    "text_out_tokens": 800,
+    "tts_chars": 900,
+    "stt_min": 0.4
+  },
+  "target_price_per_request": 0.18,
+  "candidate_rails": [
+    "openai_gpt_4o_mini",
+    "openai_gpt_4o",
+    "anthropic_claude_haiku",
+    "anthropic_claude_sonnet",
+    "gemini_2_5_flash",
+    "gemini_2_5_pro",
+    "hybrie_local"
+  ],
+  "hybrie": {
+    "enable": true,
+    "routing": {
+      "local": 0.6,
+      "cloud_mid": 0.25,
+      "cloud_premium": 0.1,
+      "sovereign_local": 0.05
+    },
+    "cloud_mid_rail": "gemini_2_5_flash",
+    "cloud_premium_rail": "openai_gpt_4o",
+    "hardware_amort_per_session": 0.025,
+    "sovereign_mode": {
+      "local_share": 0.9,
+      "cloud_share": 0.1
+    }
+  },
+  "compliance": ["SOC2", "GDPR"]
+}

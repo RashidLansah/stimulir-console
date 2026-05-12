@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock
 from uuid import uuid4
@@ -407,3 +408,239 @@ async def test_growth_create_lead_delegates_to_runtime_capability(monkeypatch):
     kwargs = execute_mock.await_args.kwargs
     assert kwargs["capability_key"] == "create_growth_lead"
     assert kwargs["args"]["lead"]["name"] == "Ilai Szpiezak"
+
+
+@pytest.mark.asyncio
+async def test_capability_execute_uses_scoped_runtime_capability(monkeypatch):
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_require_internal_runtime_key",
+        lambda _request: None,
+    )
+    execute_mock = AsyncMock(
+        return_value={
+            "invocation_id": str(uuid4()),
+            "capability_key": "list_engineering_integrations",
+            "success": True,
+        }
+    )
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_execute_runtime_capability",
+        execute_mock,
+    )
+
+    response = await coding_runtime_internal.capability_execute(
+        payload=coding_runtime_internal.CapabilityExecuteRuntimeRequest(
+            user_id=str(uuid4()),
+            business_profile_id=str(uuid4()),
+            ops_domain="engineering_ops",
+            key="list_engineering_integrations",
+            args={"provider": "github"},
+        ),
+        request=SimpleNamespace(headers={}),
+        db=AsyncMock(),
+    )
+
+    assert response["success"] is True
+    kwargs = execute_mock.await_args.kwargs
+    assert kwargs["capability_key"] == "list_engineering_integrations"
+    assert kwargs["args"] == {"provider": "github"}
+
+
+@pytest.mark.asyncio
+async def test_growth_quick_search_defaults_to_signal_search(monkeypatch):
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_require_internal_runtime_key",
+        lambda _request: None,
+    )
+    execute_mock = AsyncMock(return_value={"invocation_id": str(uuid4()), "signals": []})
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_execute_runtime_growth_capability",
+        execute_mock,
+    )
+
+    await coding_runtime_internal.growth_quick_search(
+        payload=coding_runtime_internal.GrowthQuickSearchRuntimeRequest(
+            user_id=str(uuid4()),
+            business_profile_id=str(uuid4()),
+            query="AI procurement pain",
+            source="web_search",
+            limit=8,
+        ),
+        request=SimpleNamespace(headers={}),
+        db=AsyncMock(),
+    )
+
+    kwargs = execute_mock.await_args.kwargs
+    assert kwargs["capability_key"] == "search_growth_signals"
+    assert kwargs["args"] == {
+        "query": "AI procurement pain",
+        "source": "web_search",
+        "stage": None,
+        "limit": 8,
+    }
+
+
+@pytest.mark.asyncio
+async def test_growth_quick_search_can_queue_fresh_choreo_search(monkeypatch):
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_require_internal_runtime_key",
+        lambda _request: None,
+    )
+    execute_mock = AsyncMock(return_value={"invocation_id": str(uuid4()), "planId": str(uuid4())})
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_execute_runtime_growth_capability",
+        execute_mock,
+    )
+
+    await coding_runtime_internal.growth_quick_search(
+        payload=coding_runtime_internal.GrowthQuickSearchRuntimeRequest(
+            user_id=str(uuid4()),
+            business_profile_id=str(uuid4()),
+            query="AI procurement pain",
+            fresh=True,
+            platform="web_search",
+            maxResults=12,
+        ),
+        request=SimpleNamespace(headers={}),
+        db=AsyncMock(),
+    )
+
+    kwargs = execute_mock.await_args.kwargs
+    assert kwargs["capability_key"] == "run_choreo_growth_radar_search"
+    assert kwargs["args"]["platform"] == "web_search"
+    assert kwargs["args"]["keywords"] == ["AI procurement pain"]
+    assert kwargs["args"]["maxResults"] == 12
+
+
+@pytest.mark.asyncio
+async def test_growth_research_delegates_to_choreo_company_research(monkeypatch):
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_require_internal_runtime_key",
+        lambda _request: None,
+    )
+    execute_mock = AsyncMock(return_value={"invocation_id": str(uuid4()), "planId": str(uuid4())})
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_execute_runtime_growth_capability",
+        execute_mock,
+    )
+
+    await coding_runtime_internal.growth_research(
+        payload=coding_runtime_internal.GrowthResearchRuntimeRequest(
+            user_id=str(uuid4()),
+            business_profile_id=str(uuid4()),
+            query="AI-native finance operations teams",
+            icpContext="Browser automation pain",
+            maxResults=25,
+            useBrowser=True,
+        ),
+        request=SimpleNamespace(headers={}),
+        db=AsyncMock(),
+    )
+
+    kwargs = execute_mock.await_args.kwargs
+    assert kwargs["capability_key"] == "run_choreo_growth_research"
+    assert kwargs["args"]["query"] == "AI-native finance operations teams"
+    assert kwargs["args"]["icpContext"] == "Browser automation pain"
+    assert kwargs["args"]["useBrowser"] is True
+
+
+@pytest.mark.asyncio
+async def test_browser_task_invokes_browser_use_with_runtime_context(monkeypatch):
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_require_internal_runtime_key",
+        lambda _request: None,
+    )
+    business_profile_id = uuid4()
+    user_id = uuid4()
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_resolve_runtime_business_scope",
+        AsyncMock(
+            return_value=(
+                {"id": str(user_id), "is_superadmin": False},
+                SimpleNamespace(business_profile_id=business_profile_id),
+            )
+        ),
+    )
+    execute_task = AsyncMock(return_value={"success": True, "output": "ok"})
+    monkeypatch.setattr(
+        coding_runtime_internal.browser_use_service,
+        "execute_task",
+        execute_task,
+    )
+
+    response = await coding_runtime_internal.browser_task(
+        payload=coding_runtime_internal.BrowserUseRuntimeRequest(
+            user_id=str(user_id),
+            business_profile_id=str(business_profile_id),
+            ops_domain="growth_ops",
+            task="Open example.com and summarize it.",
+            cookies=[],
+            localStorage=[],
+            extensionContext={"source": "test"},
+            recordSession=False,
+        ),
+        request=SimpleNamespace(headers={}),
+        db=AsyncMock(),
+    )
+
+    assert response["success"] is True
+    kwargs = execute_task.await_args.kwargs
+    assert kwargs["task_description"] == "Open example.com and summarize it."
+    assert kwargs["record_session"] is False
+    assert kwargs["extension_context"]["agentRuntime"] == "agent-os-pi"
+    assert kwargs["extension_context"]["businessProfileId"] == str(business_profile_id)
+
+
+@pytest.mark.asyncio
+async def test_run_ai_pricing_analysis_uses_generic_workload(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_require_internal_runtime_key",
+        lambda _request: None,
+    )
+    business_profile_id = uuid4()
+    user_id = uuid4()
+    monkeypatch.setattr(
+        coding_runtime_internal,
+        "_resolve_runtime_business_scope",
+        AsyncMock(
+            return_value=(
+                {"id": str(user_id), "is_superadmin": False},
+                SimpleNamespace(business_profile_id=business_profile_id),
+            )
+        ),
+    )
+    workload_path = (
+        coding_runtime_internal.AI_PRICING_SKILL_DIR
+        / "examples"
+        / "generic_workload.json"
+    )
+    workload = json.loads(workload_path.read_text())
+
+    response = await coding_runtime_internal.run_ai_pricing_analysis(
+        payload=coding_runtime_internal.AiPricingAnalysisRuntimeRequest(
+            user_id=str(user_id),
+            business_profile_id=str(business_profile_id),
+            workload=workload,
+            outputDir=str(tmp_path),
+            noHybrie=True,
+        ),
+        request=SimpleNamespace(headers={}),
+        db=AsyncMock(),
+    )
+
+    assert response["success"] is True
+    assert response["skill"] == "ai_pricing_analysis"
+    assert response["manifest"]["status"] == "ok"
+    assert (tmp_path / "support_voice_bot_v2_analysis.md").exists()
+    assert (tmp_path / "support_voice_bot_v2_cost_model.xlsx").exists()

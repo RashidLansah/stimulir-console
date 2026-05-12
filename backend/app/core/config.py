@@ -325,7 +325,7 @@ class Settings(BaseSettings):
     NOTION_OAUTH_CLIENT_SECRET: str = ""
     NOTION_OAUTH_REDIRECT_URI: str = ""
 
-    # Google Workspace OAuth (Gmail, Calendar, Sheets, Docs)
+    # Google Workspace OAuth (Gmail, Calendar, Drive-backed Docs/Sheets export)
     # Falls back to the existing Gmail OAuth app credentials when unset.
     GOOGLE_OAUTH_CLIENT_ID: str = ""
     GOOGLE_OAUTH_CLIENT_SECRET: str = ""
@@ -333,11 +333,6 @@ class Settings(BaseSettings):
         "https://www.googleapis.com/auth/gmail.readonly "
         "https://www.googleapis.com/auth/gmail.send "
         "https://www.googleapis.com/auth/calendar.events "
-        "https://www.googleapis.com/auth/calendar.events.readonly "
-        "https://www.googleapis.com/auth/spreadsheets "
-        "https://www.googleapis.com/auth/spreadsheets.readonly "
-        "https://www.googleapis.com/auth/documents "
-        "https://www.googleapis.com/auth/documents.readonly "
         "https://www.googleapis.com/auth/drive.file"
     )
     GOOGLE_OAUTH_REDIRECT_URI: str = ""

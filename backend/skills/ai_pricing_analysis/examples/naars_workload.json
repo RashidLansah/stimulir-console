@@ -1,0 +1,49 @@
+{
+  "title": "naars_voice",
+  "audience": "internal",
+  "currency": "USD",
+  "free_text_brief": "NAARS voice intake for South Vancouver Neighbourhood House. IRCC-grounded session model: 50 min, 85 prompts asked from a 90-numbered-question template. Expected volume 1,000 applicants/month. Pilot subscription priced at $5,650/mo. Producing internal alignment doc ahead of May 11 meeting with Pasima Sule.",
+  "workload": {
+    "modality": "voice",
+    "session_duration_min": 50,
+    "monthly_volume": 1000,
+    "user_speech_min": 15,
+    "ai_speech_min": 17,
+    "prompts_per_session": 85,
+    "system_prompt_tokens": 18000,
+    "cache_hit_rate": 0.80,
+    "text_out_tokens": 7000,
+    "tts_chars": 32000,
+    "stt_min": 15
+  },
+  "target_price_per_request": 5.65,
+  "monthly_subscription_revenue": 5650,
+  "candidate_rails": [
+    "openai_gpt_realtime_2",
+    "openai_gpt_4o_mini_realtime",
+    "azure_gpt_realtime_payg",
+    "azure_gpt_realtime_ptu",
+    "gemini_3_1_flash_live",
+    "gemini_2_5_flash_lite_live",
+    "aws_nova_2_sonic",
+    "aws_transcribe_polly_bedrock",
+    "hybrie_local"
+  ],
+  "hybrie": {
+    "enable": true,
+    "routing": {
+      "local": 0.65,
+      "cloud_mid": 0.20,
+      "cloud_premium": 0.10,
+      "sovereign_local": 0.05
+    },
+    "cloud_mid_rail": "gemini_3_1_flash_live",
+    "cloud_premium_rail": "openai_gpt_realtime_2",
+    "hardware_amort_per_session": 0.05,
+    "sovereign_mode": {
+      "local_share": 0.9,
+      "cloud_share": 0.1
+    }
+  },
+  "compliance": ["PIPEDA", "BC PIPA", "IRCC AI Strategy"]
+}
