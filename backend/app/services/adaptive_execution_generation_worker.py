@@ -25,6 +25,7 @@ from app.services.adapter_control_plane import (
     PACK_STATUS_COMPILING,
 )
 from app.services.adapter_promotion_service import (
+    mark_generation_job_cancelled,
     mark_generation_job_failed,
     mark_generation_job_running,
     mark_generation_job_succeeded,
@@ -46,6 +47,16 @@ from app.services.workspace_peer_scheduler import (
 
 logger = logging.getLogger(__name__)
 _HYBRIE_EXISTING_ADAPTER_RE = re.compile(r"adapter '([^']+)' already exists")
+# Errors that indicate retrying is pointless until HybrIE itself is reconfigured.
+# These are surfaced as 503 by the HybrIE service and there is no per-job remedy.
+_HYBRIE_UNRECOVERABLE_CONFIG_PATTERNS: tuple[str, ...] = (
+    "native adapter checkpoint is not configured",
+)
+
+
+def _is_hybrie_unrecoverable_config_error(exc: HybrieD2LError) -> bool:
+    text = str(exc).lower()
+    return any(pat in text for pat in _HYBRIE_UNRECOVERABLE_CONFIG_PATTERNS)
 
 
 def _serialize_internalization_document(pack: InternalizationPack) -> str:
@@ -213,6 +224,7 @@ async def process_adapter_generation_job(
                 },
             )
         else:
+            unrecoverable = _is_hybrie_unrecoverable_config_error(exc)
             async with get_async_session() as db:
                 result = await db.execute(
                     select(AdapterGenerationJob, InternalizationPack)
@@ -223,14 +235,34 @@ async def process_adapter_generation_job(
                 if row is not None:
                     job, pack = row
                     pack.status = PACK_STATUS_APPROVED
-                    await mark_generation_job_failed(
-                        db,
-                        job_id=job.id,
-                        error_message=str(exc),
-                        error_payload={"error_class": exc.__class__.__name__},
-                    )
+                    if unrecoverable:
+                        # Stop the per-minute retry loop — the dispatcher only re-leases
+                        # 'queued' and 'failed' jobs, so cancelling parks the job until
+                        # someone explicitly resets it once HybrIE is fixed.
+                        await mark_generation_job_cancelled(
+                            db,
+                            job_id=job.id,
+                            error_message=str(exc),
+                            error_payload={
+                                "error_class": exc.__class__.__name__,
+                                "reason": "hybrie_unrecoverable_config",
+                            },
+                        )
+                    else:
+                        await mark_generation_job_failed(
+                            db,
+                            job_id=job.id,
+                            error_message=str(exc),
+                            error_payload={"error_class": exc.__class__.__name__},
+                        )
                     await db.commit()
-            logger.warning("adaptive_execution_generation: job %s failed: %s", job_id, exc)
+            log_level = logger.error if unrecoverable else logger.warning
+            log_level(
+                "adaptive_execution_generation: job %s %s: %s",
+                job_id,
+                "cancelled (hybrie unrecoverable config)" if unrecoverable else "failed",
+                exc,
+            )
             return {"processed": False, "job_id": str(job_id), "error": str(exc)}
 
     artifact_hash = adapter_record.checksum or ""

@@ -226,8 +226,11 @@ class PromptDebugResponse(BaseModel):
 
 
 DEFAULT_PROVIDER = "agent-os/pi"
-# Match current HybrIE catalog for MiniMaxAI/MiniMax-M2.1.
-MAX_CONTEXT_WINDOW_TOKENS = 256_000
+# GLM-5.1 (default model) supports a 200K-token context with 128K max output.
+# We budget the prompt window at 192K to leave headroom for output, system
+# preamble, and provider-side overhead. Bump when swapping to a model with a
+# larger context (e.g. DeepSeek-V4-Pro at 1M).
+MAX_CONTEXT_WINDOW_TOKENS = 192_000
 MAX_CONTEXT_PROMPT_CHARS = MAX_CONTEXT_WINDOW_TOKENS * 4  # rough char->token budget
 MAX_OUTPUT_TOKENS = 32_000
 STREAM_KEEPALIVE_SECONDS = 10
@@ -2388,7 +2391,7 @@ async def _engineering_chat_stream_impl(
         )
         trace = await trace_cm.__aenter__()
         trace.set_model(
-            getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5"),
+            getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/zai-org/GLM-5.1"),
             DEFAULT_PROVIDER,
         )
         trace.set_title("EngineeringOps Chat")

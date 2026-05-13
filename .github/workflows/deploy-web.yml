@@ -143,7 +143,12 @@ jobs:
       - name: Sync web assets to S3
         run: |
           set -euo pipefail
-          aws s3 sync frontend/desktop/dist "s3://$WEB_BUCKET" --delete --exclude "index.html" --cache-control "public,max-age=31536000,immutable"
+          # Do not delete prior immutable assets during deploys.
+          # Already-open tabs can continue using the previous entry bundle for a while and may
+          # still lazy-load older hashed chunks. Deleting them at release time causes dynamic
+          # import failures until the user hard-refreshes. Cleanup should happen out-of-band
+          # with a retention-aware janitor, not inline with the deploy.
+          aws s3 sync frontend/desktop/dist "s3://$WEB_BUCKET" --exclude "index.html" --cache-control "public,max-age=31536000,immutable"
           aws s3 cp frontend/desktop/dist/index.html "s3://$WEB_BUCKET/index.html" --cache-control "no-cache,no-store,must-revalidate" --content-type "text/html; charset=utf-8"
 
       - name: Invalidate CloudFront cache

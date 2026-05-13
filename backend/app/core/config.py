@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     API_V1_STR: str = "/api/v1"
     # Runtime role controls which process responsibilities are enabled.
     # Values: api, worker-research, worker-bookkeeper, worker-growth, scheduler, all
-    APP_ROLE: str = "all"
+    APP_ROLE: str = "api"
     APP_VERSION: str = ""
     APP_COMMIT: str = ""
 
@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     DB_MAX_OVERFLOW: int = 10
     DB_POOL_TIMEOUT: int = 10
     DB_POOL_RECYCLE_SECONDS: int = 300  # Recycle every 5 minutes
+    DB_ECHO_SQL: bool = False
     # pool_pre_ping issues a `SELECT 1` on every acquire. That's an extra
     # round-trip per query — wasted work when pool_recycle + asyncpg's own
     # dead-conn detection already rotate stale connections. Flip to true via
@@ -128,8 +129,8 @@ class Settings(BaseSettings):
     # Bookkeeper browser model retry policy:
     # - Use the primary model for early attempts to maximize repeatability.
     # - Switch to the secondary model only on tail retries for model diversity.
-    BOOKKEEPER_RETRY_PRIMARY_MODEL: str = "MiniMaxAI/MiniMax-M2.5"
-    BOOKKEEPER_RETRY_SECONDARY_MODEL: str = "MiniMaxAI/MiniMax-M2.5"
+    BOOKKEEPER_RETRY_PRIMARY_MODEL: str = "zai-org/GLM-5.1"
+    BOOKKEEPER_RETRY_SECONDARY_MODEL: str = "zai-org/GLM-5.1"
     BOOKKEEPER_RETRY_SECONDARY_START_ATTEMPT: int = 5
     BOOKKEEPER_PAID_MATCH_V2_ENABLED: bool = True
     BOOKKEEPER_PAID_MATCH_V2_MODEL: str = ""

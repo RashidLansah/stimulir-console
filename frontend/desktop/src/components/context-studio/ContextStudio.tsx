@@ -46,6 +46,13 @@ import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import type { Task } from '@/components/tasks/TaskCard';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import {
+  useReasoningEffort,
+  reasoningEffortLabel,
+  REASONING_EFFORT_OPTIONS,
+  type ReasoningEffortOption,
+} from '@/lib/hooks/useReasoningEffort';
+import type { ReasoningEffort } from '@/lib/hooks/useAgentChat';
 import { publishOpsWorkspaceContext, useBusiness } from '@/lib/business-context';
 import { SuggestedPrompts } from '@/components/agent-chat/SuggestedPrompts';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
@@ -1471,6 +1478,8 @@ function ChatInputArea({
   layoutStyle = 'docked',
   scheduleFlag = false,
   onScheduleFlagChange,
+  reasoningEffort = 'minimal',
+  onChangeReasoningEffort,
 }: {
   pinnedItems: ContextStudioPinnedItem[];
   onRemovePinnedItem?: (id: string) => void;
@@ -1518,6 +1527,8 @@ function ChatInputArea({
   layoutStyle?: 'docked' | 'floating';
   scheduleFlag?: boolean;
   onScheduleFlagChange?: (flag: boolean) => void;
+  reasoningEffort?: ReasoningEffort;
+  onChangeReasoningEffort?: (next: ReasoningEffort) => void;
 }) {
   const fallbackTaskPickerMonthKey = useMemo(() => {
     const now = new Date();
@@ -1557,6 +1568,56 @@ function ChatInputArea({
     if (!input.trim()) return;
     handleSend();
   };
+
+  // Long-press reveal for the reasoning-effort picker. Short tap on the send
+  // button sends with the current effort; ~380ms hold opens the popover so
+  // the user can pick a different level for this and future turns.
+  const REASONING_LONG_PRESS_MS = 380;
+  const [reasoningPickerOpen, setReasoningPickerOpen] = useState(false);
+  const reasoningLongPressTimerRef = useRef<number | null>(null);
+  const reasoningLongPressFiredRef = useRef(false);
+  const reasoningPickerSupported = composerAction === 'send' && typeof onChangeReasoningEffort === 'function';
+
+  const cancelReasoningLongPress = useCallback(() => {
+    if (reasoningLongPressTimerRef.current !== null) {
+      window.clearTimeout(reasoningLongPressTimerRef.current);
+      reasoningLongPressTimerRef.current = null;
+    }
+  }, []);
+
+  const beginReasoningLongPress = useCallback(() => {
+    if (!reasoningPickerSupported) return;
+    cancelReasoningLongPress();
+    reasoningLongPressFiredRef.current = false;
+    reasoningLongPressTimerRef.current = window.setTimeout(() => {
+      reasoningLongPressFiredRef.current = true;
+      setReasoningPickerOpen(true);
+    }, REASONING_LONG_PRESS_MS);
+  }, [cancelReasoningLongPress, reasoningPickerSupported]);
+
+  useEffect(() => () => cancelReasoningLongPress(), [cancelReasoningLongPress]);
+
+  useEffect(() => {
+    if (!reasoningPickerOpen) return;
+    const onAway = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (target && reasoningPickerRef.current?.contains(target)) return;
+      setReasoningPickerOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setReasoningPickerOpen(false);
+    };
+    document.addEventListener('mousedown', onAway);
+    document.addEventListener('touchstart', onAway, { passive: true });
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onAway);
+      document.removeEventListener('touchstart', onAway);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [reasoningPickerOpen]);
+
+  const reasoningPickerRef = useRef<HTMLDivElement | null>(null);
   const canOpenTools = Boolean(
     taskPickerAvailable ||
       onAttachFile ||
@@ -2878,35 +2939,100 @@ function ChatInputArea({
                 <Timer className="h-4 w-4" />
               </button>
             </HoverTooltip>
-            <button
-              type="button"
-              onClick={() => {
-                if (composerAction === 'stop') {
-                  onStopStreaming?.();
-                  return;
-                }
-                submitComposerMessage();
-              }}
-              disabled={sendDisabled}
-              aria-label={composerAction === 'stop' ? "Stop active chat run" : composerAction === 'queue' ? "Queue message" : "Send message"}
-              title={composerAction === 'stop' ? "Stop active run" : composerAction === 'queue' ? "Queue message" : "Send message"}
-              className={cn(
-                'inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl transition-all',
-                composerAction === 'stop'
-                  ? 'border border-red-200 bg-red-50 text-red-600 hover:-translate-y-px hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50'
-                  : !sendDisabled
-                  ? 'bg-[hsl(var(--chat-accent,27_55%_63%))] text-white shadow-[var(--chat-shadow-sm)] hover:shadow-[var(--chat-shadow-md)] hover:-translate-y-px active:translate-y-0'
-                  : 'bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]/40 cursor-not-allowed'
-              )}
-            >
-              {isLoading && !isStreaming ? (
-                <div className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
-              ) : composerAction === 'stop' ? (
-                <StopCircle className="h-4 w-4" />
-              ) : (
-                <Send className="h-4 w-4" />
-              )}
-            </button>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  if (reasoningLongPressFiredRef.current) {
+                    reasoningLongPressFiredRef.current = false;
+                    return;
+                  }
+                  if (composerAction === 'stop') {
+                    onStopStreaming?.();
+                    return;
+                  }
+                  submitComposerMessage();
+                }}
+                onPointerDown={beginReasoningLongPress}
+                onPointerUp={cancelReasoningLongPress}
+                onPointerLeave={cancelReasoningLongPress}
+                onPointerCancel={cancelReasoningLongPress}
+                onContextMenu={(event) => {
+                  if (!reasoningPickerSupported) return;
+                  event.preventDefault();
+                  cancelReasoningLongPress();
+                  setReasoningPickerOpen(true);
+                }}
+                disabled={sendDisabled}
+                aria-label={composerAction === 'stop' ? "Stop active chat run" : composerAction === 'queue' ? "Queue message" : `Send message (hold for reasoning effort, currently ${reasoningEffortLabel(reasoningEffort)})`}
+                title={composerAction === 'stop' ? "Stop active run" : composerAction === 'queue' ? "Queue message" : `Send · Reasoning: ${reasoningEffortLabel(reasoningEffort)} (hold to change)`}
+                className={cn(
+                  'inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl transition-all',
+                  composerAction === 'stop'
+                    ? 'border border-red-200 bg-red-50 text-red-600 hover:-translate-y-px hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50'
+                    : !sendDisabled
+                    ? 'bg-[hsl(var(--chat-accent,27_55%_63%))] text-white shadow-[var(--chat-shadow-sm)] hover:shadow-[var(--chat-shadow-md)] hover:-translate-y-px active:translate-y-0'
+                    : 'bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]/40 cursor-not-allowed'
+                )}
+              >
+                {isLoading && !isStreaming ? (
+                  <div className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+                ) : composerAction === 'stop' ? (
+                  <StopCircle className="h-4 w-4" />
+                ) : (
+                  <Send className="h-4 w-4" />
+                )}
+              </button>
+              {reasoningPickerSupported && reasoningPickerOpen ? (
+                <div
+                  ref={reasoningPickerRef}
+                  role="menu"
+                  aria-label="Reasoning effort"
+                  className="absolute bottom-[calc(100%+8px)] right-0 z-40 w-56 overflow-hidden rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]"
+                >
+                  <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2 text-[10px] font-medium uppercase tracking-wider text-[hsl(var(--chat-muted,30_10%_55%))]">
+                    Reasoning effort
+                  </div>
+                  <ul className="py-1">
+                    {REASONING_EFFORT_OPTIONS.map((opt: ReasoningEffortOption) => {
+                      const active = opt.value === reasoningEffort;
+                      return (
+                        <li key={opt.value}>
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            onClick={() => {
+                              onChangeReasoningEffort?.(opt.value);
+                              setReasoningPickerOpen(false);
+                            }}
+                            className={cn(
+                              'flex w-full items-start gap-2 px-3 py-2 text-left transition-colors',
+                              active
+                                ? 'bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]'
+                                : 'text-[hsl(var(--chat-foreground,30_15%_20%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/60'
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                'mt-1 inline-block h-1.5 w-1.5 flex-shrink-0 rounded-full',
+                                active
+                                  ? 'bg-[hsl(var(--chat-accent,27_55%_63%))]'
+                                  : 'bg-[hsl(var(--chat-muted,30_10%_55%))]/30'
+                              )}
+                            />
+                            <span className="flex flex-col gap-0.5">
+                              <span className="text-xs font-medium">{opt.label}</span>
+                              <span className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">{opt.description}</span>
+                            </span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              ) : null}
+            </div>
             </div>
           </div>
         </div>
@@ -3201,6 +3327,7 @@ export function ContextStudio({
   const [input, setInput] = useState(chat.initialPrompt || '');
   const [scheduleFlag, setScheduleFlag] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const { effort: reasoningEffort, setEffort: setReasoningEffort } = useReasoningEffort();
   const describeContextStudioError = useCallback((value: unknown, fallback: string): string => {
     if (typeof value === 'string') {
       const trimmed = value.trim();
@@ -4689,6 +4816,12 @@ export function ContextStudio({
         existing.content === normalizedContent
       ) {
         if (options?.autoOpen ?? !isMobilePlatform) {
+          if (!isMobilePlatform) {
+            // Match the new-artifact path: re-asserting an existing artifact
+            // (e.g. on stream replay / hydration) should still surface the
+            // pane if the user was in chat_only mode.
+            setMode('split_artifact');
+          }
           openArtifact(existing.id);
           if (isMobilePlatform) {
             setMode('chat_only');
@@ -5264,6 +5397,7 @@ export function ContextStudio({
       await sendMessage(processed.text, buildPinnedAttachmentsForSend(processed.extraPinnedAttachments), {
         attachmentsMode: 'pinned',
         systemPreamble: messagesRef.current.length === 0 ? chat.systemPreamble : undefined,
+        reasoningEffort,
       });
     },
     [
@@ -5273,6 +5407,7 @@ export function ContextStudio({
       chat,
       createSession,
       processMentionsAndTools,
+      reasoningEffort,
       sendMessage,
       session,
     ]
@@ -6014,7 +6149,12 @@ export function ContextStudio({
       ) : null}
       {chatError ? (
         <div className="mx-auto mt-4 max-w-3xl whitespace-pre-line rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-          {chatError}
+          {/* Defensive: chatError is typed string|null but combines `error`
+            from the chat hook which can be poisoned by upstream callers that
+            pass an axios error object. Never render React's default
+            `[object Object]` — coerce non-strings to JSON so the user sees
+            the actual failure detail. */}
+          {describeContextStudioError(chatError, 'An unexpected error occurred.')}
         </div>
       ) : null}
       {chatInputLoading ? (
@@ -6454,6 +6594,8 @@ export function ContextStudio({
                       continuityKey={chatInputContinuityKey}
                       scheduleFlag={scheduleFlag}
                       onScheduleFlagChange={setScheduleFlag}
+                      reasoningEffort={reasoningEffort}
+                      onChangeReasoningEffort={setReasoningEffort}
                     />
                   </div>
                   {tutorOverlayVisible ? (
@@ -6538,6 +6680,8 @@ export function ContextStudio({
                       layoutStyle="floating"
                       scheduleFlag={scheduleFlag}
                       onScheduleFlagChange={setScheduleFlag}
+                      reasoningEffort={reasoningEffort}
+                      onChangeReasoningEffort={setReasoningEffort}
                     />
                     </div>
                     {floatingSuggestedPromptsBlock}
@@ -6596,6 +6740,8 @@ export function ContextStudio({
                       continuityKey={chatInputContinuityKey}
                       scheduleFlag={scheduleFlag}
                       onScheduleFlagChange={setScheduleFlag}
+                      reasoningEffort={reasoningEffort}
+                      onChangeReasoningEffort={setReasoningEffort}
                     />
                   </div>
                 </>

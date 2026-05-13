@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 import logging
 import os
+import signal
 import shlex
 from pathlib import Path
 from typing import Optional
@@ -46,10 +47,10 @@ STRICT_REQUIRED_PROMPT_KEYS = {
 
 
 def normalize_role(role: Optional[str]) -> str:
-    raw = (role or "all").strip().lower()
+    raw = (role or "api").strip().lower()
     if raw not in VALID_APP_ROLES:
-        logger.warning("Unknown APP_ROLE=%s, defaulting to 'all'", raw)
-        return "all"
+        logger.warning("Unknown APP_ROLE=%s, defaulting to 'api'", raw)
+        return "api"
     return raw
 
 
@@ -173,12 +174,31 @@ async def start_agent_os_runtime_process() -> Optional[asyncio.subprocess.Proces
     env.setdefault("CODE_RUNTIME_API_KEY", str(getattr(settings, "CODE_RUNTIME_API_KEY", "")))
     env.setdefault("CODE_RUNTIME_DEFAULT_MODEL", code_runtime_model)
     env.setdefault("DEFAULT_AGENT_MODEL", str(getattr(settings, "DEFAULT_AGENT_MODEL", "MiniMaxAI/MiniMax-M2.5")))
+    runtime_host = str(env.get("AGENT_OS_RUNTIME_HOST") or "127.0.0.1")
+    runtime_port = int(str(env.get("AGENT_OS_RUNTIME_PORT") or "2478"))
+
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(runtime_host, runtime_port),
+            timeout=0.25,
+        )
+        writer.close()
+        await writer.wait_closed()
+        logger.info(
+            "Agent OS TS runtime already listening at http://%s:%s; reusing existing process",
+            runtime_host,
+            runtime_port,
+        )
+        return None
+    except (OSError, asyncio.TimeoutError):
+        pass
 
     try:
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=cwd,
             env=env,
+            start_new_session=True,
         )
     except FileNotFoundError as exc:
         logger.error("Agent OS runtime start failed: %s", exc)
@@ -187,8 +207,8 @@ async def start_agent_os_runtime_process() -> Optional[asyncio.subprocess.Proces
     logger.info(
         "Started Agent OS TS runtime pid=%s url=http://%s:%s",
         process.pid,
-        env.get("AGENT_OS_RUNTIME_HOST"),
-        env.get("AGENT_OS_RUNTIME_PORT"),
+        runtime_host,
+        runtime_port,
     )
     return process
 
@@ -424,11 +444,21 @@ async def stop_runtime_tasks(tasks: RuntimeTasks) -> None:
     if tasks.agent_os_runtime_process is not None:
         process = tasks.agent_os_runtime_process
         if process.returncode is None:
-            process.terminate()
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), timeout=5)
             except asyncio.TimeoutError:
-                process.kill()
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    process.kill()
                 await process.wait()
 
     for task in tasks.iter_tasks():

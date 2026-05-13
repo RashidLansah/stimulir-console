@@ -3,7 +3,7 @@ import choreoApi, { type PlanListItem } from '@/lib/api/choreo-orchestrate';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 
-const DEFAULT_CHOREO_POLL_MS = 1_000;
+const DEFAULT_CHOREO_POLL_MS = 5_000;
 
 export interface UseChoreoPlansResult {
   plans: PlanListItem[];
@@ -92,6 +92,7 @@ export function useChoreoPlans(options: {
     }
 
     const handle = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       void fetchPlans();
     }, pollMs);
 

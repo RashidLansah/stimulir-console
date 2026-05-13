@@ -2064,8 +2064,11 @@ class SessionSummaryResponse(BaseModel):
 MAX_SESSION_TITLE_CHARS = 50
 MAX_SESSION_SUMMARY_CHARS = 180
 DEFAULT_PROVIDER = "hybrie"
-# Match current HybrIE catalog for MiniMaxAI/MiniMax-M2.1.
-MAX_CONTEXT_WINDOW_TOKENS = 256_000
+# GLM-5.1 (default model) supports a 200K-token context with 128K max output.
+# We budget the prompt window at 192K to leave headroom for output, system
+# preamble, and provider-side overhead. Bump when swapping to a model with a
+# larger context (e.g. DeepSeek-V4-Pro at 1M).
+MAX_CONTEXT_WINDOW_TOKENS = 192_000
 MAX_CONTEXT_PROMPT_CHARS = MAX_CONTEXT_WINDOW_TOKENS * 4  # rough char->token budget
 MAX_OUTPUT_TOKENS = 32_000
 STREAM_KEEPALIVE_SECONDS = 10

@@ -234,8 +234,12 @@ _PLANNING_JSON_BLOCK_PATTERNS = (
 
 _LOOSE_ARTIFACT_PATTERN = re.compile(r"antArtifact([^>]*)>([\s\S]*?)(?:</antArtifact>|$)", re.IGNORECASE)
 _CHAT_SECTION_HEADING_PATTERN = (
-    r"(?:Situation|Stance|Business Stake|Confidence(?: Reason)?|Next (?:Action|Move)|Decision|Bottom Line)"
+    r"(?:Situation|Stance|Business Stake|Confidence(?: Reason)?|Next (?:Action|Move)|Decision|Bottom Line|"
+    r"Integration Surface|Runtime Topology|Deployment Posture|Modality Coverage|Tenant Boundary|"
+    r"IP Protection|Control Plane|Manual License Request Framework|Verification|Recommendation|"
+    r"Assumptions|Scenario|Metering Events|Next Data Needed)"
 )
+_CHAT_PARAGRAPH_STARTER_PATTERN = r"(?:Given|Assuming|This|The|For|Here|Use|Build|Plan|When|Because|If|I['’]m)"
 
 
 def slugify(value: str) -> str:
@@ -279,22 +283,59 @@ def normalize_chat_markdown_content(content: str) -> str:
     # Repair missing spaces after heading markers: `###Heading` -> `### Heading`
     text = re.sub(r"(^|\n)(#{1,6})(?=[A-Za-z£$€(])", r"\1\2 ", text)
 
+    # Repair compact provider output: `# TitleGiven ...` -> heading + paragraph.
+    text = re.sub(
+        rf"(^|\n)(#{{1,6}}\s+[^\n#]{{8,160}}?)([A-Za-z0-9).])({_CHAT_PARAGRAPH_STARTER_PATTERN})(?=[\s,])",
+        r"\1\2\3\n\n\4",
+        text,
+    )
+
+    # Repair compact section/list output: `## Verification- Smoke Test: ...`
+    text = re.sub(
+        rf"(^|\n)(#{{1,6}}\s*{_CHAT_SECTION_HEADING_PATTERN})\s*[-–—]\s*(?=[A-Z0-9])",
+        r"\1\2\n\n- ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"(^|\n)({_CHAT_SECTION_HEADING_PATTERN})\s*[-–—]\s*(?=[A-Z0-9])",
+        r"\1### \2\n\n- ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"([^\n])\s*[-–—]\s+(?=[A-Z][A-Za-z0-9 /&()'’.-]{1,56}:\s)",
+        r"\1\n- ",
+        text,
+    )
+    text = re.sub(
+        r"([^\n])\s*[-–—]\s+(?=(?:Smoke|Tool Call|Fallback|Usage Meter|P2P)\s+Test:\s)",
+        r"\1\n- ",
+        text,
+    )
+
     # When section headings are collapsed into the previous sentence, split them back out.
     text = re.sub(
-        rf"([.!?])\s*(#{1,6}\s*{_CHAT_SECTION_HEADING_PATTERN})(?=[A-Z£$€(])",
+        rf"([.!?])\s*(#{{1,6}}\s*{_CHAT_SECTION_HEADING_PATTERN})(?=[A-Z£$€(]|[-–—]|\b)",
         r"\1\n\n\2\n",
         text,
         flags=re.IGNORECASE,
     )
     text = re.sub(
-        rf"(^|\n)\s*(#{1,6}\s*{_CHAT_SECTION_HEADING_PATTERN})\s*:\s*(?=[A-Z£$€(])",
+        rf"(^|\n)\s*(#{{1,6}}\s*{_CHAT_SECTION_HEADING_PATTERN})\s*:\s*(?=[A-Z£$€(])",
         r"\1\2\n",
         text,
         flags=re.IGNORECASE,
     )
     text = re.sub(
-        rf"(^|\n)\s*(#{1,6}\s*{_CHAT_SECTION_HEADING_PATTERN})(?=[A-Z£$€(])",
+        rf"(^|\n)\s*(#{{1,6}}\s*{_CHAT_SECTION_HEADING_PATTERN})(?=[A-Z£$€(])",
         r"\1\2\n",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"(^|\n)(#{{1,6}}\s*{_CHAT_SECTION_HEADING_PATTERN})\s*[-–—]\s*(?=[A-Z0-9])",
+        r"\1\2\n\n- ",
         text,
         flags=re.IGNORECASE,
     )
@@ -315,11 +356,12 @@ def normalize_chat_markdown_content(content: str) -> str:
 
     # Ensure headings are visually separated from prior prose.
     text = re.sub(
-        rf"([^\n])\n(#{1,6}\s*{_CHAT_SECTION_HEADING_PATTERN})",
+        rf"([^\n])\n(#{{1,6}}\s*{_CHAT_SECTION_HEADING_PATTERN})",
         r"\1\n\n\2",
         text,
         flags=re.IGNORECASE,
     )
+    text = re.sub(r"(#{1,6}\s+[^\n]+)\n(?!\n|#)", r"\1\n\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 

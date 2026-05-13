@@ -40,6 +40,7 @@ class InferenceRouterRuntime(RuntimeAdapter):
             tools=request.tools,
             response_format=request.response_format,
             metadata=request.metadata,
+            reasoning_effort=(request.metadata or {}).get("reasoning_effort"),
         )
         result = await self._router.chat(payload)
         return RuntimeCompletionResponse(
@@ -62,6 +63,7 @@ class InferenceRouterRuntime(RuntimeAdapter):
             stream=True,
             tools=request.tools,
             metadata=request.metadata,
+            reasoning_effort=(request.metadata or {}).get("reasoning_effort"),
         )
 
         saw_done = False

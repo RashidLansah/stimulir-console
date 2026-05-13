@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 ACTIVE_STATUSES = {"queued", "running", "stopping"}
 TERMINAL_STATUSES = {"completed", "failed", "stopped", "cancelled"}
 RUNNING_STATUSES = {"running", "stopping"}
+STALE_REAP_STATUSES = {"queued", "running", "stopping"}
 CHAT_RUN_STREAM_IDLE_TIMEOUT_SECONDS = 180
 CHAT_RUN_STALE_TIMEOUT_SECONDS = 600
 
@@ -145,13 +146,13 @@ async def _reap_stale_chat_runs(
     *,
     internal_session_key: str,
 ) -> int:
-    """Fail orphaned running runs so queued work is not blocked forever."""
+    """Close orphaned active runs so queued work is not blocked forever."""
     cutoff = _utcnow() - timedelta(seconds=CHAT_RUN_STALE_TIMEOUT_SECONDS)
     result = await db.execute(
         select(ChatRun)
         .where(
             ChatRun.internal_session_key == internal_session_key,
-            ChatRun.status.in_(RUNNING_STATUSES),
+            ChatRun.status.in_(STALE_REAP_STATUSES),
             ChatRun.updated_at < cutoff,
         )
         .order_by(ChatRun.updated_at.asc())
@@ -162,17 +163,22 @@ async def _reap_stale_chat_runs(
 
     now = _utcnow()
     for run in stale_runs:
-        run.status = "failed"
-        run.error_message = "Chat run stalled without stream activity."
+        was_queued = run.status == "queued"
+        run.status = "cancelled" if was_queued else "failed"
+        run.error_message = (
+            "Queued chat run expired before execution."
+            if was_queued
+            else "Chat run stalled without stream activity."
+        )
         run.completed_at = now
         run.updated_at = now
         await append_chat_run_event(
             db,
             run_id=run.id,
-            event_type="failed",
+            event_type=run.status,
             payload={
                 "error": run.error_message,
-                "reason": "stale_running_run_reaped",
+                "reason": "stale_queued_run_reaped" if was_queued else "stale_running_run_reaped",
                 "idle_timeout_seconds": CHAT_RUN_STALE_TIMEOUT_SECONDS,
             },
         )

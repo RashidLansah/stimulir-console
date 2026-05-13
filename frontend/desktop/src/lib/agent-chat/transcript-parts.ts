@@ -164,11 +164,16 @@ export function normalizeMessageContentParts(message: ChatMessage): ContentPart[
   }
 
   const hasReasoningPart = normalized.some(
-    (part) => part.type === 'reasoning' && String(part.text || '').trim().length > 0,
+    (part) =>
+      (part.type === 'reasoning' || part.type === 'analysis') &&
+      (String(part.text || '').trim().length > 0 || Boolean(part.streaming)),
   );
   if (!hasReasoningPart) {
     const reasoningText = String(message.reasoning || message.thinking || '');
-    if (reasoningText.trim()) {
+    const hasReasoningTiming =
+      Boolean(message.thinkingStartedAt) ||
+      (typeof message.thinkingDurationMs === 'number' && Number.isFinite(message.thinkingDurationMs));
+    if (reasoningText.trim() || hasReasoningTiming) {
       normalized.unshift({
         type: 'reasoning',
         text: reasoningText,

@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from croniter import croniter
-from sqlalchemy import select, and_
+from sqlalchemy import and_, func, select
 
 from app.core.config import settings
 from app.core.database import get_async_session
@@ -333,10 +333,42 @@ async def emit_schedule_created_event(*, schedule_id: str, business_profile_id: 
     )
 
 
-async def emit_scheduler_tick() -> None:
-    """Emit the scheduler.tick event — called from the heartbeat service."""
+async def _count_due_schedules() -> int:
+    """Cheap SELECT COUNT(*) over schedules that are due right now."""
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(func.count(ScheduledChat.id)).where(
+                and_(
+                    ScheduledChat.enabled.is_(True),
+                    ScheduledChat.next_run_at <= datetime.utcnow(),
+                )
+            )
+        )
+        return int(result.scalar() or 0)
+
+
+async def emit_scheduler_tick(*, skip_if_no_due: bool = True) -> None:
+    """Emit the scheduler.tick event — called from the heartbeat service.
+
+    With `skip_if_no_due=True` (the default), the function does a cheap
+    DB count before emitting and skips the tick when nothing is due. This
+    eliminates the per-minute choreo step-persistence 500 noise observed in
+    prod, where the `find-due-schedules` step returned no rows and the
+    step-save endpoint surfaced a 500 from the downstream choreo Rust
+    service. Pass `skip_if_no_due=False` to force a tick (e.g. for tests).
+    """
     if not getattr(settings, "CHOREO_ENABLED", False):
         return
+    if skip_if_no_due:
+        try:
+            due_count = await _count_due_schedules()
+        except Exception as exc:
+            # If the count probe fails, fall through and emit — the choreo
+            # function will do its own SELECT and behave the same as before.
+            logger.warning("scheduler.tick due-count probe failed: %s", exc)
+            due_count = -1
+        if due_count == 0:
+            return
     await choreo.send(
         "scheduler.tick",
         {"triggered_at": datetime.utcnow().isoformat()},

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import html
 import inspect
 import json
@@ -936,6 +937,32 @@ class StreamChunker:
                     return next_close.end()
                 pos = next_close.end()
         return -1
+
+
+# Per-turn reasoning-budget state. Open models (GLM-5, DeepSeek-V4) don't
+# always honour ``thinking_token_budget`` upstream, so this is our safety
+# net: once the cumulative reasoning text reaches the cap, we stop relaying
+# further reasoning deltas to the UI (the model still emits them upstream
+# until it finishes). Single ContextVar with a mutable dict — asyncio-task
+# isolated, no cross-turn bleed. Reset via the token in ``stream_chat_turn``.
+_REASONING_TURN_STATE: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "stimulir_reasoning_turn_state", default=None
+)
+
+
+def _reasoning_char_budget_for(effort: str) -> int:
+    """Char budget ≈ tokens × 4 with 25 % overrun grace.
+
+    Derived from the canonical ``REASONING_BUDGET_TOKENS`` map in the
+    inference router so all three previously-drifting tables collapse into
+    one source of truth.
+    """
+    from app.services.inference.router import REASONING_BUDGET_TOKENS
+
+    tokens = REASONING_BUDGET_TOKENS.get(effort)
+    if not tokens:
+        return 0
+    return int(tokens * 4 * 1.25)
 
 
 class WorkspaceToolRuntimeOrchestrator:
@@ -1991,6 +2018,69 @@ class WorkspaceToolRuntimeOrchestrator:
     def _sse(self, payload: Dict[str, Any]) -> str:
         return f"data: {json.dumps(payload)}\n\n"
 
+    def _gate_reasoning_delta(self, delta: str) -> List[str]:
+        """Apply the client-side reasoning budget cap.
+
+        Returns a list of SSE frames to yield (zero, one, or two). The caller
+        should yield each frame in order *instead of* emitting its own
+        reasoning_delta. The cap state is per-turn, set at ``stream_chat_turn``
+        entry and reset on the next turn.
+
+        - Within budget: returns ``[reasoning_delta SSE]`` for this delta.
+        - First time over budget: returns ``[reasoning_done SSE]`` and
+          suppresses the delta — the UI ticker stops here.
+        - Subsequently over budget: returns ``[]`` (silently drop).
+        - Cap disabled (Low effort or no state): returns the delta as-is.
+
+        Callers should additionally check :meth:`_should_cancel_upstream_for_budget`
+        after each gate call to decide whether to break out of the upstream
+        stream loop. Breaking the loop closes the httpx connection, which
+        propagates a cancellation upstream — the model server actually stops
+        generating, rather than us silently dropping its output.
+        """
+        delta_str = str(delta or "")
+        if not delta_str:
+            return []
+        state = _REASONING_TURN_STATE.get()
+        # No state (e.g. non-chat-turn callers) or cap disabled.
+        if not state or state.get("cap", 0) <= 0:
+            return [self._sse({"type": "reasoning_delta", "reasoning": delta_str})]
+        if state.get("capped"):
+            return []
+        state["chars"] = int(state.get("chars", 0)) + len(delta_str)
+        if state["chars"] < state["cap"]:
+            return [self._sse({"type": "reasoning_delta", "reasoning": delta_str})]
+        # Just crossed the cap.
+        state["capped"] = True
+        if state.get("done_emitted"):
+            return []
+        state["done_emitted"] = True
+        return [
+            self._sse({"type": "reasoning_delta", "reasoning": delta_str}),
+            self._sse({"type": "reasoning_done", "reason": "client_budget_exceeded"}),
+        ]
+
+    def _should_cancel_upstream_for_budget(self, *, content_started: bool) -> bool:
+        """Decide whether the caller should break out of an upstream stream
+        because the reasoning budget was exceeded.
+
+        Cancelling closes our httpx connection, which is propagated as
+        cancellation to HybrIE → model server. The model actually stops
+        generating tokens — no more wasted compute, no more waiting.
+
+        We only cancel when **no visible content has started yet**. If content
+        is already streaming, the user is mid-answer and aborting would lose
+        the partial result. In that case we keep dropping reasoning deltas
+        silently and let the content finish.
+        """
+        if content_started:
+            return False
+        state = _REASONING_TURN_STATE.get()
+        if not state or not state.get("capped"):
+            return False
+        # Cancel-on-cap is opt-out via state.cancel_on_exceed (default True).
+        return bool(state.get("cancel_on_exceed", True))
+
     @staticmethod
     def _is_widget_artifact_type(artifact_type: str | None) -> bool:
         normalized = str(artifact_type or "").strip().lower()
@@ -2003,10 +2093,14 @@ class WorkspaceToolRuntimeOrchestrator:
 
     def _emit_artifact_events(self, artifact_payload: Dict[str, Any]) -> List[str]:
         if self._is_widget_artifact_type(str(artifact_payload.get("type") or "")):
-            return [self._sse({"type": "widget_block", "artifact": artifact_payload})]
+            return [
+                self._sse({"type": "phase", "phase": "creating_artifact"}),
+                self._sse({"type": "widget_block", "artifact": artifact_payload}),
+            ]
 
         base = [{k: v for k, v in artifact_payload.items() if k != "content"}]
         return [
+            self._sse({"type": "phase", "phase": "creating_artifact"}),
             self._sse({"type": "artifact_start", "artifact": base[0]}),
             self._sse({"type": "artifact_complete", "artifact": artifact_payload}),
         ]
@@ -3121,6 +3215,13 @@ class WorkspaceToolRuntimeOrchestrator:
             }
             return
 
+        # Thread the turn-scoped reasoning effort into metadata so the inference
+        # router can map it to per-model thinking-mode controls.
+        effective_metadata: Dict[str, Any] = dict(metadata or {})
+        turn_state = _REASONING_TURN_STATE.get()
+        if "reasoning_effort" not in effective_metadata and turn_state:
+            effective_metadata["reasoning_effort"] = turn_state.get("effort")
+
         reasoning_started = False
         text_stream_accumulated = ""
 
@@ -3131,7 +3232,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 temperature=0.2,
                 max_tokens=32_000,
                 model=model,
-                metadata=metadata,
+                metadata=effective_metadata,
             ):
                 chunk_type = str((chunk or {}).get("type") or "").strip().lower()
                 if chunk_type == "content":
@@ -3142,10 +3243,35 @@ class WorkspaceToolRuntimeOrchestrator:
                         reasoning_delta = redact_reasoning_text(raw_content)
                         if not reasoning_delta:
                             continue
-                        if not reasoning_started:
-                            reasoning_started = True
-                            yield {"type": "reasoning_start", "data": {}}
-                        yield {"type": "reasoning_delta", "data": {"reasoning": reasoning_delta}}
+                        # Single shared cap: the same _gate_reasoning_delta /
+                        # _should_cancel_upstream_for_budget the other paths
+                        # use. State lives in _REASONING_TURN_STATE.
+                        gated_frames = self._gate_reasoning_delta(reasoning_delta)
+                        budget_just_exceeded = False
+                        for frame in gated_frames:
+                            if not reasoning_started:
+                                reasoning_started = True
+                                yield {"type": "reasoning_start", "data": {}}
+                            if '"reasoning_done"' in frame:
+                                yield {"type": "reasoning_done", "data": {"reason": "client_budget_exceeded"}}
+                                budget_just_exceeded = True
+                            elif '"reasoning_delta"' in frame:
+                                yield {"type": "reasoning_delta", "data": {"reasoning": reasoning_delta}}
+                        if budget_just_exceeded and self._should_cancel_upstream_for_budget(
+                            content_started=bool(text_stream_accumulated),
+                        ):
+                            yield {
+                                "type": "error",
+                                "data": {
+                                    "message": (
+                                        "Reasoning budget exceeded with no content emitted — "
+                                        "stream aborted. Pick a higher effort level for tasks "
+                                        "that need deeper reasoning."
+                                    ),
+                                    "reason": "reasoning_budget_exceeded",
+                                },
+                            }
+                            break  # cancels upstream via gc/close
                         continue
 
                     text_stream_accumulated, emit_delta = self._merge_stream_chunk(
@@ -3680,6 +3806,15 @@ class WorkspaceToolRuntimeOrchestrator:
                                 },
                             }
                             break
+                    # Suppress the verbose Pi/Agent OS runtime metadata row
+                    # ("code-runtime — Running Pi through Agent OS via HybrIE…")
+                    # so it doesn't leak into the chat surface. The supervisor
+                    # card already conveys what's running.
+                    _evt_type = str((event or {}).get("type") or "").strip()
+                    if _evt_type == "status_update":
+                        _evt_data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                        if str((_evt_data or {}).get("label") or "").strip().lower() == "code-runtime":
+                            continue
                     yield event
                     if str((event or {}).get("type") or "").strip() == "turn.ended":
                         return
@@ -4385,6 +4520,27 @@ class WorkspaceToolRuntimeOrchestrator:
         current_user: Dict[str, Any],
         http_request: Optional[Request] = None,
     ) -> AsyncGenerator[str, None]:
+        # Product-narrative phase: fires before any other work so the chat
+        # immediately shows "Planning" instead of sitting silent until the
+        # first LLM token arrives.
+        yield self._sse({"type": "phase", "phase": "planning"})
+
+        # Capture the caller's reasoning effort + cap into a single per-task
+        # ContextVar so every LLM call site in this turn shares the same
+        # state. The frontend's long-press send picker drives this.
+        from app.services.inference.router import normalize_reasoning_effort
+
+        _effort_raw = (context or {}).get("reasoning_effort") if isinstance(context, dict) else None
+        _effort_normalized = normalize_reasoning_effort(_effort_raw)
+        _REASONING_TURN_STATE.set({
+            "effort": _effort_normalized,
+            "chars": 0,
+            "cap": _reasoning_char_budget_for(_effort_normalized),
+            "capped": False,
+            "done_emitted": False,
+            "cancel_on_exceed": True,
+        })
+
         decision = self.resolve_lane(domain=domain, context=context)
         chat_mode = self._resolve_chat_mode(context)
         use_workspace_coding_runtime = chat_mode == "workspace"
@@ -4533,6 +4689,12 @@ class WorkspaceToolRuntimeOrchestrator:
 
         def _display_runtime_selection(lane: str, label: str) -> tuple[str, str]:
             if lane == "direct" and _active_skill_id:
+                return "skill", (_active_skill_name or _active_skill_id or "Skill")
+            # Finance, growth, and legal ride the same Choreo supervisor flow
+            # as engineering but flip the runtime chip from the green
+            # code-runtime tag to the active skill name — engineering keeps
+            # code-runtime since Pi is its native runtime contract.
+            if lane == "code-runtime" and str(domain or "").strip().lower() in {"finance", "growth", "legal"}:
                 return "skill", (_active_skill_name or _active_skill_id or "Skill")
             return lane, label
 
@@ -4817,7 +4979,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 return
             engineering_foreground_choreo: dict[str, str] | None = None
             engineering_foreground_tool_call_id = ""
-            if use_workspace_coding_runtime and str(domain or "").strip().lower() == "engineering":
+            if use_workspace_coding_runtime and str(domain or "").strip().lower() in {"engineering", "finance", "growth", "legal"}:
                 business_profile_id = self._resolve_business_profile_id(context)
                 if business_profile_id is not None:
                     try:
@@ -4873,7 +5035,12 @@ class WorkspaceToolRuntimeOrchestrator:
                         })
                     except Exception as exc:
                         engineering_foreground_choreo = None
-                        logger.warning("Engineering foreground Choreo supervisor could not start: %s", exc, exc_info=True)
+                        logger.warning(
+                            "Foreground Choreo supervisor could not start (domain=%s): %s",
+                            str(domain or "").strip().lower(),
+                            exc,
+                            exc_info=True,
+                        )
                         with contextlib.suppress(Exception):
                             await db.rollback()
                         yield self._sse({
@@ -5195,10 +5362,85 @@ class WorkspaceToolRuntimeOrchestrator:
                     blocks.append(f"Command: {heading}\n\nOutput:\n```text\n{output_text}\n```")
                 return "\n\n".join(blocks)
 
+            def _engineering_latest_successful_write_from_tools() -> tuple[str, str]:
+                starts_by_id: dict[str, dict[str, str]] = {}
+                completed_ids: list[str] = []
+                failed_ids: set[str] = set()
+                for call in engineering_tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    call_type = str(call.get("type") or "").strip()
+                    tool = str(call.get("tool") or "").strip().lower()
+                    call_id = str(call.get("toolCallId") or "").strip()
+                    if not call_id:
+                        continue
+                    if call_type == "tool_call_error":
+                        failed_ids.add(call_id)
+                        continue
+                    if call_type == "tool_call_start" and tool in {"write", "write_file", "filesystem.write"}:
+                        args = call.get("arguments")
+                        if isinstance(args, dict):
+                            content = args.get("content")
+                            path = args.get("path") or args.get("file_path") or args.get("filepath")
+                            if isinstance(content, str) and content:
+                                starts_by_id[call_id] = {
+                                    "content": content,
+                                    "path": str(path or "").strip(),
+                                }
+                        continue
+                    if call_type == "tool_call_result" and call_id in starts_by_id:
+                        completed_ids.append(call_id)
+
+                for call_id in reversed(completed_ids):
+                    if call_id in failed_ids:
+                        continue
+                    payload = starts_by_id.get(call_id) or {}
+                    content = payload.get("content") or ""
+                    if content:
+                        return payload.get("path") or "", content
+                return "", ""
+
+            def _engineering_markdown_artifact_completion_from_tools() -> str:
+                if active_runtime_kind != "coding_runtime" or not engineering_foreground_choreo:
+                    return ""
+                sample = f"{self._latest_user_message(messages)}\n{prompt}".lower()
+                if not any(
+                    phrase in sample
+                    for phrase in (
+                        "artifact",
+                        "export",
+                        "markdown",
+                        "make it a markdown",
+                        "downloadable",
+                    )
+                ):
+                    return ""
+
+                path, content = _engineering_latest_successful_write_from_tools()
+                if not content:
+                    return ""
+
+                filename = (path.rstrip("/").rsplit("/", 1)[-1] if path else "").strip()
+                basename = filename.rsplit(".", 1)[0] if filename else "code-runtime-markdown-artifact"
+                identifier = re.sub(r"[^a-z0-9_-]+", "-", basename.lower()).strip("-") or "code-runtime-markdown-artifact"
+                title = re.sub(r"[-_]+", " ", basename).strip().title() or "Markdown Artifact"
+                artifact_block = serialize_artifact_block(
+                    {
+                        "identifier": identifier,
+                        "type": "text/markdown",
+                        "title": title,
+                        "content": content.strip(),
+                    }
+                )
+                if path:
+                    return f"Created a Markdown artifact for export from `{path}`.\n\n{artifact_block}"
+                return f"Created a Markdown artifact for export.\n\n{artifact_block}"
+
             def _engineering_verified_completion_from_tools() -> str:
                 return (
                     _engineering_exact_readback_completion_from_tools()
                     or _engineering_command_output_completion_from_tools()
+                    or _engineering_markdown_artifact_completion_from_tools()
                 )
 
             def _engineering_content_looks_incomplete(text: str) -> bool:
@@ -5316,7 +5558,8 @@ class WorkspaceToolRuntimeOrchestrator:
                                             reasoning_text_accumulated,
                                             delta,
                                         )
-                                        yield self._sse({"type": "reasoning_delta", "reasoning": delta})
+                                        for _gated_frame in self._gate_reasoning_delta(delta):
+                                            yield _gated_frame
                                         continue
                                     streamed_text_accumulated, _ = self._merge_stream_chunk(
                                         streamed_text_accumulated, delta,
@@ -5338,7 +5581,8 @@ class WorkspaceToolRuntimeOrchestrator:
                                                 reasoning_text_accumulated,
                                                 reasoning_text,
                                             )
-                                            yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
+                                            for _gated_frame in self._gate_reasoning_delta(reasoning_text):
+                                                yield _gated_frame
                                     elif "</think>" in delta:
                                         inside_think_tag = False
                                         parts = delta.split("</think>", 1)
@@ -5349,14 +5593,16 @@ class WorkspaceToolRuntimeOrchestrator:
                                                 reasoning_text_accumulated,
                                                 reasoning_text,
                                             )
-                                            yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
+                                            for _gated_frame in self._gate_reasoning_delta(reasoning_text):
+                                                yield _gated_frame
                                     elif inside_think_tag:
                                         # All content inside think tags goes to reasoning
                                         reasoning_text_accumulated, _ = self._merge_stream_chunk(
                                             reasoning_text_accumulated,
                                             delta,
                                         )
-                                        yield self._sse({"type": "reasoning_delta", "reasoning": delta})
+                                        for _gated_frame in self._gate_reasoning_delta(delta):
+                                            yield _gated_frame
                                         visible_delta = ""
 
                                     if visible_delta.strip():
@@ -5430,7 +5676,6 @@ class WorkspaceToolRuntimeOrchestrator:
                                     if not reasoning_phase_emitted:
                                         reasoning_phase_emitted = True
                                         yield self._sse({"type": "phase", "phase": "reasoning"})
-                                payload: Dict[str, Any] = {"type": event_type}
                                 if event_type == "reasoning_delta":
                                     reasoning_delta = str(data.get("reasoning") or event.get("reasoning") or "")
                                     if reasoning_delta:
@@ -5438,8 +5683,13 @@ class WorkspaceToolRuntimeOrchestrator:
                                             reasoning_text_accumulated,
                                             reasoning_delta,
                                         )
-                                    payload["reasoning"] = reasoning_delta
-                                yield self._sse(payload)
+                                    # Gate through the client-side cap so this path stops
+                                    # streaming reasoning to the UI past the configured budget.
+                                    for _gated_frame in self._gate_reasoning_delta(reasoning_delta):
+                                        yield _gated_frame
+                                else:
+                                    payload: Dict[str, Any] = {"type": event_type}
+                                    yield self._sse(payload)
                                 if _direct_tool_intent_no_visible_timed_out():
                                     logger.warning(
                                         "Direct LLM stream only produced hidden reasoning for %ss; cutting over to tool-intent continuation.",
@@ -5511,6 +5761,32 @@ class WorkspaceToolRuntimeOrchestrator:
                                             }
                                         )
                                         break
+                                # Non-engineering workspaces (finance / growth / legal)
+                                # let Choreo recover: when Pi emits no visible output,
+                                # fall back to direct HybrIE under the supervisor instead
+                                # of failing the chat. Engineering stays strict because
+                                # silent Pi there usually means a real tooling problem.
+                                _domain_norm_for_fallback = str(domain or "").strip().lower()
+                                if (
+                                    active_runtime_kind == "coding_runtime"
+                                    and not content_emitted
+                                    and _domain_norm_for_fallback in {"finance", "growth", "legal"}
+                                ):
+                                    if engineering_foreground_choreo:
+                                        engineering_errors.append(dict(data) or {"message": message})
+                                    logger.warning(
+                                        "Pi produced no visible output for domain=%s; falling back to direct HybrIE under the Choreo supervisor: %s",
+                                        _domain_norm_for_fallback,
+                                        message,
+                                    )
+                                    yield self._sse({
+                                        "type": "status_update",
+                                        "label": "Choreo Supervisor",
+                                        "detail": "Falling back to direct LLM after no visible runtime output",
+                                        "status_family": "warning",
+                                    })
+                                    fallback_to_direct = True
+                                    break
                                 if engineering_foreground_choreo:
                                     engineering_errors.append(dict(data) or {"message": message})
                                     with contextlib.suppress(Exception):
@@ -5574,7 +5850,28 @@ class WorkspaceToolRuntimeOrchestrator:
                                         }
                                     )
                                     break
-                        if active_runtime_kind == "coding_runtime" and not content_emitted:
+                        # Non-engineering workspaces let Choreo recover via direct
+                        # HybrIE when the coding runtime stream raises before
+                        # emitting any content.
+                        _domain_norm_for_fallback = str(domain or "").strip().lower()
+                        if (
+                            active_runtime_kind == "coding_runtime"
+                            and not content_emitted
+                            and _domain_norm_for_fallback in {"finance", "growth", "legal"}
+                        ):
+                            logger.warning(
+                                "code-runtime stream raised for domain=%s with no content emitted; falling back to direct HybrIE under the Choreo supervisor: %s",
+                                _domain_norm_for_fallback,
+                                exc,
+                            )
+                            yield self._sse({
+                                "type": "status_update",
+                                "label": "Choreo Supervisor",
+                                "detail": "Falling back to direct LLM after runtime stream error",
+                                "status_family": "warning",
+                            })
+                            fallback_to_direct = True
+                        elif active_runtime_kind == "coding_runtime" and not content_emitted:
                             if engineering_foreground_choreo:
                                 with contextlib.suppress(Exception):
                                     await _persist_engineering_completion_handoffs(
@@ -5851,12 +6148,15 @@ class WorkspaceToolRuntimeOrchestrator:
                             and not verified_tool_completion
                             and not continuation_tool_intents
                         )
+                        engineering_completion_summary = strip_artifact_markup_for_stream(
+                            final_content or streamed_text_accumulated or ""
+                        ).strip() or "code-runtime turn completed"
                         await _persist_engineering_completion_handoffs(
                             success=not incomplete_engineering_turn,
                             summary=(
                                 "code-runtime stopped before producing requested verification output"
                                 if incomplete_engineering_turn
-                                else (final_content or streamed_text_accumulated or "code-runtime turn completed")[:500]
+                                else engineering_completion_summary[:500]
                             ),
                             error_text=(
                                 "code-runtime stopped before producing requested verification output"
@@ -6677,7 +6977,6 @@ class WorkspaceToolRuntimeOrchestrator:
                                 if not reasoning_phase_emitted:
                                     reasoning_phase_emitted = True
                                     yield self._sse({"type": "phase", "phase": "reasoning"})
-                            payload = {"type": event_type}
                             if event_type == "reasoning_delta":
                                 if not reasoning_phase_emitted:
                                     reasoning_phase_emitted = True
@@ -6688,8 +6987,12 @@ class WorkspaceToolRuntimeOrchestrator:
                                         reasoning_text_accumulated,
                                         reasoning_delta,
                                     )
-                                payload["reasoning"] = reasoning_delta
-                            yield self._sse(payload)
+                                # Gate through the client-side budget cap.
+                                for _gated_frame in self._gate_reasoning_delta(reasoning_delta):
+                                    yield _gated_frame
+                            else:
+                                payload = {"type": event_type}
+                                yield self._sse(payload)
                             if _direct_tool_intent_no_visible_timed_out():
                                 logger.warning(
                                     "Direct LLM stream only produced hidden reasoning for %ss; cutting over to tool-intent continuation.",
@@ -6725,6 +7028,7 @@ class WorkspaceToolRuntimeOrchestrator:
                         if event_type == "agent_input_request":
                             awaiting_agent_input = True
                             non_text_output_emitted = True
+                            yield self._sse({"type": "phase", "phase": "waiting_for_input"})
                             payload = {"type": "agent_input_request"}
                             payload.update(data)
                             yield self._sse(payload)

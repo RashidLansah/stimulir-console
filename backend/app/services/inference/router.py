@@ -301,6 +301,7 @@ class InferenceRequest:
         cost_mode: Optional[str] = None,
         latency_mode: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> None:
         self.messages = messages
         self.model_hint = model_hint
@@ -315,7 +316,13 @@ class InferenceRequest:
         self.required_capabilities = required_capabilities or []
         self.cost_mode = cost_mode
         self.latency_mode = latency_mode
-        self.metadata = metadata or {}
+        self.metadata = dict(metadata or {})
+        # Normalize once and pin into metadata — the single channel readers
+        # downstream use (``_apply_model_specific_overrides`` and HybrIE).
+        # The explicit kwarg wins over a stale metadata value.
+        effort_source = reasoning_effort if reasoning_effort is not None else self.metadata.get("reasoning_effort")
+        self.reasoning_effort = normalize_reasoning_effort(effort_source)
+        self.metadata["reasoning_effort"] = self.reasoning_effort
 
 
 class InferenceResponse:
@@ -408,7 +415,7 @@ def _extract_model_provider_hint(model_hint: Optional[str]) -> Optional[str]:
     if "/" in model_hint:
         head, _ = model_hint.split("/", 1)
         # Only treat the prefix as a provider if it's a known provider alias.
-        # Many model ids also contain "/" (e.g. "MiniMaxAI/MiniMax-M2.5"),
+        # Many model ids also contain "/" (e.g. "zai-org/GLM-5.1"),
         # which must NOT be interpreted as "provider/model".
         normalized = _normalize_provider_hint(head.strip())
         if normalized in {"hybrie"}:
@@ -435,6 +442,109 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if not messages:
         return []
     return list(messages)
+
+
+# Canonical reasoning-effort levels exposed to clients. Matches OpenAI's GPT-5
+# scale and Cursor's Low/Medium/High/Extra-high UI.
+#
+# Each level maps to a concrete **token budget** for the reasoning phase, which
+# is what frontier labs actually use under the hood (Anthropic exposes this as
+# `thinking.budget_tokens`; OpenAI hides it behind the named effort levels;
+# vLLM exposes it as `thinking_token_budget` for open models like GLM-5.1 and
+# DeepSeek-V4). Without a budget cap, "Medium" and "Extra high" would behave
+# identically on open models since `enable_thinking: True` is binary.
+REASONING_EFFORT_MINIMAL = "minimal"
+REASONING_EFFORT_LOW = "low"
+REASONING_EFFORT_HIGH = "high"
+REASONING_EFFORT_XHIGH = "xhigh"
+REASONING_EFFORT_LEVELS = (
+    REASONING_EFFORT_MINIMAL,
+    REASONING_EFFORT_LOW,
+    REASONING_EFFORT_HIGH,
+    REASONING_EFFORT_XHIGH,
+)
+REASONING_EFFORT_DEFAULT = REASONING_EFFORT_MINIMAL
+
+# Reasoning-budget token caps for open-model providers (vLLM's
+# `thinking_token_budget` field). Chosen to give visibly different
+# latency/quality trade-offs:
+# - low:   ~1k tokens  → 1-3s thinking overhead, light planning
+# - high:  ~8k tokens  → 5-15s thinking, deep planning
+# - xhigh: ~32k tokens → 20-60s thinking, maximum budget
+# minimal has no entry — thinking is disabled entirely.
+REASONING_BUDGET_TOKENS: Dict[str, int] = {
+    REASONING_EFFORT_LOW: 1024,
+    REASONING_EFFORT_HIGH: 8192,
+    REASONING_EFFORT_XHIGH: 32768,
+}
+
+
+def normalize_reasoning_effort(value: Any, *, default: str = REASONING_EFFORT_DEFAULT) -> str:
+    """Coerce an arbitrary effort label to the canonical 4-level scale."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return default
+    # Cursor-style UI labels we accept from the frontend.
+    aliases = {
+        "off": REASONING_EFFORT_MINIMAL,
+        "low": REASONING_EFFORT_LOW,
+        "medium": REASONING_EFFORT_LOW,
+        "high": REASONING_EFFORT_HIGH,
+        "extra": REASONING_EFFORT_XHIGH,
+        "max": REASONING_EFFORT_XHIGH,
+    }
+    if raw in aliases:
+        return aliases[raw]
+    if raw in REASONING_EFFORT_LEVELS:
+        return raw
+    return default
+
+
+def _apply_model_specific_overrides(*, payload: Dict[str, Any], model: str) -> None:
+    """Stamp reasoning effort into the HybrIE ``metadata.hybrie.*`` namespace.
+
+    Reads ``reasoning_effort`` from ``payload["metadata"]["reasoning_effort"]``
+    (the single channel — set by the orchestrator before this is called) and
+    maps to HybrIE's vocabulary:
+
+    - ``metadata.hybrie.thinking_mode``: ``"off"`` for minimal, ``"on"`` otherwise.
+    - ``metadata.hybrie.max_thinking_tokens``: numeric budget when thinking is on.
+
+    HybrIE v0.1.50+ translates these into ``chat_template_kwargs.enable_thinking``
+    + ``thinking_token_budget`` for vLLM-compat cloud calls, and
+    ``SamplingParams.thinking`` + ``max_thinking_tokens`` for the local lane.
+
+    Top-level ``reasoning_effort``/``chat_template_kwargs``/``thinking_token_budget``
+    are NOT in HybrIE's allow-list (``OpenAiChatRequest`` in
+    ``hybrie-server/src/api/requests.rs``) — they get silently dropped.
+
+    DeepSeek-V4 still gets ``temperature=1.0``/``top_p=1.0`` per its docs since
+    sampling params ARE in the allow-list.
+    """
+    if not isinstance(payload, dict):
+        return
+
+    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else None
+    raw_effort = metadata.get("reasoning_effort") if metadata else None
+    effort = normalize_reasoning_effort(raw_effort)
+    budget = REASONING_BUDGET_TOKENS.get(effort)
+    model_id = str(model or "").lower()
+
+    if metadata is None:
+        metadata = {}
+        payload["metadata"] = metadata
+    hybrie_meta = metadata.get("hybrie") if isinstance(metadata.get("hybrie"), dict) else None
+    if hybrie_meta is None:
+        hybrie_meta = {}
+        metadata["hybrie"] = hybrie_meta
+    hybrie_meta["reasoning_effort"] = effort
+    hybrie_meta["thinking_mode"] = "off" if effort == REASONING_EFFORT_MINIMAL else "on"
+    if budget is not None and effort != REASONING_EFFORT_MINIMAL:
+        hybrie_meta["max_thinking_tokens"] = budget
+
+    if "deepseek-v4" in model_id:
+        payload["temperature"] = 1.0
+        payload["top_p"] = 1.0
 
 
 class _OpenAICompatMixin:
@@ -531,6 +641,9 @@ class _OpenAICompatMixin:
         if response_format == "json":
             payload["response_format"] = {"type": "json_object"}
 
+        # ── Model-specific overrides ────────────────────────────────────
+        _apply_model_specific_overrides(payload=payload, model=model)
+
         timeout = float(timeout_seconds)
         last_error: Optional[str] = None
         execution_mode_error: Optional[str] = None
@@ -599,6 +712,9 @@ class _OpenAICompatMixin:
             payload["max_tokens"] = max_tokens
         if tools:
             payload["tools"] = tools
+
+        # ── Model-specific overrides (DeepSeek-V4 sampling + disable thinking)
+        _apply_model_specific_overrides(payload=payload, model=model)
 
         last_error: Optional[str] = None
         execution_mode_error: Optional[str] = None

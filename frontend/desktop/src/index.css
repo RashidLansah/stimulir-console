@@ -219,6 +219,31 @@
   word-break: break-word;
 }
 
+.context-studio .chat-prose table {
+  width: max-content;
+  min-width: 100%;
+  table-layout: auto;
+  border-collapse: collapse;
+}
+
+.context-studio .chat-prose th,
+.context-studio .chat-prose td {
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.context-studio .chat-prose pre,
+.context-studio .chat-prose pre code {
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.context-studio .chat-prose pre {
+  overflow-x: auto;
+}
+
 @layer utilities {
   /* Hide scrollbar for Chrome, Safari and Opera */
   .scrollbar-hide::-webkit-scrollbar {

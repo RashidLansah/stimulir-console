@@ -362,7 +362,7 @@ async def test_publish_plan_returns_201_when_event_emission_fails(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_list_plans_active_only_overfetches_and_parses_json_string_state(monkeypatch):
+async def test_list_plans_active_only_uses_database_active_filter(monkeypatch):
     monkeypatch.setattr(
         choreo_orchestrate_api,
         "_assert_user_in_profile",
@@ -370,16 +370,6 @@ async def test_list_plans_active_only_overfetches_and_parses_json_string_state(m
     )
 
     now = datetime.now(timezone.utc)
-    terminal_row = MagicMock()
-    terminal_row.id = uuid4()
-    terminal_row.session_id = "finance:terminal"
-    terminal_row.root_slug = "terminal"
-    terminal_row.summary = "newer terminal plan"
-    terminal_row.state_json = {"build": "error", "verify": "blocked"}
-    terminal_row.andon = False
-    terminal_row.created_at = now
-    terminal_row.updated_at = now
-
     active_row = MagicMock()
     active_row.id = uuid4()
     active_row.session_id = "finance:active"
@@ -390,12 +380,15 @@ async def test_list_plans_active_only_overfetches_and_parses_json_string_state(m
     active_row.created_at = now
     active_row.updated_at = now
 
+    count_result = MagicMock()
+    count_result.scalar_one = MagicMock(return_value=1)
+
     scalars = MagicMock()
-    scalars.all = MagicMock(return_value=[terminal_row, active_row])
+    scalars.all = MagicMock(return_value=[active_row])
     result = MagicMock()
     result.scalars = MagicMock(return_value=scalars)
     fake_db = AsyncMock()
-    fake_db.execute = AsyncMock(return_value=result)
+    fake_db.execute = AsyncMock(side_effect=[count_result, result])
 
     out = await choreo_orchestrate_api.list_plans_endpoint(
         business_profile_id=UUID(_FIXED_BP_ID),
@@ -405,6 +398,7 @@ async def test_list_plans_active_only_overfetches_and_parses_json_string_state(m
         current_user={"id": _FIXED_USER_ID},
     )
 
+    assert fake_db.execute.await_count == 2
     assert out.active_count == 1
     assert [item.plan_id for item in out.plans] == [str(active_row.id)]
     assert out.plans[0].is_active is True
@@ -438,13 +432,7 @@ async def test_list_plans_returns_pagination_metadata(monkeypatch):
     count_result.scalar_one = MagicMock(return_value=3)
 
     active_result = MagicMock()
-    active_result.all = MagicMock(
-        return_value=[
-            ({"build": "success"}, False),
-            ({"build": "running"}, False),
-            ({"build": "pending"}, True),
-        ]
-    )
+    active_result.scalar_one = MagicMock(return_value=1)
 
     scalars = MagicMock()
     scalars.all = MagicMock(return_value=[page_row])

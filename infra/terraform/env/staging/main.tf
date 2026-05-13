@@ -417,7 +417,7 @@ locals {
       }
     }
     "stimulir-hybrie" = {
-      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.26"
+      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.51"
       cpu           = 1024
       memory        = 2048
       port          = 8080

@@ -788,8 +788,13 @@ function ChoreoOrchestratePlanBody({
     const s = statuses[t.name];
     return s && s !== 'pending' && s !== 'running';
   }).length;
+  // TaskRunStatus.ERROR is the real hard failure; 'failure'/'failed' remain as
+  // defensive strings for any legacy emitter. BLOCKED is intentionally NOT an
+  // error — it's a legitimate terminal state (verifier-blocked, awaiting input,
+  // dependency-not-ready) and treating it as error caused the whole card to
+  // flip to red 'failed' on otherwise successful runs.
   const isErrorStatus = (status: string | null | undefined) =>
-    status === 'error' || status === 'failure' || status === 'failed' || status === 'blocked';
+    status === 'error' || status === 'failure' || status === 'failed';
   const errorCount = tasks.filter((t) => isErrorStatus(statuses[t.name])).length;
   const progressPct = total > 0 ? Math.round((terminalCount / total) * 100) : 0;
   const effectiveCardStatus: RuntimeExtAppCard['status'] =

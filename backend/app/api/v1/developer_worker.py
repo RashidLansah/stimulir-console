@@ -631,7 +631,7 @@ async def dispatch_task(
             created_by=UUID(user_id),
         ) as trace:
             trace.set_model(
-                getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5"),
+                getattr(settings, "CODE_RUNTIME_DEFAULT_MODEL", "hybrie-token-factory/zai-org/GLM-5.1"),
                 "agent-os/pi",
             )
             trace.set_title(f"EngineeringOps: {str(task.summary or '')[:72]}")

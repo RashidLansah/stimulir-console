@@ -390,6 +390,7 @@ def _frontend_tool_calls(message: AgentMessage) -> List[Dict[str, Any]]:
 
 
 _PROVIDER_TOOL_CALL_MARKUP_PATTERNS = [
+    # ---- MiniMax / generic tool_call leakage (legacy + fallback models) ----
     re.compile(r"&lt;minimax:tool_call\b[\s\S]*?&lt;/minimax:tool_call&gt;", re.IGNORECASE),
     re.compile(r"&lt;tool_call\b[\s\S]*?&lt;/tool_call&gt;", re.IGNORECASE),
     re.compile(r"(?:\s*&lt;invoke\b[\s\S]*?&lt;/invoke&gt;\s*)+", re.IGNORECASE),
@@ -404,6 +405,19 @@ _PROVIDER_TOOL_CALL_MARKUP_PATTERNS = [
     re.compile(r"</?invoke[^>]*>", re.IGNORECASE),
     re.compile(r"</?parameter[^>]*>", re.IGNORECASE),
     re.compile(r"\bminimax:tool_call\b", re.IGNORECASE),
+    # ---- DeepSeek-V4 DSML tool-call leakage ----
+    # V4 uses `|DSML|` as the special token wrapping XML-style tool calls. Strip
+    # any DSML envelopes plus the V4 tool/parameter tags that may leak when the
+    # provider fails to fully unwrap them into structured toolCalls.
+    re.compile(r"\|DSML\|[\s\S]*?\|/DSML\|", re.IGNORECASE),
+    re.compile(r"&lt;\|DSML\|&gt;[\s\S]*?&lt;\|/DSML\|&gt;", re.IGNORECASE),
+    re.compile(r"<\|DSML\|>[\s\S]*?<\|/DSML\|>", re.IGNORECASE),
+    re.compile(r"<dsml:tool_call\b[^>]*>[\s\S]*?</dsml:tool_call>", re.IGNORECASE),
+    re.compile(r"&lt;dsml:tool_call\b[\s\S]*?&lt;/dsml:tool_call&gt;", re.IGNORECASE),
+    re.compile(r"</?dsml:tool_call[^>]*>", re.IGNORECASE),
+    re.compile(r"</?dsml:[a-z_-]+[^>]*>", re.IGNORECASE),
+    re.compile(r"\bdsml:tool_call\b", re.IGNORECASE),
+    re.compile(r"\|/?DSML\|", re.IGNORECASE),
 ]
 
 

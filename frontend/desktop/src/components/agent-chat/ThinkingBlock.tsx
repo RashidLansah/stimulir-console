@@ -1,7 +1,7 @@
 /**
  * ThinkingBlock Component
  *
- * Collapsible block for displaying LLM thinking and browser execution steps.
+ * Status block for reasoning activity and browser execution steps.
  */
 
 import React, { useState } from 'react';
@@ -66,43 +66,49 @@ export function ThinkingBlock({
 }: ThinkingBlockProps) {
   const [isExpanded, setIsExpanded] = useState(false);
 
-  const hasContent = Boolean(thinking && thinking.trim().length > 0) || Boolean(steps && steps.length > 0);
+  const hasReasoning = Boolean(thinking && thinking.trim().length > 0);
+  const stepCount = steps?.length || 0;
+  const hasSteps = stepCount > 0;
+  const hasTrace = Boolean(traceId);
+  const hasContent = hasReasoning || hasSteps || hasTrace;
   const hasLatency = typeof thinkingDurationMs === 'number' || (isExecuting && typeof liveDurationSeconds === 'number');
   if (!hasContent && !hasLatency && !isExecuting) return null;
 
-  const stepCount = steps?.length || 0;
-  const hasSteps = stepCount > 0;
-  const hasReasoning = Boolean(thinking && thinking.trim().length > 0);
   const successCount = steps?.filter((s) => s.success).length || 0;
   const hasErrors = steps?.some((s) => !s.success);
-  const compactReasoningLabel =
-    isExecuting &&
-    hasReasoning &&
-    thinking &&
-    thinking.trim().length <= 64 &&
-    !thinking.includes('\n')
-      ? thinking.trim()
-      : null;
   const collapsedLabel = hasSteps && !hasReasoning
     ? (isExecuting ? 'Navigating...' : 'Navigated')
-    : (compactReasoningLabel || (isExecuting ? 'Reasoning...' : 'Reasoning'));
-  const showExpandedBody = hasReasoning || hasSteps;
+    : (isExecuting ? 'Reasoning...' : 'Reasoning');
+  const showReasoningStatus = hasReasoning || hasLatency || isExecuting;
+  const showExpandedBody = showReasoningStatus || hasSteps || hasTrace;
 
   return (
     <div className="my-2">
       {/* Collapsed Header */}
       <button
-        onClick={() => setIsExpanded(!isExpanded)}
+        type="button"
+        onClick={() => {
+          if (showExpandedBody) {
+            setIsExpanded(!isExpanded);
+          }
+        }}
+        aria-expanded={showExpandedBody ? isExpanded : undefined}
         className={cn(
           "w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-left transition-all",
-          "bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:bg-[hsl(var(--chat-accent,27_55%_63%))]/10",
+          "bg-[hsl(var(--chat-accent-soft,27_40%_94%))]",
+          showExpandedBody && "hover:bg-[hsl(var(--chat-accent,27_55%_63%))]/10",
+          "focus:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--chat-accent,27_55%_63%))]/50 focus-visible:ring-offset-1",
           "text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]"
         )}
       >
-        {isExpanded ? (
-          <ChevronDown className="w-4 h-4 flex-shrink-0" />
+        {showExpandedBody ? (
+          isExpanded ? (
+            <ChevronDown className="w-4 h-4 flex-shrink-0" />
+          ) : (
+            <ChevronRight className="w-4 h-4 flex-shrink-0" />
+          )
         ) : (
-          <ChevronRight className="w-4 h-4 flex-shrink-0" />
+          <span className="w-4 h-4 flex-shrink-0" aria-hidden="true" />
         )}
 
         <Sparkles
@@ -150,15 +156,10 @@ export function ThinkingBlock({
       {/* Expanded Content */}
       {isExpanded && showExpandedBody && (
         <div className="mt-2 pl-4 border-l-2 border-[hsl(var(--chat-accent,27_55%_63%))]/20 space-y-3">
-          {/* Reasoning Section */}
-          {thinking && (
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-                Reasoning
-              </div>
-              <div className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/50 rounded-xl p-3 whitespace-pre-wrap">
-                {thinking}
-              </div>
+          {showReasoningStatus && (
+            <div className="rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/50 p-3 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">
+              {isExecuting ? 'Reasoning stream is active.' : 'Reasoning stream captured.'}
+              {' '}Details are hidden by design.
             </div>
           )}
 

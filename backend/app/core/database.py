@@ -50,7 +50,7 @@ if not is_sqlite:
         database_ssl_mode = "require"
 
 engine_kwargs = {
-    "echo": settings.ENVIRONMENT == "development",
+    "echo": settings.DB_ECHO_SQL,
     "future": True,
     "max_identifier_length": 63 if not is_sqlite else 255,
 }

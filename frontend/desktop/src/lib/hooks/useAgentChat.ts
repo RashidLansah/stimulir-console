@@ -21,11 +21,18 @@ import type {
   UseAgentChatReturn,
   MessageStatus,
   ActionProposal,
+  ChatStreamEvent,
   ToolCall,
 } from '../types/agent-chat';
 import { parseSessionSummaryResponse } from '../agent-chat/session-summary';
 import { stripArtifactMarkupFromText } from '../artifacts/parser';
 import { hydrateMessageTranscript } from '../agent-chat/transcript-parts';
+
+// Canonical 4-level reasoning-effort scale shared with the backend
+// (`backend/app/services/inference/router.py:REASONING_EFFORT_LEVELS`).
+// 'minimal' (default) disables thinking; 'low'/'high'/'xhigh' enable thinking
+// with increasing budget where the model supports it.
+export type ReasoningEffort = 'minimal' | 'low' | 'high' | 'xhigh';
 import { GRID_ARTIFACT_MIME } from '../types/grid-artifacts';
 import { emitLocalChatHistoryChanged } from '../agent-chat/history';
 
@@ -210,7 +217,10 @@ export function parseStoredArray<T>(stored: string | null): T[] {
 function hasVisibleReasoningPart(parts?: ChatMessage['contentParts']): boolean {
   return Boolean(
     (parts || []).some(
-      (part) => part.type === 'reasoning' && String(part.text || '').trim().length > 0
+      (part) =>
+        // Synthetic analysis rows are phase/tool placeholders until real provider reasoning arrives.
+        part.type === 'reasoning' &&
+        (String(part.text || '').trim().length > 0 || Boolean(part.streaming))
     )
   );
 }
@@ -260,21 +270,112 @@ function appendAnalysisLine(
 function describeAnalysisPhase(phase: string): string {
   const normalized = String(phase || '').trim().toLowerCase();
   switch (normalized) {
+    case 'planning':
+      return 'Planning the response';
     case 'preparing_runtime':
-      return 'Preparing the code runtime and workspace context';
+    case 'using_code_runtime':
+      return 'Using the code runtime';
     case 'analyzing':
       return 'Understanding the request and gathering relevant context';
     case 'tooling':
-      return 'Exploring the codebase and collecting evidence';
+      return 'Using tools';
     case 'writing':
-      return 'Synthesizing the findings into a response';
+      return 'Writing the response';
+    case 'creating_artifact':
     case 'validating_artifact':
-      return 'Validating the generated artifact';
+      return 'Creating the artifact';
+    case 'waiting_for_input':
+      return 'Waiting for your input';
     case 'finalizing':
       return 'Finalizing the response';
     default:
       return '';
   }
+}
+
+function formatStreamPhase(value: string): string {
+  if (!value) return '';
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'planning') return 'Planning';
+  if (normalized === 'preparing_runtime') return 'Using code-runtime';
+  if (normalized === 'using_code_runtime') return 'Using code-runtime';
+  if (normalized === 'analyzing') return 'Planning';
+  if (normalized === 'reasoning') return 'Reasoning';
+  if (normalized === 'tooling') return 'Using code-runtime';
+  if (normalized === 'writing') return 'Writing response';
+  if (normalized === 'creating_artifact') return 'Creating artifact';
+  if (normalized === 'validating_artifact') return 'Creating artifact';
+  if (normalized === 'waiting_for_input') return 'Waiting for input';
+  if (normalized === 'finalizing') return 'Finalizing';
+  return normalized
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+const STREAM_EVENT_HISTORY_LIMIT = 24;
+
+function isTerminalStreamEventStatus(status: ChatStreamEvent['status']): boolean {
+  return status === 'complete' || status === 'error' || status === 'blocked';
+}
+
+function upsertChatStreamEvent(
+  events: ChatStreamEvent[] | undefined,
+  patch: ChatStreamEvent,
+  options: { completeOtherKind?: ChatStreamEvent['kind']; nowIso?: string } = {},
+): ChatStreamEvent[] {
+  const nowIso = options.nowIso || new Date().toISOString();
+  const current = [...(events || [])];
+  const eventIndex = current.findIndex((event) => event.id === patch.id);
+  const existing = eventIndex >= 0 ? current[eventIndex] : null;
+  const nextEvent: ChatStreamEvent = {
+    ...existing,
+    ...patch,
+    startedAt: existing?.startedAt || patch.startedAt || nowIso,
+    updatedAt: nowIso,
+  };
+
+  const next = current.map((event) => {
+    if (
+      options.completeOtherKind &&
+      event.kind === options.completeOtherKind &&
+      event.id !== patch.id &&
+      !isTerminalStreamEventStatus(event.status)
+    ) {
+      return {
+        ...event,
+        status: 'complete' as const,
+        completedAt: event.completedAt || nowIso,
+        updatedAt: nowIso,
+      };
+    }
+    return event;
+  });
+
+  if (eventIndex >= 0) {
+    next[eventIndex] = nextEvent;
+  } else {
+    next.push(nextEvent);
+  }
+
+  return next.slice(-STREAM_EVENT_HISTORY_LIMIT);
+}
+
+function completeChatStreamEvent(
+  events: ChatStreamEvent[] | undefined,
+  id: string,
+  status: ChatStreamEvent['status'] = 'complete',
+  nowIso = new Date().toISOString(),
+): ChatStreamEvent[] {
+  return [...(events || [])].map((event) =>
+    event.id === id
+      ? {
+          ...event,
+          status,
+          completedAt: event.completedAt || nowIso,
+          updatedAt: nowIso,
+        }
+      : event
+  );
 }
 
 /**
@@ -319,19 +420,32 @@ export function mergeLocalRichParts(
       : null;
     const backendArtifacts = Array.isArray(backendMetadata?.artifacts) ? backendMetadata.artifacts : null;
     const localArtifacts = Array.isArray(localMetadata?.artifacts) ? localMetadata.artifacts : null;
-    const mergedMetadata =
-      !backendArtifacts?.length && localArtifacts?.length
-        ? {
-            ...(backendMetadata || {}),
-            artifacts: localArtifacts,
-          }
-        : backendMsg.metadata;
+    let mergedMetadata = backendMsg.metadata;
+    if (backendMetadata || localMetadata) {
+      const nextMetadata = { ...(backendMetadata || {}) };
+      let metadataChanged = false;
+      if (!backendArtifacts?.length && localArtifacts?.length) {
+        nextMetadata.artifacts = localArtifacts;
+        metadataChanged = true;
+      }
+      for (const key of ['durableRunId', 'durableRunStatus', 'queuePosition']) {
+        if (nextMetadata[key] === undefined && localMetadata?.[key] !== undefined) {
+          nextMetadata[key] = localMetadata[key];
+          metadataChanged = true;
+        }
+      }
+      mergedMetadata = metadataChanged ? nextMetadata : backendMsg.metadata;
+    }
 
     // --- Carry over widget contentParts missing from the backend ---
     const backendParts = backendMsg.contentParts || [];
     const localParts = localMsg.contentParts || [];
     const localWidgets = localParts.filter((p) => p.type === 'widget');
     const backendHasWidgets = backendParts.some((p) => p.type === 'widget');
+    const mergedStreamEvents =
+      Array.isArray(backendMsg.streamEvents) && backendMsg.streamEvents.length > 0
+        ? backendMsg.streamEvents
+        : localMsg.streamEvents;
 
     let mergedParts = backendParts;
     if (localWidgets.length > 0 && !backendHasWidgets) {
@@ -390,7 +504,8 @@ export function mergeLocalRichParts(
       mergedParts !== backendParts ||
       mergedToolCalls !== backendToolCalls ||
       mergedContent !== backendContent ||
-      mergedMetadata !== backendMsg.metadata;
+      mergedMetadata !== backendMsg.metadata ||
+      mergedStreamEvents !== backendMsg.streamEvents;
     if (!needsMerge) return backendMsg;
 
     return {
@@ -399,6 +514,7 @@ export function mergeLocalRichParts(
       metadata: mergedMetadata,
       contentParts: mergedParts,
       toolCalls: mergedToolCalls,
+      streamEvents: mergedStreamEvents,
     };
   });
 }
@@ -432,6 +548,30 @@ function asRecord(value: unknown): Record<string, any> | null {
     : null;
 }
 
+function getStreamContentKind(event: Record<string, any>, eventData: Record<string, any> = {}): string {
+  const explicitKind = String(
+    event.content_kind ||
+    event.content_type ||
+    eventData.content_kind ||
+    eventData.content_type ||
+    ''
+  ).trim().toLowerCase();
+  if (explicitKind === 'analysis') return 'reasoning';
+  if (explicitKind) return explicitKind;
+
+  if (typeof event.reasoning === 'string' || typeof eventData.reasoning === 'string') {
+    return 'reasoning';
+  }
+
+  const nestedType = String(eventData.type || '').trim().toLowerCase();
+  if (nestedType === 'reasoning' || nestedType === 'analysis') return 'reasoning';
+  return '';
+}
+
+function isReasoningStreamContent(event: Record<string, any>, eventData: Record<string, any> = {}): boolean {
+  return getStreamContentKind(event, eventData) === 'reasoning';
+}
+
 function getMessageMetadata(message: ChatMessage | null | undefined): Record<string, any> {
   return asRecord(message?.metadata) || {};
 }
@@ -450,6 +590,37 @@ function mergeMessageMetadata(
     next[key] = value;
   }
   return next;
+}
+
+function getMessageDurableRunId(message: ChatMessage): string {
+  const metadata = getMessageMetadata(message);
+  return String(metadata.durableRunId || metadata.durable_run_id || '').trim();
+}
+
+function settleDormantDurableStreamMessage(message: ChatMessage, completedAt: string): ChatMessage {
+  const completedAtMs = Date.parse(completedAt);
+  const thinkingStartedAtMs = message.thinkingStartedAt ? Date.parse(message.thinkingStartedAt) : NaN;
+  return {
+    ...message,
+    status: 'complete' as MessageStatus,
+    activity: undefined,
+    activityStartedAt: undefined,
+    thinkingStartedAt: undefined,
+    thinkingDurationMs:
+      typeof message.thinkingDurationMs === 'number'
+        ? message.thinkingDurationMs
+        : Number.isFinite(completedAtMs) && Number.isFinite(thinkingStartedAtMs)
+          ? Math.max(0, completedAtMs - thinkingStartedAtMs)
+          : message.thinkingDurationMs,
+    completedAt: message.completedAt || completedAt,
+    contentParts: (message.contentParts || []).map((part) =>
+      'streaming' in part ? { ...part, streaming: false } : part
+    ),
+    chunks: (message.chunks || []).map((chunk) => ({ ...chunk, streaming: false })),
+    metadata: mergeMessageMetadata(message, {
+      durableRunStatus: getMessageDurableRunId(message) ? 'completed' : undefined,
+    }),
+  };
 }
 
 function isLikelyContinuationPrompt(content: string): boolean {
@@ -1647,6 +1818,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     attachmentsMode?: 'per_message' | 'pinned';
     systemPreamble?: string;
     branchRun?: BranchRunOptions;
+    reasoningEffort?: ReasoningEffort;
   };
 
   useEffect(() => {
@@ -1679,7 +1851,10 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const toolContextInjectedRef = useRef<Set<string>>(new Set());
   const abortControllerRef = useRef<AbortController | null>(null);
   const activeDurableRunIdRef = useRef<string | null>(null);
+  const activeDurableRunSnapshotRef = useRef<ChatRun | null>(null);
   const durableRunPollTimerRef = useRef<number | null>(null);
+  const durableRunEventControllerRef = useRef<AbortController | null>(null);
+  const durableHydrationTimerRef = useRef<number | null>(null);
   const pinnedAttachmentsHashRef = useRef<string | null>(null);
   const systemPreambleHashRef = useRef<string | null>(null);
 
@@ -1692,14 +1867,50 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       window.clearTimeout(durableRunPollTimerRef.current);
       durableRunPollTimerRef.current = null;
     }
+    if (durableHydrationTimerRef.current !== null) {
+      window.clearTimeout(durableHydrationTimerRef.current);
+      durableHydrationTimerRef.current = null;
+    }
+    if (durableRunEventControllerRef.current) {
+      durableRunEventControllerRef.current.abort();
+      durableRunEventControllerRef.current = null;
+    }
+    activeDurableRunSnapshotRef.current = null;
   }, []);
 
   const applyDurableLiveLatency = useCallback((items: ChatMessage[], run?: ChatRun | null): ChatMessage[] => {
+    if (!run || DURABLE_CHAT_TERMINAL_STATUSES.has(String(run.status))) return items;
     const runStartedAt = String(run?.started_at || run?.created_at || '').trim();
     if (!runStartedAt) return items;
-    return items.map((message) => {
+    const runId = String(run.id || '').trim();
+    let targetIndex = -1;
+    let latestStreamingAssistantIndex = -1;
+    const streamingAssistantIndexes = new Set<number>();
+
+    items.forEach((message, index) => {
+      if (message.role !== 'assistant' || message.status !== 'streaming') return;
+      streamingAssistantIndexes.add(index);
+      latestStreamingAssistantIndex = index;
+      if (runId && getMessageDurableRunId(message) === runId) {
+        targetIndex = index;
+      }
+    });
+
+    if (streamingAssistantIndexes.size === 0) return items;
+    if (targetIndex < 0) targetIndex = latestStreamingAssistantIndex;
+    const completedAt = new Date().toISOString();
+
+    return items.map((message, index) => {
       if (message.role !== 'assistant' || message.status !== 'streaming') return message;
+      if (index !== targetIndex) {
+        return settleDormantDurableStreamMessage(message, completedAt);
+      }
       const next: ChatMessage = { ...message };
+      next.metadata = mergeMessageMetadata(message, {
+        durableRunId: runId || undefined,
+        durableRunStatus: run.status,
+        queuePosition: run.queue_position,
+      });
       if (!next.thinkingStartedAt && typeof next.thinkingDurationMs !== 'number') {
         next.thinkingStartedAt = runStartedAt;
       }
@@ -1783,6 +1994,346 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     activeDurableRunIdRef.current = cleanRunId;
     setIsStreaming(true);
 
+    const applyLiveRunEvent = (runEvent: import('../api/agent-chat').ChatRunEvent) => {
+      const payload = asRecord(runEvent.payload) || {};
+      const eventData = asRecord(payload.data) || {};
+      const eventType = String(payload.type || runEvent.event_type || '').trim();
+      const createdAt = String(runEvent.created_at || '').trim() || new Date().toISOString();
+      const toolCallId = String(
+        payload.tool_call_id || eventData.tool_call_id || payload.toolCall?.id || eventData.toolCall?.id || ''
+      ).trim();
+      const toolCallName = String(
+        payload.tool_name || eventData.tool_name || payload.toolCall?.name || eventData.toolCall?.name || 'tool'
+      ).trim() || 'tool';
+
+      setMessages(prev => prev.map((msg) => {
+        if (String(getMessageMetadata(msg).durableRunId || '') !== cleanRunId) return msg;
+
+        let next: ChatMessage = { ...msg };
+        const upsertEvent = (
+          patch: ChatStreamEvent,
+          options: { completeOtherKind?: ChatStreamEvent['kind'] } = {},
+        ) => {
+          next = {
+            ...next,
+            streamEvents: upsertChatStreamEvent(
+              next.streamEvents,
+              patch,
+              { ...options, nowIso: createdAt },
+            ),
+          };
+        };
+        const completeEvent = (
+          id: string,
+          status: ChatStreamEvent['status'] = 'complete',
+        ) => {
+          next = {
+            ...next,
+            streamEvents: completeChatStreamEvent(next.streamEvents, id, status, createdAt),
+          };
+        };
+
+        if (eventType === 'skill_matched' || eventType === 'skill_activated') {
+          const skillName = String(payload.skill_name || payload.skill_id || '').trim();
+          const skillId = String(payload.skill_id || '').trim();
+          const skillVersion = String(payload.skill_version || '').trim();
+          if (skillName) {
+            next = {
+              ...next,
+              skillName,
+              metadata: mergeMessageMetadata(next, {
+                skillName,
+                ...(skillId ? { skillId } : {}),
+                ...(skillVersion ? { skillVersion } : {}),
+              }),
+            };
+            upsertEvent({
+              id: `skill:${skillId || skillName}`,
+              kind: 'skill',
+              label: skillName,
+              detail: skillVersion ? `v${skillVersion}` : undefined,
+              status: 'active',
+              startedAt: createdAt,
+            });
+          }
+          return next;
+        }
+
+        if (eventType === 'runtime_selected') {
+          const runtimeLabel = String(payload.runtime_label || eventData.runtime_label || '').trim();
+          const runtimeLane = String(payload.runtime_lane || eventData.runtime_lane || '').trim();
+          if (runtimeLabel || runtimeLane) {
+            next = {
+              ...next,
+              runtimeLabel: runtimeLabel || next.runtimeLabel,
+              runtimeLane: runtimeLane || next.runtimeLane,
+            };
+            upsertEvent({
+              id: `runtime:${runtimeLane || runtimeLabel}`,
+              kind: 'runtime',
+              label: runtimeLabel || runtimeLane,
+              detail: runtimeLane && runtimeLabel && runtimeLane !== runtimeLabel ? runtimeLane : undefined,
+              status: 'active',
+              startedAt: createdAt,
+            });
+          }
+          return next;
+        }
+
+        if (eventType === 'phase') {
+          const phase = String(payload.phase || eventData.phase || '').trim();
+          const label = formatStreamPhase(phase);
+          const detail = describeAnalysisPhase(phase);
+          if (label) {
+            next = {
+              ...next,
+              activity: label,
+              activityStartedAt: next.activity === label ? next.activityStartedAt : createdAt,
+            };
+            upsertEvent(
+              {
+                id: `phase:${String(phase || label).trim().toLowerCase()}`,
+                kind: 'phase',
+                label,
+                detail: detail || undefined,
+                status: 'active',
+                startedAt: createdAt,
+              },
+              { completeOtherKind: 'phase' },
+            );
+          }
+          return next;
+        }
+
+        if (eventType === 'reasoning_delta') {
+          const delta = String(payload.reasoning || payload.content || eventData.reasoning || eventData.content || '');
+          if (!delta) return next;
+          // Reasoning IS part of Planning in product narrative — don't let it
+          // steal the activity chip from product-phase events.
+          const productNarrativePhases = new Set([
+            'Planning',
+            'Using code-runtime',
+            'Creating artifact',
+            'Waiting for input',
+            'Finalizing',
+          ]);
+          const keepActivity = productNarrativePhases.has(String(next.activity || ''));
+          const reasoning = appendStreamChunk(String(next.thinking || next.reasoning || ''), delta);
+          const parts = removeAnalysisParts(next.contentParts || []);
+          const reasoningIndex = parts.findLastIndex((part) => part.type === 'reasoning');
+          if (reasoningIndex >= 0) {
+            const reasoningPart = parts[reasoningIndex] as { type: 'reasoning'; text: string; streaming?: boolean };
+            parts[reasoningIndex] = {
+              ...reasoningPart,
+              text: appendStreamChunk(String(reasoningPart.text || ''), delta),
+              streaming: true,
+            };
+          } else {
+            parts.push({ type: 'reasoning', text: delta, streaming: true });
+          }
+          return {
+            ...next,
+            thinking: reasoning,
+            thinkingStartedAt: next.thinkingStartedAt || createdAt,
+            activity: keepActivity ? next.activity : 'Reasoning',
+            activityStartedAt: keepActivity
+              ? next.activityStartedAt
+              : (next.activity === 'Reasoning' ? next.activityStartedAt : createdAt),
+            contentParts: parts,
+          };
+        }
+
+        if (eventType === 'reasoning_done') {
+          return {
+            ...next,
+            contentParts: (next.contentParts || [])
+              .filter((part) => !(part.type === 'reasoning' && !String(part.text || '').trim()))
+              .map((part) => part.type === 'reasoning' ? { ...part, streaming: false } : part),
+          };
+        }
+
+        if (eventType === 'content' || eventType === 'message_delta' || eventType === 'item.delta') {
+          const delta = String(
+            payload.content || payload.delta || eventData.content || eventData.delta || ''
+          );
+          if (!delta) return next;
+          if (isReasoningStreamContent(payload, eventData)) {
+            const productNarrativePhases = new Set([
+              'Planning',
+              'Using code-runtime',
+              'Creating artifact',
+              'Waiting for input',
+              'Finalizing',
+            ]);
+            const keepActivity = productNarrativePhases.has(String(next.activity || ''));
+            const reasoning = appendStreamChunk(String(next.thinking || next.reasoning || ''), delta);
+            const parts = removeAnalysisParts(next.contentParts || []);
+            const reasoningIndex = parts.findLastIndex((part) => part.type === 'reasoning');
+            if (reasoningIndex >= 0) {
+              const reasoningPart = parts[reasoningIndex] as { type: 'reasoning'; text: string; streaming?: boolean };
+              parts[reasoningIndex] = {
+                ...reasoningPart,
+                text: appendStreamChunk(String(reasoningPart.text || ''), delta),
+                streaming: true,
+              };
+            } else {
+              parts.push({ type: 'reasoning', text: delta, streaming: true });
+            }
+            return {
+              ...next,
+              thinking: reasoning,
+              thinkingStartedAt: next.thinkingStartedAt || createdAt,
+              activity: keepActivity ? next.activity : 'Reasoning',
+              activityStartedAt: keepActivity
+                ? next.activityStartedAt
+                : (next.activity === 'Reasoning' ? next.activityStartedAt : createdAt),
+              contentParts: parts,
+            };
+          }
+          const content = appendStreamChunk(String(next.content || ''), stripHiddenPlanningMarkup(delta));
+          const parts = [...(next.contentParts || [])];
+          const lastPart = parts[parts.length - 1];
+          if (lastPart?.type === 'text') {
+            parts[parts.length - 1] = {
+              ...lastPart,
+              text: appendStreamChunk(String(lastPart.text || ''), stripHiddenPlanningMarkup(delta)),
+              streaming: true,
+            };
+          } else {
+            parts.push({ type: 'text', text: stripHiddenPlanningMarkup(delta), streaming: true });
+          }
+          return { ...next, content, contentParts: parts };
+        }
+
+        if (eventType === 'tool_call_start') {
+          upsertEvent({
+            id: `tool:${toolCallId || toolCallName}`,
+            kind: 'tool',
+            label: `Using ${toolCallName}`,
+            status: 'running',
+            startedAt: createdAt,
+          });
+          return {
+            ...next,
+            activity: `Using Tool: ${toolCallName}`,
+            activityStartedAt: createdAt,
+          };
+        }
+
+        if (eventType === 'tool_call_result') {
+          completeEvent(`tool:${toolCallId || toolCallName}`, 'complete');
+          return next;
+        }
+
+        if (eventType === 'tool_call_error') {
+          upsertEvent({
+            id: `tool:${toolCallId || toolCallName}`,
+            kind: 'tool',
+            label: `Using ${toolCallName}`,
+            detail: String(payload.error || eventData.error || 'Tool call failed'),
+            status: 'error',
+            startedAt: createdAt,
+          });
+          return next;
+        }
+
+        if (eventType === 'status_update') {
+          const label = String(payload.label || eventData.label || '').trim();
+          const detail = String(payload.detail || eventData.detail || '').trim();
+          if (label) {
+            upsertEvent({
+              id: `status:${String(payload.task_id || payload.taskId || eventData.task_id || eventData.taskId || label).trim()}`,
+              kind: 'status',
+              label,
+              detail: detail || undefined,
+              status: 'active',
+              startedAt: createdAt,
+            });
+            return {
+              ...next,
+              activity: label,
+              activityStartedAt: next.activity === label ? next.activityStartedAt : createdAt,
+            };
+          }
+          return next;
+        }
+
+        if (eventType === 'artifact_start') {
+          const artifact = asRecord(payload.artifact) || {};
+          const artifactId = String(artifact.identifier || artifact.id || 'generated').trim();
+          const title = String(artifact.title || 'Generating artifact').trim();
+          upsertEvent({
+            id: `artifact:${artifactId}`,
+            kind: 'artifact',
+            label: title,
+            detail: String(artifact.type || '').trim() || undefined,
+            status: 'running',
+            startedAt: createdAt,
+          });
+          return {
+            ...next,
+            activity: 'Generating Artifact',
+            activityStartedAt: createdAt,
+          };
+        }
+
+        if (eventType === 'artifact_complete' || eventType === 'widget_block') {
+          const artifact = asRecord(payload.artifact) || {};
+          const artifactId = String(artifact.identifier || artifact.id || 'generated').trim();
+          completeEvent(`artifact:${artifactId}`, 'complete');
+          return next;
+        }
+
+        if (eventType === 'agent_input_request') {
+          const requestId = String(payload.request_id || eventData.request_id || 'agent').trim() || 'agent';
+          const note = String(payload.message || payload.content || 'Agent requested additional input.');
+          upsertEvent({
+            id: `input:${requestId}`,
+            kind: 'input',
+            label: 'Waiting for input',
+            detail: note,
+            status: 'blocked',
+            startedAt: createdAt,
+          });
+          return {
+            ...next,
+            activity: 'Waiting For Input',
+            activityStartedAt: createdAt,
+          };
+        }
+
+        if (eventType === 'agent_input_resolved') {
+          const requestId = String(payload.request_id || eventData.request_id || 'agent').trim() || 'agent';
+          completeEvent(`input:${requestId}`, 'complete');
+          return next;
+        }
+
+        return next;
+      }));
+    };
+
+    const hydrateFromLiveEvent = () => {
+      if (activeDurableRunIdRef.current !== cleanRunId) return;
+      if (durableHydrationTimerRef.current !== null) {
+        window.clearTimeout(durableHydrationTimerRef.current);
+      }
+      durableHydrationTimerRef.current = window.setTimeout(() => {
+        durableHydrationTimerRef.current = null;
+        if (activeDurableRunIdRef.current !== cleanRunId) return;
+        const runSnapshot = activeDurableRunSnapshotRef.current || ({
+          id: cleanRunId,
+          session_key: cleanSessionId,
+          domain: 'finance',
+          mode: 'chat',
+          status: 'running',
+          queue_position: 0,
+          stop_requested: false,
+          created_at: new Date().toISOString(),
+        } as ChatRun);
+        void hydrateDurableSession(cleanSessionId, runSnapshot).catch(() => false);
+      }, 120);
+    };
+
     const poll = async () => {
       if (activeDurableRunIdRef.current !== cleanRunId) return;
       try {
@@ -1792,6 +2343,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         if (activeDurableRunIdRef.current !== cleanRunId) return;
 
         const run = runResult.status === 'fulfilled' ? runResult.value : null;
+        activeDurableRunSnapshotRef.current = run;
         await Promise.allSettled([
           hydrateDurableSession(cleanSessionId, run).catch(() => false),
           refreshQueuedChatRuns(cleanSessionId).catch(() => []),
@@ -1816,6 +2368,30 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         durableRunPollTimerRef.current = window.setTimeout(poll, 1000);
       }
     };
+
+    const eventController = new AbortController();
+    durableRunEventControllerRef.current = eventController;
+    void chatRunsApi.streamEvents(cleanRunId, {
+      signal: eventController.signal,
+      onEvent: (event) => {
+        if (activeDurableRunIdRef.current !== cleanRunId) return;
+        applyLiveRunEvent(event);
+        if (DURABLE_CHAT_TERMINAL_STATUSES.has(String(event.event_type))) {
+          void poll();
+          return;
+        }
+        hydrateFromLiveEvent();
+      },
+      onError: (message) => {
+        if (!eventController.signal.aborted) {
+          console.debug('[useAgentChat] Durable chat run event stream failed', message);
+        }
+      },
+    }).catch((error) => {
+      if (!eventController.signal.aborted) {
+        console.debug('[useAgentChat] Durable chat run event stream unavailable', error);
+      }
+    });
 
     void poll();
   }, [clearDurableRunPolling, hydrateDurableSession, refreshQueuedChatRuns]);
@@ -1860,6 +2436,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             status: 'streaming',
             createdAt: event.timestamp,
             contentParts: initialContent ? [{ type: 'text', text: initialContent, streaming: true }] : [],
+            streamEvents: [],
           };
           setMessages(prev => [...prev, newMessage]);
           onMessage?.(newMessage);
@@ -1908,6 +2485,16 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   ? Math.max(0, completedAtMs - Date.parse(msg.thinkingStartedAt))
                   : msg.thinkingDurationMs,
               contentParts: parts,
+              streamEvents: (msg.streamEvents || []).map((streamEvent) =>
+                isTerminalStreamEventStatus(streamEvent.status)
+                  ? streamEvent
+                  : {
+                      ...streamEvent,
+                      status: 'complete' as const,
+                      completedAt: streamEvent.completedAt || event.timestamp,
+                      updatedAt: event.timestamp,
+                    }
+              ),
             };
           }));
         }
@@ -1923,6 +2510,14 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   ...msg,
                   runtimeLabel: runtimeLabel || msg.runtimeLabel,
                   runtimeLane: runtimeLane || msg.runtimeLane,
+                  streamEvents: upsertChatStreamEvent(msg.streamEvents, {
+                    id: `runtime:${runtimeLane || runtimeLabel}`,
+                    kind: 'runtime',
+                    label: runtimeLabel || runtimeLane,
+                    detail: runtimeLane && runtimeLabel && runtimeLane !== runtimeLabel ? runtimeLane : undefined,
+                    status: 'active',
+                    startedAt: event.timestamp,
+                  }, { nowIso: event.timestamp }),
                 }
               : msg
           ));
@@ -1939,6 +2534,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               ? {
                   ...msg,
                   skillName,
+                  streamEvents: upsertChatStreamEvent(msg.streamEvents, {
+                    id: `skill:${String(event.skill_id || skillName).trim() || skillName}`,
+                    kind: 'skill',
+                    label: skillName,
+                    status: 'active',
+                    startedAt: event.timestamp,
+                  }, { nowIso: event.timestamp }),
                 }
               : msg
           ));
@@ -2011,6 +2613,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               ...msg,
               toolCalls,
               contentParts: parts,
+              streamEvents: upsertChatStreamEvent(msg.streamEvents, {
+                id: `tool:${tc.id || tc.name}`,
+                kind: 'tool',
+                label: `Using ${tc.name}`,
+                status: 'running',
+                startedAt: nowIso,
+              }, { nowIso }),
               thinkingStartedAt: msg.thinkingStartedAt || nowIso,
             };
           }));
@@ -2043,6 +2652,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               ...msg,
               toolCalls,
               contentParts: parts,
+              streamEvents: completeChatStreamEvent(msg.streamEvents, `tool:${tc.id || tc.name}`, 'complete', nowIso),
               thinkingStartedAt: msg.thinkingStartedAt || nowIso,
             };
           }));
@@ -2104,6 +2714,14 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             return {
               ...msg,
               contentParts: parts,
+              streamEvents: upsertChatStreamEvent(msg.streamEvents, {
+                id: `status:${String((event.data as any).task_id || (event.data as any).taskId || event.data.label || 'status')}`,
+                kind: 'status',
+                label: String(event.data.label || 'Status update'),
+                detail: typeof event.data.detail === 'string' ? event.data.detail : undefined,
+                status: 'active',
+                startedAt: nowIso,
+              }, { nowIso }),
               thinkingStartedAt: msg.thinkingStartedAt || nowIso,
             };
           }));
@@ -3297,10 +3915,18 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           developerWorkerRuntimePrefs.sandboxExecutionTarget === 'cloud');
       const engineeringWorkspaceThreadRequested =
         transport === 'engineering' && sessionThreadType === 'month_workspace';
+      // Finance / growth / legal ride the same Choreo foreground supervisor as
+      // engineering, with the same Pi-through-Agent-OS dispatch — the only
+      // intentional difference is the runtime chip on the assistant bubble
+      // (skill tag instead of the green code-runtime pill). The orchestrator
+      // gates the supervisor + tag on these domains.
+      const nonEngineeringWorkspaceModeRequested =
+        transport === 'finance' || transport === 'growth' || transport === 'legal';
       const workspaceModeRequested =
         developerWorkerWorkspaceModeRequested ||
         continuationState.resumeWorkspaceMode ||
-        engineeringWorkspaceThreadRequested;
+        engineeringWorkspaceThreadRequested ||
+        nonEngineeringWorkspaceModeRequested;
       const sandboxRuntimeAllowedForTurn =
         transport === 'engineering' || workspaceModeRequested;
       const permissionMode =
@@ -3332,6 +3958,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             }
           : {}),
         ...(continuationState.activeSkill ? { _active_skill: continuationState.activeSkill } : {}),
+        ...(opts?.reasoningEffort ? { reasoning_effort: opts.reasoningEffort } : {}),
         ...(resolvedArtifactType ? { artifact_type: resolvedArtifactType } : {}),
         ...(typeof resolvedVisualizationRequired === 'boolean'
           ? { visualization_required: resolvedVisualizationRequired }
@@ -3543,6 +4170,41 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             ));
           };
 
+          const upsertStreamEvent = (
+            patch: ChatStreamEvent,
+            options: { completeOtherKind?: ChatStreamEvent['kind'] } = {},
+          ): void => {
+            const nowIso = new Date().toISOString();
+            setMessages(prev => prev.map(msg =>
+              msg.id === assistantMsgId
+                ? {
+                    ...msg,
+                    streamEvents: upsertChatStreamEvent(
+                      msg.streamEvents,
+                      patch,
+                      { ...options, nowIso },
+                    ),
+                  }
+                : msg
+            ));
+          };
+
+          const completeStreamEvent = (
+            id: string,
+            status: ChatStreamEvent['status'] = 'complete',
+          ): void => {
+            if (!id) return;
+            const nowIso = new Date().toISOString();
+            setMessages(prev => prev.map(msg =>
+              msg.id === assistantMsgId
+                ? {
+                    ...msg,
+                    streamEvents: completeChatStreamEvent(msg.streamEvents, id, status, nowIso),
+                  }
+                : msg
+            ));
+          };
+
           const releaseTransientSkillActivity = (): void => {
             transientSkillActivityLabel = null;
           };
@@ -3556,6 +4218,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   ...msg,
                   activity: undefined,
                   activityStartedAt: undefined,
+                  streamEvents: [],
                   thinkingStartedAt: msg.thinkingStartedAt,
                 }
               : msg
@@ -3741,6 +4404,16 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                         : msg.thinkingDurationMs,
                     activity: undefined,
                     activityStartedAt: undefined,
+                    streamEvents: (msg.streamEvents || []).map((event) =>
+                      isTerminalStreamEventStatus(event.status)
+                        ? event
+                        : {
+                            ...event,
+                            status: 'complete' as const,
+                            completedAt: event.completedAt || completedAt,
+                            updatedAt: completedAt,
+                          }
+                    ),
                     completedAt,
                     contentParts: (() => {
                       const nextParts = (msg.contentParts || [])
@@ -3870,18 +4543,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               const toolCallId = String(event.tool_call_id || eventData.tool_call_id || event.toolCall?.id || '').trim();
               const toolCallName = String(event.tool_name || eventData.tool_name || event.toolCall?.name || 'tool').trim() || 'tool';
               const formatPhase = (value: string): string => {
-                if (!value) return '';
-                const normalized = value.trim().toLowerCase();
-                if (normalized === 'preparing_runtime') return 'Preparing code-runtime';
-                if (normalized === 'analyzing') return 'Retrieving Data';
-                if (normalized === 'reasoning') return 'Reasoning';
-                if (normalized === 'tooling') return 'Using Tools';
-                if (normalized === 'writing') return 'Writing Response';
-                if (normalized === 'validating_artifact') return 'Generating Artifact';
-                if (normalized === 'finalizing') return 'Finalizing';
-                return normalized
-                  .replace(/_/g, ' ')
-                  .replace(/\b\w/g, (c) => c.toUpperCase());
+                return formatStreamPhase(value);
               };
 
               const upsertToolCall = (
@@ -3946,6 +4608,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 const skillId = String(event.skill_id || '').trim();
                 const skillVersion = String(event.skill_version || '').trim();
                 if (skillName) {
+                  upsertStreamEvent({
+                    id: `skill:${skillId || skillName}`,
+                    kind: 'skill',
+                    label: skillName,
+                    detail: skillVersion ? `v${skillVersion}` : undefined,
+                    status: 'active',
+                  });
                   setMessages(prev => prev.map(msg =>
                     msg.id === assistantMsgId
                       ? {
@@ -3970,6 +4639,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 const runtimeLabel = String(event.runtime_label || event.data?.runtime_label || '').trim();
                 const runtimeLane = String(event.runtime_lane || event.data?.runtime_lane || '').trim();
                 if (runtimeLabel || runtimeLane) {
+                  upsertStreamEvent({
+                    id: `runtime:${runtimeLane || runtimeLabel}`,
+                    kind: 'runtime',
+                    label: runtimeLabel || runtimeLane,
+                    detail: runtimeLane && runtimeLabel && runtimeLane !== runtimeLabel ? runtimeLane : undefined,
+                    status: 'active',
+                  });
                   setMessages(prev => prev.map(msg =>
                     msg.id === assistantMsgId
                       ? {
@@ -4040,9 +4716,22 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               if (eventType === 'phase') {
                 currentPhase = phaseText || String(eventData.phase || '') || currentPhase;
                 const nowIso = new Date().toISOString();
+                const phaseLabel = formatPhase(currentPhase);
+                const analysisLine = describeAnalysisPhase(currentPhase);
+                if (phaseLabel) {
+                  upsertStreamEvent(
+                    {
+                      id: `phase:${String(currentPhase || phaseLabel).trim().toLowerCase()}`,
+                      kind: 'phase',
+                      label: phaseLabel,
+                      detail: analysisLine || undefined,
+                      status: 'active',
+                    },
+                    { completeOtherKind: 'phase' },
+                  );
+                }
                 if (transientSkillActivityLabel && isSkillPreflightPhase(currentPhase)) {
                   setStreamingActivity(transientSkillActivityLabel);
-                  const analysisLine = describeAnalysisPhase(currentPhase);
                   if (analysisLine) {
                     setMessages(prev => prev.map(msg =>
                       msg.id === assistantMsgId
@@ -4057,9 +4746,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   return;
                 }
                 releaseTransientSkillActivity();
-                const phaseLabel = formatPhase(currentPhase);
                 if (phaseLabel) setStreamingActivity(phaseLabel);
-                const analysisLine = describeAnalysisPhase(currentPhase);
                 if (analysisLine) {
                   setMessages(prev => prev.map(msg =>
                     msg.id === assistantMsgId
@@ -4186,6 +4873,12 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 releaseTransientSkillActivity();
                 const nextActivity = `Using Tool: ${toolCallName}`;
                 setStreamingActivity(nextActivity);
+                upsertStreamEvent({
+                  id: `tool:${toolCallId || toolCallName}`,
+                  kind: 'tool',
+                  label: `Using ${toolCallName}`,
+                  status: 'running',
+                });
                 const nowIso = new Date().toISOString();
                 const toolArgs =
                   (event.arguments && typeof event.arguments === 'object')
@@ -4227,6 +4920,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 upsertToolCall('completed', {
                   output: toolResultPayload,
                 });
+                completeStreamEvent(`tool:${toolCallId || toolCallName}`, 'complete');
                 // Extract ext-app cards embedded in the tool result.
                 // Backend sends cards in either `_extAppCards` or `cards` field.
                 const embeddedCards = Array.isArray(toolResultPayload?._extAppCards)
@@ -4296,6 +4990,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               } else if (eventType === 'tool_call_error') {
                 const toolError = String(event.error || eventData.error || 'Tool call failed');
                 const nowIso = new Date().toISOString();
+                upsertStreamEvent({
+                  id: `tool:${toolCallId || toolCallName}`,
+                  kind: 'tool',
+                  label: `Using ${toolCallName}`,
+                  detail: toolError,
+                  status: 'error',
+                });
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
                     ? {
@@ -4322,6 +5023,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 const nowIso = new Date().toISOString();
                 if (label) {
                   setStreamingActivity(label);
+                  upsertStreamEvent({
+                    id: `status:${statusFields.taskId || statusFields.phase || label}`,
+                    kind: 'status',
+                    label,
+                    detail: detail || undefined,
+                    status: 'active',
+                  });
                   setMessages(prev => prev.map(msg => {
                     if (msg.id !== assistantMsgId) return msg;
                     const nextParts = appendAnalysisLine(
@@ -4466,6 +5174,12 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   }
                   return { ...msg, contentParts: nextParts };
                 }));
+                upsertStreamEvent({
+                  id: `artifact:${widgetId}`,
+                  kind: 'artifact',
+                  label: String(event.artifact.title || 'Artifact ready'),
+                  status: 'complete',
+                });
               } else if (eventType === 'artifact_complete' && event.artifact?.content) {
                 nonTextOutputSeen = true;
                 releaseTransientSkillActivity();
@@ -4489,6 +5203,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                     : msg
                 ));
                 setStreamingActivity('Finalizing');
+                completeStreamEvent(`artifact:${artifact.identifier || artifact.id || 'generated'}`, 'complete');
                 streamingArtifact = null;
               } else if (eventType === 'artifact_start') {
                 nonTextOutputSeen = true;
@@ -4502,6 +5217,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   type: event.artifact?.type || 'text/markdown',
                   content: '',
                 };
+                upsertStreamEvent({
+                  id: `artifact:${streamingArtifact.identifier || streamingArtifact.id || 'generated'}`,
+                  kind: 'artifact',
+                  label: streamingArtifact.title || 'Generating artifact',
+                  detail: streamingArtifact.type || undefined,
+                  status: 'running',
+                });
                 const artifactPreview = composeContentWithArtifact(
                   accumulatedContent,
                   streamingArtifact,
@@ -4539,6 +5261,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 const note = String(event.message || event.content || 'Agent requested additional input.');
                 const requestId = String(event.request_id || eventData.request_id || '').trim();
                 const nowIso = new Date().toISOString();
+                upsertStreamEvent({
+                  id: `input:${requestId || 'agent'}`,
+                  kind: 'input',
+                  label: 'Waiting for input',
+                  detail: note,
+                  status: 'blocked',
+                });
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
                     ? {
@@ -4562,6 +5291,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 awaitingAgentInput = false;
                 releaseTransientSkillActivity();
                 setStreamingActivity('Resuming');
+                completeStreamEvent(`input:${String(event.request_id || eventData.request_id || 'agent').trim() || 'agent'}`, 'complete');
                 setMessages(prev => prev.map(msg => {
                   if (msg.id !== assistantMsgId) return msg;
                   const existingCheckpoint = getMessageRuntimeCheckpoint(msg);

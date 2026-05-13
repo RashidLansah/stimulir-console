@@ -994,7 +994,7 @@ class CodeRuntimeService:
                 "model": getattr(
                     settings,
                     "CODE_RUNTIME_DEFAULT_MODEL",
-                    "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5",
+                    "hybrie-token-factory/zai-org/GLM-5.1",
                 ),
             },
             "agents": upstream.agents,
@@ -1047,7 +1047,7 @@ class CodeRuntimeService:
         default_model = getattr(
             settings,
             "CODE_RUNTIME_DEFAULT_MODEL",
-            "hybrie-token-factory/MiniMaxAI/MiniMax-M2.5",
+            "hybrie-token-factory/zai-org/GLM-5.1",
         )
 
         # ACP: use internal session id as stable server_id.

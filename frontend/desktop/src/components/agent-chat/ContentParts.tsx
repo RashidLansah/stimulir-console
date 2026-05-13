@@ -11,6 +11,7 @@
  */
 
 import React from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import type { RuntimeExtAppCard } from '@/lib/api/capabilities';
 import type { AnalysisPart, ContentPart, FileRefPart, ReasoningPart, StatusPart, TextPart, ToolCallPart, WidgetPart } from '@/lib/types/agent-chat';
@@ -26,6 +27,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { normalizeMarkdownForDisplay, parseInlineContentBlocks, stripArtifactMarkupFromText, stripControlMarkupFromText } from '@/lib/artifacts/parser';
 import { buildWidgetSrcDoc } from './InlineArtifactWidget';
@@ -34,6 +36,131 @@ import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { isChoreoSupervisorToolName, useChoreoSupervisorStatus } from './choreo-supervisor-status';
 
 // ─── Sub-components ──────────────────────────────────────────────────
+
+const markdownComponents: Components = {
+  a({ href, children, ...props }) {
+    return (
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-[hsl(var(--chat-accent,27_55%_63%))] underline-offset-2 hover:underline"
+        {...props}
+      >
+        {children}
+      </a>
+    );
+  },
+  p({ children, ...props }) {
+    return (
+      <p className="my-2 leading-relaxed first:mt-0 last:mb-0" {...props}>
+        {children}
+      </p>
+    );
+  },
+  ul({ children, ...props }) {
+    return (
+      <ul className="my-2 list-disc list-outside space-y-1.5 pl-6" {...props}>
+        {children}
+      </ul>
+    );
+  },
+  ol({ children, ...props }) {
+    return (
+      <ol className="my-2 list-decimal list-outside space-y-1.5 pl-6" {...props}>
+        {children}
+      </ol>
+    );
+  },
+  li({ children, ...props }) {
+    return (
+      <li className="leading-relaxed" {...props}>
+        {children}
+      </li>
+    );
+  },
+  table({ children, ...props }) {
+    return (
+      <div className="my-3 max-w-full overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))]">
+        <table className="min-w-full w-max border-collapse text-sm" {...props}>
+          {children}
+        </table>
+      </div>
+    );
+  },
+  th({ children, ...props }) {
+    return (
+      <th
+        className="whitespace-normal border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/60 px-3 py-2 text-left align-top font-semibold"
+        {...props}
+      >
+        {children}
+      </th>
+    );
+  },
+  td({ children, ...props }) {
+    return (
+      <td
+        className="whitespace-normal border border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2 align-top"
+        {...props}
+      >
+        {children}
+      </td>
+    );
+  },
+  pre({ children, ...props }) {
+    return (
+      <pre
+        className="my-3 max-w-full overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-3 text-sm"
+        {...props}
+      >
+        {children}
+      </pre>
+    );
+  },
+  code({ className, children, ...props }) {
+    const codeText = String(children ?? '');
+    const isBlock = Boolean(className) || codeText.includes('\n');
+    return (
+      <code
+        className={cn(
+          'font-mono',
+          isBlock
+            ? 'block whitespace-pre text-[0.875em]'
+            : 'rounded-md bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-1.5 py-0.5 text-[0.875em]',
+          className,
+        )}
+        {...props}
+      >
+        {children}
+      </code>
+    );
+  },
+};
+
+// Pull the most recent non-trivial line out of the streaming reasoning text,
+// stripped of common markdown markers (#, **, _, > etc.) so the ticker chip
+// reads as plain prose. Truncates to ~80 chars with an ellipsis.
+function extractLatestReasoningLine(text: string): string {
+  if (!text) return '';
+  const lines = String(text).split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i]?.trim();
+    if (!trimmed) continue;
+    const cleaned = trimmed
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^[-*+]\s+/, '')
+      .replace(/^>\s+/, '')
+      .replace(/\*\*(.*?)\*\*/g, '$1')
+      .replace(/(^|\s)\*([^*\n]+?)\*(?=\s|$)/g, '$1$2')
+      .replace(/(^|\s)_([^_\n]+?)_(?=\s|$)/g, '$1$2')
+      .replace(/`([^`]+)`/g, '$1')
+      .trim();
+    if (!cleaned) continue;
+    return cleaned.length > 80 ? `${cleaned.slice(0, 77)}…` : cleaned;
+  }
+  return '';
+}
 
 function ThoughtBlock({
   part,
@@ -48,6 +175,12 @@ function ThoughtBlock({
 
   if (!part.text) return null;
 
+  // Live "reasoning ticker": while streaming, surface the most recent line
+  // next to the duration so the user can see *what* is being reasoned about
+  // without expanding the lane. Hidden after streaming completes so the
+  // collapsed row stays clean.
+  const tickerLine = part.streaming ? extractLatestReasoningLine(part.text) : '';
+
   return (
     <div className="my-2 rounded-lg border border-primary/15 bg-[hsl(var(--chat-accent-soft,27_40%_94%))]">
       <button
@@ -56,12 +189,29 @@ function ThoughtBlock({
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
       >
         {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-        <Sparkles className="h-3 w-3 text-[hsl(var(--chat-accent,27_55%_63%))]" />
-        <span>{label}</span>
+        <Sparkles className="h-3 w-3 flex-shrink-0 text-[hsl(var(--chat-accent,27_55%_63%))]" />
+        <span className="flex-shrink-0">{label}</span>
         {typeof durationSeconds === 'number' && (
-          <span className="text-[11px] text-muted-foreground/70">&middot; {durationSeconds}s</span>
+          <span className="flex-shrink-0 text-[11px] text-muted-foreground/70">&middot; {durationSeconds}s</span>
         )}
-        {part.streaming && <Loader2 className="h-3 w-3 animate-spin text-primary/60" />}
+        {tickerLine ? (
+          <span className="ml-1 flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-[11px] font-normal text-muted-foreground/80">
+            <span className="flex-shrink-0">&middot;</span>
+            <AnimatePresence mode="wait">
+              <motion.span
+                key={tickerLine}
+                initial={{ opacity: 0, y: 3 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -3 }}
+                transition={{ duration: 0.18, ease: 'easeOut' }}
+                className="truncate"
+              >
+                {tickerLine}
+              </motion.span>
+            </AnimatePresence>
+          </span>
+        ) : null}
+        {part.streaming && <Loader2 className="h-3 w-3 flex-shrink-0 animate-spin text-primary/60" />}
       </button>
       {expanded && (
         <div className="border-t border-primary/10 px-3 py-2">
@@ -395,7 +545,7 @@ function TextBlock({
         }
         return (
           <div key={key} className="chat-prose prose-sm min-w-0 max-w-none break-words">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
               {normalizeMarkdownForDisplay(block.content)}
             </ReactMarkdown>
           </div>

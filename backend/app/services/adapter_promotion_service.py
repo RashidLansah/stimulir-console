@@ -387,6 +387,33 @@ async def mark_generation_job_failed(
     await db.flush()
 
 
+async def mark_generation_job_cancelled(
+    db: AsyncSession,
+    *,
+    job_id: UUID,
+    error_message: str,
+    error_payload: dict[str, Any] | None = None,
+) -> None:
+    """Mark a job cancelled so it stops being re-leased by the dispatcher.
+
+    Use this when retrying is pointless — e.g. HybrIE has surfaced a
+    configuration error that won't resolve by retrying the same payload.
+    """
+    from app.services.adapter_control_plane import JOB_STATUS_CANCELLED
+
+    await db.execute(
+        update(AdapterGenerationJob)
+        .where(AdapterGenerationJob.id == job_id)
+        .values(
+            status=JOB_STATUS_CANCELLED,
+            error_message=error_message,
+            error_payload=error_payload or {},
+            completed_at=datetime.utcnow(),
+        )
+    )
+    await db.flush()
+
+
 async def _resolve_pack(db: AsyncSession, pack: InternalizationPack | UUID) -> InternalizationPack:
     if isinstance(pack, InternalizationPack):
         return pack

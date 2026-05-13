@@ -30,7 +30,7 @@ services:
   # HybrIE - Shared runtime and API surface for the local dev stack.
   # Local containers use `http://hybrie:8080`; the host exposes the same service on `${HYBRIE_DOCKER_HOST_PORT:-8011}`.
   hybrie:
-    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.26}
+    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.51}
     platform: linux/amd64
     restart: unless-stopped
     environment:

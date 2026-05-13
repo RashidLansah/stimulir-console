@@ -201,7 +201,7 @@ async def stream_run_events(
                 yield f"id: {row.seq}\ndata: {json.dumps(payload)}\n\n"
             if terminal:
                 break
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.25)
 
     return StreamingResponse(
         event_stream(),

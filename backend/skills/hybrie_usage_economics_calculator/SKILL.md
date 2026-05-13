@@ -58,6 +58,16 @@ Return:
 - Metering events the product must emit: request id, tenant id, route, model/provider, modality, input tokens, output tokens, media units, runtime seconds, cache hit, local/cloud route, and error/fallback.
 - Next data needed to replace estimates with live catalog pricing from Hybrie API.
 
+## Formatting rules
+Code-runtime streams Markdown incrementally, so keep the response renderer-safe:
+
+- Put every heading on its own line, followed by a blank line.
+- Use Markdown tables only when they stay narrow and readable: 4 columns or fewer with short cell values.
+- For scenario comparisons with many fields, use one bullet block per scenario instead of a wide table.
+- Put a blank line before and after every list and table.
+- Put each list item on its own line. Never chain items as `Metering- Request...- Tokens...`.
+- Avoid raw pipe-character layout unless it is a valid GitHub-flavored Markdown table with a separator row.
+
 ## Behavioral notes
 - Do not invent exact live provider prices when the catalog is unavailable. Mark them as assumptions and ask for a pricing catalog or live Hybrie pricing API result.
 - If the user asks for current prices, say the calculation should call the Hybrie pricing API or the provider/OpenRouter catalog before finalizing.

@@ -3,7 +3,7 @@ import { Check, Copy } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { License } from '@/lib/api/licenses';
 
-const HYBRIE_IMAGE_DEFAULT = 'ghcr.io/tosi-n/hybrie-server:0.1.41';
+const HYBRIE_IMAGE_DEFAULT = 'ghcr.io/tosi-n/hybrie-server:0.1.51';
 
 function buildDockerComposeSnippet(license: License, image: string): string {
   const lines: string[] = [

@@ -60,7 +60,7 @@ const DEFAULT_MANUAL_PLAN_IDS = [
 
 type BillingView = 'subscription' | 'hybrie';
 
-const HYBRIE_RELEASE_TAG = '0.1.49';
+const HYBRIE_RELEASE_TAG = '0.1.51';
 
 const HYBRIE_RUNTIME_ROLES = [
   {

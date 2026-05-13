@@ -28,7 +28,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import cast, func, select
+from sqlalchemy.dialects.postgresql import JSONPATH
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
@@ -160,6 +161,14 @@ def _plan_has_in_flight_status(statuses: dict[str, str], *, andon: bool) -> bool
         return False
     in_flight = {TaskRunStatus.PENDING.value, TaskRunStatus.RUNNING.value}
     return any(status in in_flight for status in statuses.values())
+
+
+_ACTIVE_PLAN_JSONPATH = '$.* ? (@ == "pending" || @ == "running")'
+
+
+def _active_plan_jsonpath_filter(state_json: Any) -> Any:
+    """Postgres requires the JSONPath argument to be typed explicitly."""
+    return func.jsonb_path_exists(state_json, cast(_ACTIVE_PLAN_JSONPATH, JSONPATH))
 
 
 # =============================================================================
@@ -350,23 +359,41 @@ async def list_plans_endpoint(
     items: list[PlanListItem] = []
 
     if active_only:
-        all_rows = (
+        active_filter = (
+            ChoreoPlanRow.business_profile_id == business_profile_id,
+            ChoreoPlanRow.andon.is_(False),
+            _active_plan_jsonpath_filter(ChoreoPlanRow.state_json),
+        )
+        active_count = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(ChoreoPlanRow)
+                    .where(*active_filter)
+                )
+            ).scalar_one()
+            or 0
+        )
+        total_count = active_count
+        rows = (
             await db.execute(
                 select(ChoreoPlanRow)
-                .where(ChoreoPlanRow.business_profile_id == business_profile_id)
+                .where(*active_filter)
                 .order_by(ChoreoPlanRow.updated_at.desc())
+                .offset(offset)
+                .limit(limit)
             )
         ).scalars().all()
-        active_rows: list[tuple[Any, dict[str, str], bool]] = []
-        for row in all_rows:
+        page_rows = []
+        for row in rows:
             statuses = _coerce_plan_statuses(row.state_json)
-            is_active = _plan_has_in_flight_status(statuses, andon=bool(row.andon))
-            if is_active:
-                active_rows.append((row, statuses, is_active))
-
-        active_count = len(active_rows)
-        total_count = active_count
-        page_rows = active_rows[offset:offset + limit]
+            page_rows.append(
+                (
+                    row,
+                    statuses,
+                    _plan_has_in_flight_status(statuses, andon=bool(row.andon)),
+                )
+            )
     else:
         total_count = int(
             (
@@ -378,19 +405,19 @@ async def list_plans_endpoint(
             ).scalar_one()
             or 0
         )
-        active_state_rows = (
-            await db.execute(
-                select(ChoreoPlanRow.state_json, ChoreoPlanRow.andon)
-                .where(ChoreoPlanRow.business_profile_id == business_profile_id)
-            )
-        ).all()
-        active_count = sum(
-            1
-            for state_json, andon in active_state_rows
-            if _plan_has_in_flight_status(
-                _coerce_plan_statuses(state_json),
-                andon=bool(andon),
-            )
+        active_count = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(ChoreoPlanRow)
+                    .where(
+                        ChoreoPlanRow.business_profile_id == business_profile_id,
+                        ChoreoPlanRow.andon.is_(False),
+                        _active_plan_jsonpath_filter(ChoreoPlanRow.state_json),
+                    )
+                )
+            ).scalar_one()
+            or 0
         )
         rows = (
             await db.execute(

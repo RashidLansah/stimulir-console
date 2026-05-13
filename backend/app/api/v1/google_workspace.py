@@ -12,6 +12,7 @@ from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
 from app.services.google_workspace import (
     GoogleWorkspaceError,
+    GoogleWorkspaceScopeError,
     ensure_google_workspace_access_token,
     get_google_workspace_config,
     google_workspace_status_payload,
@@ -98,6 +99,30 @@ def _current_user_uuid(current_user: dict) -> UUID:
         raise HTTPException(status_code=401, detail="Invalid authenticated user id") from exc
 
 
+def _scope_error_to_http_exception(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    exc: GoogleWorkspaceScopeError,
+) -> HTTPException:
+    """Turn a scope error into a 409 with a needs_reconnect payload.
+
+    `missing_scopes` is best-effort: we use the value attached to the exception
+    if present, and otherwise fall back to an empty list (the frontend treats
+    missing_scopes=[] + needs_reconnect=true as 'reconnect to grant updated
+    permissions').
+    """
+    return HTTPException(
+        status_code=exc.status_code or 409,
+        detail={
+            "detail": exc.message,
+            "status": "needs_reconnect",
+            "needs_reconnect": True,
+            "missing_scopes": list(exc.missing_scopes or []),
+            "business_profile_id": str(business_profile_id),
+        },
+    )
+
+
 @router.get("/status", response_model=GoogleWorkspaceStatusOut)
 async def google_workspace_status(
     request: Request,
@@ -159,6 +184,10 @@ async def publish_google_doc(
             artifact_rendered_text=payload.artifact_rendered_text,
             artifact_rendered_html=payload.artifact_rendered_html,
         )
+    except GoogleWorkspaceScopeError as exc:
+        raise _scope_error_to_http_exception(
+            db, resolved_business_profile_id, exc
+        ) from exc
     except GoogleWorkspaceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     return PublishGoogleDocOut(success=True, **result)
@@ -188,6 +217,10 @@ async def publish_google_sheet(
             artifact_title=payload.artifact_title,
             artifact_content=payload.artifact_content,
         )
+    except GoogleWorkspaceScopeError as exc:
+        raise _scope_error_to_http_exception(
+            db, resolved_business_profile_id, exc
+        ) from exc
     except GoogleWorkspaceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     return PublishGoogleSheetOut(success=True, **result)
