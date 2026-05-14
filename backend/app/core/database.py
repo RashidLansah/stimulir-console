@@ -8,6 +8,15 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+
+def _is_closed_connection_cleanup_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return (
+        "underlying connection is closed" in text
+        or "connection is closed" in text
+        or "cannot call transaction.rollback" in text
+    )
+
 database_url = (settings.DATABASE_URL or "").strip()
 if (
     (database_url.startswith('"') and database_url.endswith('"'))
@@ -95,7 +104,7 @@ else:
         "command_timeout": 30,
         "statement_cache_size": 0,
         "server_settings": {
-            "idle_in_transaction_session_timeout": "30000",
+            "idle_in_transaction_session_timeout": str(settings.DB_IDLE_IN_TRANSACTION_TIMEOUT_MS),
         },
     }
     if database_ssl_mode:
@@ -114,6 +123,97 @@ def get_pool_status() -> dict:
         "max_overflow": max_overflow,
     }
 
+
+def pool_saturation_ratio() -> float:
+    """Return a 0..1 saturation ratio for the connection pool.
+
+    Pool capacity is ``pool_size + max_overflow``. In-use connections are
+    ``_checked_out``. Used as a saturation signal so we can log a warning
+    + emit a metric before requests start timing out waiting for a slot.
+    """
+    pool = engine.pool
+    checked_out = float(getattr(pool, "_checked_out", 0) or 0)
+    capacity = float((getattr(pool, "size", 0) or 0) + (max_overflow or 0))
+    if capacity <= 0:
+        return 0.0
+    return min(1.0, checked_out / capacity)
+
+
+async def db_ping(*, timeout_seconds: float = 2.0) -> tuple[bool, str | None]:
+    """Exercise the asyncpg connect path with a real ``SELECT 1``.
+
+    Used by the ``/ready`` readiness probe and the startup gate so a pod
+    that can't actually reach the database fails out of rotation instead
+    of black-holing user traffic. Bounded by ``timeout_seconds`` because
+    a hung asyncpg connect can otherwise stall the probe indefinitely.
+
+    Returns ``(True, None)`` on success or ``(False, "<error message>")``
+    so the caller can log/log+exit/log+503 as it sees fit.
+    """
+    import asyncio
+
+    from sqlalchemy import text as _sa_text
+
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            async with AsyncSessionLocal() as session:
+                result = await session.execute(_sa_text("SELECT 1"))
+                row = result.scalar_one_or_none()
+                if int(row or 0) != 1:
+                    return (False, f"unexpected SELECT 1 result: {row!r}")
+                return (True, None)
+    except asyncio.TimeoutError:
+        return (False, f"timed out after {timeout_seconds:.1f}s")
+    except Exception as exc:  # noqa: BLE001
+        return (False, f"{type(exc).__name__}: {exc}")
+
+
+async def wait_for_database_ready(
+    *,
+    max_attempts: int = 10,
+    initial_backoff_seconds: float = 0.5,
+    max_backoff_seconds: float = 5.0,
+    probe_timeout_seconds: float = 2.0,
+) -> bool:
+    """Block until ``db_ping`` succeeds or all retries are exhausted.
+
+    Called from the FastAPI lifespan on startup so a pod that can't open
+    a connection (wrong env, VPC route flake, Postgres `max_connections`
+    saturated mid-rollout) exits and lets the orchestrator restart it
+    instead of joining the load balancer half-broken. Returns ``True``
+    if the database became reachable, ``False`` after all retries fail.
+    """
+    import asyncio
+
+    backoff = initial_backoff_seconds
+    last_error: str | None = None
+    for attempt in range(1, max_attempts + 1):
+        ok, err = await db_ping(timeout_seconds=probe_timeout_seconds)
+        if ok:
+            if attempt > 1:
+                logger.info(
+                    "database became reachable on attempt %d/%d",
+                    attempt,
+                    max_attempts,
+                )
+            return True
+        last_error = err
+        logger.warning(
+            "database ping failed (attempt %d/%d): %s",
+            attempt,
+            max_attempts,
+            err,
+        )
+        if attempt < max_attempts:
+            await asyncio.sleep(backoff)
+            backoff = min(max_backoff_seconds, backoff * 2)
+    logger.error(
+        "database not reachable after %d attempts; last error: %s",
+        max_attempts,
+        last_error,
+    )
+    return False
+
 # Create async session factory
 AsyncSessionLocal = sessionmaker(
     engine,
@@ -128,7 +228,12 @@ async def get_db():
         try:
             yield session
         finally:
-            await session.close()
+            try:
+                await session.close()
+            except Exception as exc:
+                if not _is_closed_connection_cleanup_error(exc):
+                    raise
+                logger.warning("Suppressed closed database connection during request session cleanup: %s", exc)
 
 
 @asynccontextmanager
@@ -145,7 +250,17 @@ async def get_async_session():
         try:
             yield session
         except Exception:
-            await session.rollback()
+            try:
+                await session.rollback()
+            except Exception as rollback_exc:
+                if not _is_closed_connection_cleanup_error(rollback_exc):
+                    raise
+                logger.warning("Suppressed closed database connection during rollback cleanup: %s", rollback_exc)
             raise
         finally:
-            await session.close()
+            try:
+                await session.close()
+            except Exception as close_exc:
+                if not _is_closed_connection_cleanup_error(close_exc):
+                    raise
+                logger.warning("Suppressed closed database connection during session cleanup: %s", close_exc)

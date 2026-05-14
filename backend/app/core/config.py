@@ -39,6 +39,43 @@ class Settings(BaseSettings):
     # env (DB_POOL_PRE_PING=true) if you hit "connection was closed" mid-tx.
     DB_POOL_PRE_PING: bool = False
     DB_MAX_POOL_CONN_LIFETIME: int = 60  # Max lifetime in seconds
+    # Keep this above normal agent/LLM stream duration. Request-scoped sessions
+    # are being retired, but active prod streams can still exceed 30 seconds.
+    DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: int = 300000
+
+    # ============================================
+    # Scale-out + readiness probe knobs
+    # ============================================
+    # Startup gate: lifespan probes the database before accepting
+    # traffic. A pod that can't open a connection (bad env, VPC route
+    # flake, Postgres at max_connections mid-rollout) exits and lets the
+    # orchestrator restart it instead of joining the load balancer
+    # half-broken. Tune retries down for snappier rollouts, up for
+    # noisier infra.
+    STARTUP_DB_PROBE_MAX_ATTEMPTS: int = 10
+    STARTUP_DB_PROBE_INITIAL_BACKOFF: float = 0.5
+    STARTUP_DB_PROBE_MAX_BACKOFF: float = 5.0
+    STARTUP_DB_PROBE_TIMEOUT: float = 2.0
+
+    # /ready probe knobs.
+    #
+    # Saturation warning is a logger.warning; saturation fail is a 503
+    # so the load balancer evicts a saturated pod before queries start
+    # timing out waiting for a pool slot.
+    #
+    # The right knob to tune when you scale replicas:
+    #   max_connections >= (DB_POOL_SIZE + DB_MAX_OVERFLOW) * workers * replicas
+    # Supabase Pro defaults to 200. At DB_POOL_SIZE=10, DB_MAX_OVERFLOW=10
+    # (20 per process), that's 10 process-slots across all roles before
+    # you start failing connect(). At >10 replicas with multiple workers,
+    # *drop* DB_POOL_SIZE rather than racing the ceiling.
+    READY_DB_PROBE_TIMEOUT: float = 2.0
+    READY_POOL_SATURATION_WARN: float = 0.90
+    READY_POOL_SATURATION_FAIL: float = 0.98
+    # Set true once Redis is a hard dependency (cache eviction logic
+    # depends on it). Default false because the existing local-fallback
+    # cache keeps the API serviceable when Redis is briefly unavailable.
+    READY_REQUIRE_REDIS: bool = False
 
     # Redis
     REDIS_URL: str = "redis://localhost:6379"
@@ -336,6 +373,7 @@ class Settings(BaseSettings):
         "https://www.googleapis.com/auth/calendar.events "
         "https://www.googleapis.com/auth/drive.file"
     )
+    GOOGLE_OAUTH_ALLOW_EXTRA_SCOPES: bool = False
     GOOGLE_OAUTH_REDIRECT_URI: str = ""
 
     # ============================================

@@ -2676,22 +2676,32 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         break;
 
       case 'stream_reset':
-        // Verifier-driven retry: clear the failed attempt's content +
-        // text parts from the assistant message so the retry's deltas
-        // don't concatenate onto the corrupted prior reply. Status
-        // rows, tool calls, ext-app cards, and reasoning blocks stay
-        // — they're the audit trail. The next item.delta starts the
-        // assistant text from scratch.
+        // Verifier-driven retry: clear the failed attempt's content
+        // (text + reasoning + analysis) so the retry's deltas don't
+        // stack onto the corrupted prior reply. Status rows, tool
+        // calls, ext-app cards, and file refs stay — those are the
+        // audit trail of what the supervisor + capabilities did. The
+        // retry's reasoning_start will then create the single
+        // reasoning lane the user expects.
         if (event.messageId) {
           setMessages(prev => prev.map(msg => {
             if (msg.id !== event.messageId) return msg;
             const parts = (msg.contentParts || []).filter(
-              (p) => p.type !== 'text',
+              (p) => p.type !== 'text'
+                && p.type !== 'reasoning'
+                && p.type !== 'analysis',
             );
             return {
               ...msg,
               content: '',
               contentParts: parts,
+              // Reset the thinking timer + activity affordance so the
+              // retry's reasoning lane renders as a fresh "Reasoning"
+              // chip, not a continuation of attempt-1's elapsed time.
+              thinkingStartedAt: undefined,
+              thinkingDurationMs: undefined,
+              activity: undefined,
+              activityStartedAt: undefined,
             };
           }));
         }

@@ -155,6 +155,7 @@ resource "aws_ecs_task_definition" "service" {
           if v != null && trimspace(tostring(v)) != ""
         ]
         portMappings = lookup(container, "port_mappings", [])
+        stopTimeout  = lookup(container, "stop_timeout", 60)
         logConfiguration = {
           logDriver = "awslogs"
           options = {
@@ -192,6 +193,7 @@ resource "aws_ecs_service" "service" {
   task_definition                   = aws_ecs_task_definition.service[each.key].arn
   desired_count                     = lookup(each.value, "desired_count", 1)
   launch_type                       = "FARGATE"
+  enable_execute_command            = lookup(each.value, "enable_execute_command", false)
   health_check_grace_period_seconds = lookup(each.value, "health_check_grace_period_seconds", null)
 
   network_configuration {
@@ -207,6 +209,14 @@ resource "aws_ecs_service" "service" {
     lookup(each.value, "target_group_arn", null) == null && lookup(each.value, "load_balancers", null) == null ? 50 : 100
   )
   deployment_maximum_percent = lookup(each.value, "deployment_maximum_percent", 200)
+
+  dynamic "deployment_circuit_breaker" {
+    for_each = lookup(each.value, "deployment_circuit_breaker", null) == null ? [] : [lookup(each.value, "deployment_circuit_breaker", null)]
+    content {
+      enable   = lookup(deployment_circuit_breaker.value, "enable", true)
+      rollback = lookup(deployment_circuit_breaker.value, "rollback", true)
+    }
+  }
 
   dynamic "load_balancer" {
     for_each = lookup(each.value, "load_balancers", null) != null ? each.value.load_balancers : (

@@ -215,17 +215,13 @@ def _retry_google_oauth_secret_preload() -> None:
 def google_capability_scopes() -> list[str]:
     """Return the required capability scopes for Google Workspace.
 
-    `GOOGLE_WORKSPACE_REQUIRED_SCOPES` is the non-negotiable baseline — the
-    env var `GOOGLE_OAUTH_SCOPES` may *extend* the set (e.g. opt-in to broader
-    permissions) but never shrink below the required core. Previously the env
-    var fully overrode the hardcoded tuple, which silently dropped newly added
-    scopes (like `drive.file`) in environments whose env var pre-dated the
-    change — the resulting token would 403 on Drive uploads and `missing_scopes`
-    would falsely report an empty diff.
+    `GOOGLE_WORKSPACE_REQUIRED_SCOPES` is the non-negotiable baseline.
+    Stale env/secrets must not silently re-expand consent back to broad
+    Docs/Sheets scopes; extras are opt-in via GOOGLE_OAUTH_ALLOW_EXTRA_SCOPES.
     """
     raw = str(settings.GOOGLE_OAUTH_SCOPES or "").strip()
     required = list(GOOGLE_WORKSPACE_REQUIRED_SCOPES)
-    if not raw:
+    if not raw or not bool(getattr(settings, "GOOGLE_OAUTH_ALLOW_EXTRA_SCOPES", False)):
         return required
     env_parts = [part.strip() for part in re.split(r"[\s,]+", raw) if part.strip()]
     # Union (preserving order: required first, then any extra env entries).

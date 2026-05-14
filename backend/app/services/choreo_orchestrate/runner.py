@@ -276,6 +276,10 @@ def _synthetic_failure_handoff(
             exit_code=err.exit_code,
         )
     )
+    # Propagate any structured evidence the spawner attached (e.g.
+    # ``choreo_retry`` from a verifier capability's diagnosis) so the
+    # runner's retry-hint loop sees it on the synthetic handoff.
+    extra_evidence = dict(getattr(err, "evidence", None) or {})
     return Handoff(
         session_id=session_id,
         target=task.name,
@@ -291,6 +295,7 @@ def _synthetic_failure_handoff(
             f"retry_strategy: {classification.retry_strategy.value}",
             f"error_type: {err.error_type}" if err.error_type else "error_type: (unknown)",
         ],
+        evidence=extra_evidence,
         started_at=started_at,
         finished_at=datetime.now(timezone.utc),
     )

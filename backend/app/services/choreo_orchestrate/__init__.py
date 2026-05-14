@@ -61,6 +61,11 @@ from app.services.choreo_orchestrate.llm_spawner import (
     LLMSpawner,
     parse_handoff_text,
 )
+from app.services.choreo_orchestrate.handler_retry_glue import (
+    consume_retry_hint,
+    diagnose_for_evidence,
+    format_retry_hint_block,
+)
 from app.services.choreo_orchestrate.retry_hint import (
     CHOREO_RETRY_EVIDENCE_KEY,
     FAILURE_MODES,
@@ -127,7 +132,10 @@ __all__ = [
     "build_growth_worker_plan",
     "build_retry_hint",
     "CHOREO_RETRY_EVIDENCE_KEY",
+    "consume_retry_hint",
     "detect_extapp_failure",
+    "diagnose_for_evidence",
+    "format_retry_hint_block",
     "detect_incomplete_text",
     "detect_malformed_json",
     "detect_missing_artifact",

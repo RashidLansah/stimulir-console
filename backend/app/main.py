@@ -2,7 +2,7 @@ import logging
 import sys
 import traceback
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -22,8 +22,13 @@ from app.services.runtime_launcher import (
     sync_prompts,
 )
 from app.services.adapter_runtime_sync import sync_active_adapter_manifests_to_hybrie
-from asyncpg.exceptions import CannotConnectNowError
 from sqlalchemy.exc import DisconnectionError, OperationalError, TimeoutError as SQLAlchemyTimeoutError
+
+try:
+    from asyncpg.exceptions import CannotConnectNowError
+except Exception:  # pragma: no cover - defensive fallback for partial test stubs
+    class CannotConnectNowError(Exception):
+        pass
 
 # Configure logging so app/choreo loggers output to stderr (visible in uvicorn)
 logging.basicConfig(
@@ -41,6 +46,31 @@ async def lifespan(app: FastAPI):
     """Manage application lifespan for API and role-driven background workers."""
     global runtime_tasks
     logger.info("Application startup with APP_ROLE=%s", APP_ROLE)
+
+    # Startup gate: probe the database before accepting traffic. A pod
+    # that can't reach Postgres (bad env, VPC routing flake, pooler at
+    # ``max_connections`` mid-rollout) exits and lets the orchestrator
+    # restart it instead of joining the load balancer half-broken and
+    # 403-ing every authenticated request.
+    if includes_role(APP_ROLE, "api"):
+        from app.core.database import wait_for_database_ready
+
+        startup_db_ok = await wait_for_database_ready(
+            max_attempts=int(getattr(settings, "STARTUP_DB_PROBE_MAX_ATTEMPTS", 10)),
+            initial_backoff_seconds=float(getattr(settings, "STARTUP_DB_PROBE_INITIAL_BACKOFF", 0.5)),
+            max_backoff_seconds=float(getattr(settings, "STARTUP_DB_PROBE_MAX_BACKOFF", 5.0)),
+            probe_timeout_seconds=float(getattr(settings, "STARTUP_DB_PROBE_TIMEOUT", 2.0)),
+        )
+        if not startup_db_ok:
+            logger.critical(
+                "Database not reachable at startup. Refusing to accept traffic. "
+                "Process will exit so the orchestrator can reschedule this pod."
+            )
+            # Non-zero exit: k8s/ECS will mark the pod as failed and
+            # schedule a replacement. Better than a half-up pod that
+            # passes ``/livez`` but 403s every real request.
+            import os
+            os._exit(1)
 
     if includes_role(APP_ROLE, "api") or includes_role(APP_ROLE, "scheduler"):
         await sync_prompts()
@@ -292,6 +322,104 @@ async def liveness_check():
     """Lightweight liveness probe for container healthchecks and local startup."""
     return {
         "status": "ok",
+        "version": settings.APP_VERSION or "dev",
+        "app_role": APP_ROLE,
+    }
+
+
+@app.get("/ready")
+async def readiness_check(response: Response):
+    """Strict readiness probe.
+
+    Unlike ``/livez`` (process-alive) and ``/health`` (rich diagnostic
+    payload that always returns 200), this endpoint:
+
+      * Actually issues a ``SELECT 1`` through the asyncpg connect path,
+        bounded by a short timeout. A pod that can't open a database
+        connection — which is the real failure mode that caused our
+        production 403s — gets a 503 here so the load balancer evicts
+        it from rotation instead of black-holing user traffic.
+      * Reports pool saturation so an at-capacity pod can be observed
+        even when individual requests are still completing.
+      * Optionally probes Redis when the cache layer is configured.
+
+    Returns 200 with ``{"status": "ready", ...}`` when all checks pass,
+    or 503 with ``{"status": "degraded", "reasons": [...]}`` otherwise.
+    Wire this as the k8s readinessProbe (or the equivalent on ECS / Cloud
+    Run) so degraded pods stop receiving traffic without staff action.
+    """
+    from app.core.database import db_ping, get_pool_status, pool_saturation_ratio
+
+    reasons: list[str] = []
+
+    # 1. Real DB connect probe — the failure mode the existing /health
+    #    misses because it only reads pool metadata.
+    db_ok, db_err = await db_ping(
+        timeout_seconds=float(getattr(settings, "READY_DB_PROBE_TIMEOUT", 2.0)),
+    )
+    if not db_ok:
+        reasons.append(f"database: {db_err}")
+
+    # 2. Pool saturation — surface as a degraded signal so a saturated
+    #    pod sheds traffic before queries start timing out waiting for a
+    #    slot. Configurable so the threshold can be tuned per cluster.
+    saturation = pool_saturation_ratio()
+    saturation_warn_at = float(
+        getattr(settings, "READY_POOL_SATURATION_WARN", 0.90)
+    )
+    saturation_fail_at = float(
+        getattr(settings, "READY_POOL_SATURATION_FAIL", 0.98)
+    )
+    if saturation >= saturation_fail_at:
+        reasons.append(
+            f"db_pool_saturation={saturation:.2f} >= "
+            f"fail_threshold={saturation_fail_at:.2f}"
+        )
+    elif saturation >= saturation_warn_at:
+        logger.warning(
+            "DB pool saturation high: %.2f (warn>=%.2f, fail>=%.2f) — "
+            "consider scaling replicas or trimming DB_POOL_SIZE",
+            saturation,
+            saturation_warn_at,
+            saturation_fail_at,
+        )
+
+    # 3. Redis probe (best-effort). Cache is not strictly required for
+    #    auth, but a failing Redis often correlates with broader infra
+    #    issues — log it but don't fail readiness on Redis alone unless
+    #    the explicit knob is set.
+    redis_ok = True
+    redis_err: str | None = None
+    if getattr(settings, "READY_REQUIRE_REDIS", False):
+        try:
+            from app.core.cache import get_redis
+            redis = await get_redis()
+            ping = getattr(redis, "ping", None)
+            if ping is not None:
+                pong = await ping()
+                if not pong:
+                    redis_ok = False
+                    redis_err = "redis ping returned falsy"
+        except Exception as exc:  # noqa: BLE001
+            redis_ok = False
+            redis_err = f"{type(exc).__name__}: {exc}"
+        if not redis_ok:
+            reasons.append(f"redis: {redis_err}")
+
+    if reasons:
+        response.status_code = 503
+        return {
+            "status": "degraded",
+            "reasons": reasons,
+            "db_pool_saturation": round(saturation, 3),
+            "pool": get_pool_status(),
+            "version": settings.APP_VERSION or "dev",
+            "app_role": APP_ROLE,
+        }
+    return {
+        "status": "ready",
+        "db_pool_saturation": round(saturation, 3),
+        "pool": get_pool_status(),
         "version": settings.APP_VERSION or "dev",
         "app_role": APP_ROLE,
     }

@@ -170,6 +170,32 @@ def test_get_frontend_chat_session_by_id_allows_member_owner():
     assert response.json()["id"] == str(chat.id)
 
 
+def test_get_frontend_chat_session_by_id_uses_branch_aware_loader(monkeypatch):
+    user_id = uuid4()
+    chat = _chat(operation_owner_id=user_id)
+    chat.branches = []
+    fake_db = SimpleNamespace(execute=AsyncMock())
+    called = False
+
+    async def _fake_loader(*, session_id, db, current_user, db_user):
+        nonlocal called
+        called = True
+        assert session_id == chat.id
+        assert db is fake_db
+        assert current_user["id"] == str(user_id)
+        return chat, user_id, str(chat.id)
+
+    monkeypatch.setattr(chat_sessions, "_load_owned_frontend_chat_by_id", _fake_loader)
+
+    app = _build_app(fake_db, user_id)
+    with TestClient(app) as client:
+        response = client.get(f"/api/v1/chat-sessions/frontend/{chat.id}")
+
+    assert response.status_code == 200
+    assert called is True
+    fake_db.execute.assert_not_awaited()
+
+
 def test_get_frontend_chat_session_by_id_rejects_profile_member_without_owner_match():
     user_id = uuid4()
     profile_id = uuid4()

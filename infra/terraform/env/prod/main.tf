@@ -243,8 +243,13 @@ locals {
       port                              = 8000
       container_port                    = 8000
       desired_count                     = var.api_desired_count
+      enable_execute_command            = true
       health_check_grace_period_seconds = 180
       target_group_arn                  = module.alb.api_target_group_arn
+      deployment_circuit_breaker = {
+        enable   = true
+        rollback = true
+      }
       # Redis sidecar shares localhost network with the API container.
       # REDIS_URL=redis://localhost:6379 in the backend connects to this sidecar.
       containers = [
@@ -615,11 +620,17 @@ module "acm_cloudfront" {
 module "alb" {
   source = "../../modules/alb"
 
-  name              = local.name_prefix
-  vpc_id            = module.vpc.vpc_id
-  public_subnet_ids = module.vpc.public_subnet_ids
-  certificate_arn   = local.api_listener_certificate_arn
-  tags              = local.tags
+  name                                  = local.name_prefix
+  vpc_id                                = module.vpc.vpc_id
+  public_subnet_ids                     = module.vpc.public_subnet_ids
+  certificate_arn                       = local.api_listener_certificate_arn
+  api_health_check_path                 = "/ready"
+  api_health_check_interval             = 15
+  api_health_check_timeout              = 5
+  api_health_check_healthy_threshold    = 2
+  api_health_check_unhealthy_threshold  = 2
+  api_target_group_deregistration_delay = 60
+  tags                                  = local.tags
 }
 
 resource "aws_lb_target_group" "agent_auth_ui" {

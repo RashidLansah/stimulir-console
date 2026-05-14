@@ -1436,29 +1436,13 @@ async def get_frontend_chat_session_by_id(
     current_user: dict = Depends(deps.get_current_user),
     db_user=Depends(rbac.get_db_user),
 ):
-    stmt = (
-        select(AgentChat)
-        .where(AgentChat.id == session_id)
-        .options(
-            selectinload(AgentChat.messages).selectinload(AgentMessage.tool_calls),
-            selectinload(AgentChat.business_operation),
-        )
+    chat, _user_id, session_key = await _load_owned_frontend_chat_by_id(
+        session_id=session_id,
+        db=db,
+        current_user=current_user,
+        db_user=db_user,
     )
-    chat = (await db.execute(stmt)).scalar_one_or_none()
-    if chat is None:
-        raise HTTPException(status_code=404, detail="Chat session not found")
-
-    user_id = UUID(current_user["id"])
-    is_superadmin = bool(getattr(db_user, "is_superadmin", False))
-    if not is_superadmin:
-        if chat.business_profile_id:
-            memberships = await _member_profile_ids(db, user_id)
-            if chat.business_profile_id not in memberships:
-                raise HTTPException(status_code=403, detail="Not a member of this business profile")
-        if not _frontend_session_belongs_to_user(chat, user_id):
-            raise HTTPException(status_code=403, detail="Not allowed to restore this chat session")
-
-    return _to_frontend_session(chat, session_key=str(chat.id))
+    return _to_frontend_session(chat, session_key=session_key)
 
 
 @router.post("/frontend/{session_id}/artifacts", response_model=PersistArtifactResponse)

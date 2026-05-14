@@ -339,9 +339,17 @@ class CapabilitiesGatewaySpawner:
             )
 
         if not _result_is_success(result):
+            # Propagate any verifier-emitted ``choreo_retry`` diagnosis
+            # through to the runner so the synthetic failure handoff
+            # carries it as evidence and the retry-hint loop can fire.
+            failure_evidence: dict[str, Any] = {}
+            choreo_retry = result.get("choreo_retry")
+            if isinstance(choreo_retry, dict):
+                failure_evidence["choreo_retry"] = choreo_retry
             raise SpawnerError(
                 _extract_error_text(result),
                 error_type=_classify_error_type(result),
+                evidence=failure_evidence or None,
             )
 
         return Handoff(

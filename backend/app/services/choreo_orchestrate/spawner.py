@@ -30,12 +30,20 @@ class SpawnerError(Exception):
         error_type: str = "",
         duration_seconds: float | None = None,
         exit_code: int | None = None,
+        evidence: dict | None = None,
     ) -> None:
         super().__init__(message)
         self.error_text: str = message
         self.error_type: str = error_type
         self.duration_seconds: float | None = duration_seconds
         self.exit_code: int | None = exit_code
+        # Optional structured evidence the spawner wants the runner to
+        # carry onto the synthetic failure handoff. Verifier capabilities
+        # use this to surface a ``choreo_retry`` diagnosis so the runner's
+        # verifier→worker retry-hint loop can fire without needing a
+        # separate protocol for "verifier ran successfully but said the
+        # work was bad".
+        self.evidence: dict = dict(evidence or {})
 
 
 class Spawner(Protocol):

@@ -161,6 +161,18 @@ def _local_channel_identities() -> Dict[str, Any]:
     }
 
 
+def _local_whatsapp_status(error: str | None = None) -> Dict[str, Any]:
+    configured = _has_whatsapp_runtime_config()
+    return {
+        "provider": "whatsapp",
+        "configured": configured,
+        "connected": False,
+        "ready": False,
+        "status": "unavailable" if configured else "not_configured",
+        "error": error,
+    }
+
+
 def _frontend_callback_redirect(
     *,
     provider: str,
@@ -1262,7 +1274,17 @@ async def send_message(request: Request, current_user: dict = Depends(deps.get_c
 @router.get("/channels/whatsapp/status")
 async def get_whatsapp_status(current_user: dict = Depends(deps.get_current_user)):
     client = AgentPingClient()
-    return await client.get_whatsapp_status()
+    try:
+        return await client.get_whatsapp_status()
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code if exc.response is not None else None
+        if status_code not in {404, 502, 503, 504}:
+            raise
+        logger.warning("Agent-ping WhatsApp status unavailable (%s); serving local fallback", status_code)
+        return _local_whatsapp_status(error=f"agent_ping_status_{status_code or 'unavailable'}")
+    except httpx.RequestError as exc:
+        logger.warning("Agent-ping WhatsApp status request failed; serving local fallback: %s", exc)
+        return _local_whatsapp_status(error="agent_ping_unreachable")
 
 
 @router.get("/channels/{provider}/connection-status")

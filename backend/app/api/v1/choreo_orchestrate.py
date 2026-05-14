@@ -767,7 +767,6 @@ async def _handoff_event_stream(
 )
 async def stream_plan_events_endpoint(
     plan_id: UUID,
-    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ) -> StreamingResponse:
     """SSE stream of handoff events for a single plan. Events:
@@ -784,35 +783,36 @@ async def stream_plan_events_endpoint(
     user_id = _coerce_user_uuid(current_user)
     repo = ChoreoOrchestrateRepository()
 
-    try:
-        plan_bp_id = await repo.get_plan_business_profile_id(db, plan_id)
-        plan_user_id = await repo.get_plan_user_id(db, plan_id)
-    except Exception as exc:
-        message = str(exc).lower()
-        if "no row" in message or "no result" in message:
+    async with get_async_session() as db:
+        try:
+            plan_bp_id = await repo.get_plan_business_profile_id(db, plan_id)
+            plan_user_id = await repo.get_plan_user_id(db, plan_id)
+        except Exception as exc:
+            message = str(exc).lower()
+            if "no row" in message or "no result" in message:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"plan {plan_id} not found",
+                ) from exc
+            logger.exception("choreo_orchestrate: failed to resolve plan %s", plan_id)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="failed to load plan",
+            ) from exc
+
+        if plan_bp_id is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"plan {plan_id} not found",
-            ) from exc
-        logger.exception("choreo_orchestrate: failed to resolve plan %s", plan_id)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="failed to load plan",
-        ) from exc
+            )
 
-    if plan_bp_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"plan {plan_id} not found",
+        await _assert_user_owns_plan(
+            db,
+            plan_id=plan_id,
+            plan_bp_id=plan_bp_id,
+            plan_user_id=plan_user_id,
+            caller_user_id=user_id,
         )
-
-    await _assert_user_owns_plan(
-        db,
-        plan_id=plan_id,
-        plan_bp_id=plan_bp_id,
-        plan_user_id=plan_user_id,
-        caller_user_id=user_id,
-    )
 
     return StreamingResponse(
         _handoff_event_stream(plan_id),

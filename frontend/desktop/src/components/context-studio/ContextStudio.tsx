@@ -1418,7 +1418,24 @@ function QueuedChatRunLane({
   onDelete: (runId: string) => Promise<void>;
   onAdvance: (runId: string) => Promise<void>;
 }) {
-  const visibleRuns = runs.filter((run) => String(run.status || '').toLowerCase() === 'queued');
+  // Render in FIFO order (lowest queue_position first) so the
+  // soon-to-run message sits on top and matches the #N badge order
+  // the user sees. The API can return queued runs in either creation
+  // order or reverse-chronological depending on the source, so we
+  // sort here for a stable surface.
+  const visibleRuns = runs
+    .filter((run) => String(run.status || '').toLowerCase() === 'queued')
+    .slice()
+    .sort((a, b) => {
+      const ap = Number(a.queue_position ?? 0);
+      const bp = Number(b.queue_position ?? 0);
+      if (ap !== bp) return ap - bp;
+      // Tie-break: created_at if available so newly-inserted runs
+      // sharing a queue position fall in deterministic order.
+      const at = String(a.created_at || '');
+      const bt = String(b.created_at || '');
+      return at.localeCompare(bt);
+    });
   if (visibleRuns.length === 0) return null;
 
   return (
