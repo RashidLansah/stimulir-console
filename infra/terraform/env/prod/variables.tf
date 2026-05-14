@@ -160,7 +160,7 @@ variable "service_discovery_namespace" {
 
 variable "api_desired_count" {
   type    = number
-  default = 1
+  default = 2
 }
 
 variable "code_runtime_desired_count" {

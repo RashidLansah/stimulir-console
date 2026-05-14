@@ -4,9 +4,8 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import sessionmaker
 
 from app.api.v1.integrations import (
     _ensure_integration_alert,
@@ -17,11 +16,12 @@ from app.api.v1.integrations import (
 )
 from app.api.v1.notifications import create_notification
 from app.core.config import settings
-from app.core.database import engine, get_async_session
+from app.core.database import get_async_session
 from app.models.integration import AlertSeverity, AlertType, ConnectionSource, ConnectionStatus, IntegrationConnection
 from app.models.notification import NotificationPriority, NotificationType
 from app.models.open_banking import OpenBankingConnection
 from app.models.user import ProfileMember, User, UserRole
+from app.services.singleton_leader import run_with_pg_advisory_lock
 
 logger = logging.getLogger(__name__)
 
@@ -211,17 +211,13 @@ async def run_loop() -> None:
 
     poll_interval = max(300, int(getattr(settings, "TRUELAYER_CONSENT_REMINDER_POLL_INTERVAL_SECONDS", 3600) or 3600))
     lock_id = int(getattr(settings, "TRUELAYER_CONSENT_REMINDER_LEADER_LOCK_ID", 438724) or 438724)
+    retry_interval = max(
+        1.0,
+        float(getattr(settings, "RUNTIME_SINGLETON_LEADER_RETRY_SECONDS", 15.0) or 15.0),
+    )
     logger.info("TrueLayer consent reminder scheduler starting (poll=%ss lock_id=%s)", poll_interval, lock_id)
 
-    async_session_factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    lock_session = async_session_factory()
-    try:
-        result = await lock_session.execute(select(func.pg_try_advisory_lock(lock_id)))
-        if not bool(result.scalar()):
-            logger.info("TrueLayer consent reminder scheduler not elected leader; exiting")
-            return
-
-        logger.info("TrueLayer consent reminder scheduler acquired leader lock")
+    async def _leader_loop() -> None:
         while True:
             try:
                 summary = await process_truelayer_consent_reminders()
@@ -234,6 +230,10 @@ async def run_loop() -> None:
                 logger.exception("TrueLayer consent reminder scheduler failed")
 
             await asyncio.sleep(poll_interval)
-    finally:
-        logger.info("TrueLayer consent reminder scheduler releasing leader lock")
-        await lock_session.close()
+
+    await run_with_pg_advisory_lock(
+        name="TrueLayer consent reminder scheduler",
+        lock_id=lock_id,
+        runner=_leader_loop,
+        retry_interval_seconds=retry_interval,
+    )

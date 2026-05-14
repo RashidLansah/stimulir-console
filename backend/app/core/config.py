@@ -77,6 +77,23 @@ class Settings(BaseSettings):
     # cache keeps the API serviceable when Redis is briefly unavailable.
     READY_REQUIRE_REDIS: bool = False
 
+    # Multi-replica singleton leadership.
+    # Replica-local scheduler/dispatcher loops that must run exactly once
+    # across the fleet compete on PostgreSQL advisory locks instead of being
+    # topology-split into separate ECS services.
+    RUNTIME_SINGLETON_LEADER_RETRY_SECONDS: float = 15.0
+    EXPERIMENT_SCHEDULER_LEADER_LOCK_ID: int = 438726
+    NOTIFICATION_DISPATCHER_LEADER_LOCK_ID: int = 438727
+    SKILL_FEEDBACK_DISPATCHER_LEADER_LOCK_ID: int = 438728
+    PENDING_CONFIRMATION_RESOLUTION_LEADER_LOCK_ID: int = 438729
+    PENDING_SKILL_EXECUTION_RESOLUTION_LEADER_LOCK_ID: int = 438730
+    DEGRADED_SKILL_RECHECKER_LEADER_LOCK_ID: int = 438731
+    ADAPTER_GENERATION_DISPATCHER_LEADER_LOCK_ID: int = 438732
+    SCHEDULE_TICKER_LEADER_LOCK_ID: int = 438733
+    SIGNUP_ONBOARDING_SCHEDULER_LEADER_LOCK_ID: int = 438734
+    LINEAR_INGESTION_LEADER_LOCK_ID: int = 438735
+    OPS_OUTBOX_DISPATCHER_LEADER_LOCK_ID: int = 438736
+
     # Redis
     REDIS_URL: str = "redis://localhost:6379"
 

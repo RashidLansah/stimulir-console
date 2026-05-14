@@ -258,8 +258,8 @@ locals {
           image = "${try(module.ecr.repository_urls["stimulir-api"], "")}:${var.image_tag}"
           environment = merge(local.runtime_env_base, {
             APP_ROLE         = "all"
-            DB_POOL_SIZE     = "30"
-            DB_MAX_OVERFLOW  = "30"
+            DB_POOL_SIZE     = "10"
+            DB_MAX_OVERFLOW  = "10"
             DB_POOL_TIMEOUT  = "30"
             DB_POOL_PRE_PING = "true"
             REDIS_URL        = "redis://localhost:6379"
@@ -308,9 +308,8 @@ locals {
         }
       ]
       autoscaling = {
-        min_capacity = 1
-        # Keep one API task when APP_ROLE=all to avoid duplicate background loops.
-        max_capacity       = 1
+        min_capacity       = 2
+        max_capacity       = 3
         cpu_target         = 55
         memory_target      = 70
         scale_in_cooldown  = 120
