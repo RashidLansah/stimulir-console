@@ -1,4 +1,6 @@
 """Tests for database connection - unit tests with mocking."""
+from types import SimpleNamespace
+
 import pytest
 
 
@@ -57,6 +59,56 @@ class TestDatabasePool:
 
         status = get_pool_status()
         assert "pool_size" in status or hasattr(status, 'get')
+
+    def test_pool_status_uses_callable_queue_pool_stats(self, monkeypatch):
+        """QueuePool-style methods must be called, not returned as method objects."""
+        from app.core import database as db_module
+
+        class _FakePool:
+            @staticmethod
+            def size():
+                return 10
+
+            @staticmethod
+            def checkedout():
+                return 3
+
+            @staticmethod
+            def checkedin():
+                return 7
+
+            @staticmethod
+            def overflow():
+                return 1
+
+        monkeypatch.setattr(db_module, "engine", SimpleNamespace(pool=_FakePool()))
+
+        status = db_module.get_pool_status()
+
+        assert status == {
+            "pool_size": 10,
+            "pool_checked_out": 3,
+            "pool_checked_in": 7,
+            "pool_overflow": 1,
+            "max_overflow": db_module.max_overflow,
+        }
+
+    def test_pool_saturation_ratio_uses_normalized_pool_stats(self, monkeypatch):
+        from app.core import database as db_module
+
+        class _FakePool:
+            @staticmethod
+            def size():
+                return 10
+
+            @staticmethod
+            def checkedout():
+                return 6
+
+        monkeypatch.setattr(db_module, "engine", SimpleNamespace(pool=_FakePool()))
+        monkeypatch.setattr(db_module, "max_overflow", 5)
+
+        assert db_module.pool_saturation_ratio() == pytest.approx(0.4)
 
 
 class TestDatabaseAsyncSession:

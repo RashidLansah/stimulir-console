@@ -112,14 +112,34 @@ else:
 
 engine = create_async_engine(database_url, **engine_kwargs)
 
+
+def _read_pool_stat(pool: object, *names: str) -> int:
+    """Return a normalized pool stat from either a public method or raw attr."""
+    for name in names:
+        value = getattr(pool, name, None)
+        if value is None:
+            continue
+        try:
+            resolved = value() if callable(value) else value
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("failed to read DB pool stat %s: %s", name, exc)
+            return 0
+        try:
+            return int(resolved or 0)
+        except (TypeError, ValueError):
+            logger.warning("unexpected DB pool stat %s value: %r", name, resolved)
+            return 0
+    return 0
+
+
 def get_pool_status() -> dict:
     """Get current connection pool status for monitoring."""
     pool = engine.pool
     return {
-        "pool_size": getattr(pool, 'size', 0),
-        "pool_checked_out": getattr(pool, '_checked_out', 0),
-        "pool_checked_in": getattr(pool, '_checked_in', 0),
-        "pool_overflow": getattr(pool, 'overflow', 0),
+        "pool_size": _read_pool_stat(pool, "size"),
+        "pool_checked_out": _read_pool_stat(pool, "checkedout", "_checked_out"),
+        "pool_checked_in": _read_pool_stat(pool, "checkedin", "_checked_in"),
+        "pool_overflow": _read_pool_stat(pool, "overflow"),
         "max_overflow": max_overflow,
     }
 
@@ -131,9 +151,9 @@ def pool_saturation_ratio() -> float:
     ``_checked_out``. Used as a saturation signal so we can log a warning
     + emit a metric before requests start timing out waiting for a slot.
     """
-    pool = engine.pool
-    checked_out = float(getattr(pool, "_checked_out", 0) or 0)
-    capacity = float((getattr(pool, "size", 0) or 0) + (max_overflow or 0))
+    status = get_pool_status()
+    checked_out = float(status["pool_checked_out"])
+    capacity = float(status["pool_size"] + (status["max_overflow"] or 0))
     if capacity <= 0:
         return 0.0
     return min(1.0, checked_out / capacity)

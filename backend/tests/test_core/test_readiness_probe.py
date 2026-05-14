@@ -14,6 +14,7 @@ Covers the scalable-deployment fix:
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -248,3 +249,48 @@ async def test_ready_endpoint_503_on_pool_saturation_fail(monkeypatch):
     body = resp.json()
     assert body["status"] == "degraded"
     assert any("db_pool_saturation" in r for r in body["reasons"])
+
+
+@pytest.mark.asyncio
+async def test_ready_endpoint_handles_callable_pool_stats(monkeypatch):
+    """The real pool helper path must work with QueuePool-style stat methods."""
+    from httpx import ASGITransport, AsyncClient
+
+    from app.core import database as db_module
+
+    class _FakePool:
+        @staticmethod
+        def size():
+            return 10
+
+        @staticmethod
+        def checkedout():
+            return 6
+
+        @staticmethod
+        def checkedin():
+            return 4
+
+        @staticmethod
+        def overflow():
+            return 1
+
+    async def fake_db_ping(*, timeout_seconds: float = 2.0):
+        return (True, None)
+
+    monkeypatch.setattr(db_module, "db_ping", fake_db_ping)
+    monkeypatch.setattr(db_module, "engine", SimpleNamespace(pool=_FakePool()))
+    monkeypatch.setattr(db_module, "max_overflow", 5)
+
+    from app.main import app
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/ready")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ready"
+    assert body["db_pool_saturation"] == 0.4
+    assert body["pool"]["pool_size"] == 10
+    assert body["pool"]["pool_checked_out"] == 6
