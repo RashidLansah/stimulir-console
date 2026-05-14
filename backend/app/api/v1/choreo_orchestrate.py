@@ -218,6 +218,40 @@ async def _assert_user_in_profile(
         )
 
 
+async def _assert_user_owns_plan(
+    db: AsyncSession,
+    *,
+    plan_id: UUID,
+    plan_bp_id: UUID,
+    plan_user_id: UUID | None,
+    caller_user_id: UUID,
+    not_found_status: int = status.HTTP_404_NOT_FOUND,
+) -> None:
+    """Strict per-tenant-user isolation for plan-touching endpoints.
+
+    Choreo runs are attributed at the user level (``choreo_plans.user_id``).
+    A teammate's plans must NOT leak into another user's surface — even
+    inside the same business profile. Pre-migration rows have
+    ``user_id IS NULL`` and are treated as not-yours (404) to be safe.
+
+    Always returns 404 (not 403) so the API doesn't reveal whether a
+    plan exists in someone else's space.
+    """
+    # Membership check first — if the caller isn't in the profile at all,
+    # 404 immediately (same as the cross-tenant case).
+    await _assert_user_in_profile(
+        db,
+        business_profile_id=plan_bp_id,
+        user_id=caller_user_id,
+        not_found_status=not_found_status,
+    )
+    if plan_user_id is None or plan_user_id != caller_user_id:
+        raise HTTPException(
+            status_code=not_found_status,
+            detail=f"plan {plan_id} not found",
+        )
+
+
 # =============================================================================
 # Choreo event emission helper
 # =============================================================================
@@ -312,6 +346,11 @@ async def publish_plan_endpoint(
         not_found_status=status.HTTP_403_FORBIDDEN,
     )
 
+    # Strict per-user attribution: the publisher is always the caller.
+    # Any spoofed plan.user_id in the payload is overridden — clients
+    # cannot publish a plan on someone else's behalf.
+    plan = plan.model_copy(update={"user_id": str(user_id)})
+
     repo = ChoreoOrchestrateRepository()
     try:
         plan_id = await repo.create_plan(db, plan)
@@ -337,9 +376,11 @@ async def list_plans_endpoint(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ) -> PlanListResponse:
-    """Recent plans scoped to a business profile. Used by the
-    workspace-level worker-status popover to surface choreo
-    orchestrator activity alongside the other worker lanes.
+    """Recent plans the **caller** initiated, scoped to one business
+    profile. Strict per-tenant-user isolation: a teammate's runs never
+    surface here, even within the same org. Pre-migration plans with
+    ``user_id IS NULL`` are also excluded (legacy rows have no proven
+    owner).
 
     `active_only=true` returns only plans whose state_json has at
     least one pending / running task and no raised andon stop.
@@ -358,11 +399,16 @@ async def list_plans_endpoint(
 
     items: list[PlanListItem] = []
 
+    # Strict per-tenant-user isolation: always filter to the caller's
+    # plans and drop legacy unattributed rows (user_id IS NULL).
+    mine_filter = (ChoreoPlanRow.user_id == user_id,)
+
     if active_only:
         active_filter = (
             ChoreoPlanRow.business_profile_id == business_profile_id,
             ChoreoPlanRow.andon.is_(False),
             _active_plan_jsonpath_filter(ChoreoPlanRow.state_json),
+            *mine_filter,
         )
         active_count = int(
             (
@@ -395,12 +441,16 @@ async def list_plans_endpoint(
                 )
             )
     else:
+        base_filter = (
+            ChoreoPlanRow.business_profile_id == business_profile_id,
+            *mine_filter,
+        )
         total_count = int(
             (
                 await db.execute(
                     select(func.count())
                     .select_from(ChoreoPlanRow)
-                    .where(ChoreoPlanRow.business_profile_id == business_profile_id)
+                    .where(*base_filter)
                 )
             ).scalar_one()
             or 0
@@ -411,7 +461,7 @@ async def list_plans_endpoint(
                     select(func.count())
                     .select_from(ChoreoPlanRow)
                     .where(
-                        ChoreoPlanRow.business_profile_id == business_profile_id,
+                        *base_filter,
                         ChoreoPlanRow.andon.is_(False),
                         _active_plan_jsonpath_filter(ChoreoPlanRow.state_json),
                     )
@@ -422,7 +472,7 @@ async def list_plans_endpoint(
         rows = (
             await db.execute(
                 select(ChoreoPlanRow)
-                .where(ChoreoPlanRow.business_profile_id == business_profile_id)
+                .where(*base_filter)
                 .order_by(ChoreoPlanRow.updated_at.desc())
                 .offset(offset)
                 .limit(limit)
@@ -471,9 +521,10 @@ async def get_plan_endpoint(
     current_user: dict = Depends(deps.get_current_user),
 ) -> PlanOut:
     """Return the full Plan row + all persisted handoffs in attempt
-    order per task. Returns 404 when the plan doesn't exist OR when it
-    belongs to a profile the caller is not a member of (avoids leaking
-    cross-tenant existence)."""
+    order per task. Returns 404 when the plan doesn't exist, belongs to
+    a profile the caller is not a member of, OR belongs to a different
+    user inside the same profile. Strict per-user isolation — teammates'
+    plans never surface here."""
     user_id = _coerce_user_uuid(current_user)
     repo = ChoreoOrchestrateRepository()
 
@@ -481,6 +532,7 @@ async def get_plan_endpoint(
     # an unauthorized hit.
     try:
         plan_bp_id = await repo.get_plan_business_profile_id(db, plan_id)
+        plan_user_id = await repo.get_plan_user_id(db, plan_id)
     except Exception as exc:
         message = str(exc).lower()
         if "no row" in message or "no result" in message:
@@ -501,11 +553,12 @@ async def get_plan_endpoint(
             detail=f"plan {plan_id} not found",
         )
 
-    await _assert_user_in_profile(
+    await _assert_user_owns_plan(
         db,
-        business_profile_id=plan_bp_id,
-        user_id=user_id,
-        not_found_status=status.HTTP_404_NOT_FOUND,
+        plan_id=plan_id,
+        plan_bp_id=plan_bp_id,
+        plan_user_id=plan_user_id,
+        caller_user_id=user_id,
     )
 
     try:
@@ -733,6 +786,7 @@ async def stream_plan_events_endpoint(
 
     try:
         plan_bp_id = await repo.get_plan_business_profile_id(db, plan_id)
+        plan_user_id = await repo.get_plan_user_id(db, plan_id)
     except Exception as exc:
         message = str(exc).lower()
         if "no row" in message or "no result" in message:
@@ -752,11 +806,12 @@ async def stream_plan_events_endpoint(
             detail=f"plan {plan_id} not found",
         )
 
-    await _assert_user_in_profile(
+    await _assert_user_owns_plan(
         db,
-        business_profile_id=plan_bp_id,
-        user_id=user_id,
-        not_found_status=status.HTTP_404_NOT_FOUND,
+        plan_id=plan_id,
+        plan_bp_id=plan_bp_id,
+        plan_user_id=plan_user_id,
+        caller_user_id=user_id,
     )
 
     return StreamingResponse(
@@ -785,6 +840,7 @@ async def toggle_andon_endpoint(
 
     try:
         plan_bp_id = await repo.get_plan_business_profile_id(db, plan_id)
+        plan_user_id = await repo.get_plan_user_id(db, plan_id)
     except Exception as exc:
         message = str(exc).lower()
         if "no row" in message or "no result" in message:
@@ -803,11 +859,12 @@ async def toggle_andon_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"plan {plan_id} not found",
         )
-    await _assert_user_in_profile(
+    await _assert_user_owns_plan(
         db,
-        business_profile_id=plan_bp_id,
-        user_id=user_id,
-        not_found_status=status.HTTP_404_NOT_FOUND,
+        plan_id=plan_id,
+        plan_bp_id=plan_bp_id,
+        plan_user_id=plan_user_id,
+        caller_user_id=user_id,
     )
 
     try:
@@ -848,6 +905,7 @@ async def purge_plan_endpoint(
 
     try:
         plan_bp_id = await repo.get_plan_business_profile_id(db, plan_id)
+        plan_user_id = await repo.get_plan_user_id(db, plan_id)
     except Exception as exc:
         message = str(exc).lower()
         if "no row" in message or "no result" in message:
@@ -867,11 +925,12 @@ async def purge_plan_endpoint(
             detail=f"plan {plan_id} not found",
         )
 
-    await _assert_user_in_profile(
+    await _assert_user_owns_plan(
         db,
-        business_profile_id=plan_bp_id,
-        user_id=user_id,
-        not_found_status=status.HTTP_404_NOT_FOUND,
+        plan_id=plan_id,
+        plan_bp_id=plan_bp_id,
+        plan_user_id=plan_user_id,
+        caller_user_id=user_id,
     )
 
     try:

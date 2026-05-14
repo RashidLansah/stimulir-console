@@ -94,7 +94,14 @@ from app.services.tool_runtime import (
 )
 from app.services.tool_runtime.base import ToolIntent, normalize_tool_intent
 from app.services.runtime_policy import RuntimePolicy, get_runtime_policy
-from app.services.workspace_runtime_identity import build_engineering_advisory_skill_runtime_contract
+from app.services.workspace_runtime_identity import (
+    build_artifact_emitting_skill_runtime_contract,
+    build_engineering_advisory_skill_runtime_contract,
+)
+from app.services.choreo_orchestrate.retry_hint import (
+    RetryHint,
+    diagnose_worker_failure,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -3558,11 +3565,24 @@ class WorkspaceToolRuntimeOrchestrator:
                 "clonePath": repo_context.clone_path,
             }
         active_skill_meta = (context or {}).get("_active_skill")
-        active_skill_contract = (
-            build_engineering_advisory_skill_runtime_contract(active_skill_meta)
-            if isinstance(active_skill_meta, dict)
-            else ""
-        )
+        _domain_for_contract = str(domain or "").strip().lower()
+        if isinstance(active_skill_meta, dict):
+            if _domain_for_contract == "engineering":
+                active_skill_contract = build_engineering_advisory_skill_runtime_contract(
+                    active_skill_meta
+                )
+            elif _domain_for_contract in {"finance", "growth", "legal"}:
+                # Pi needs an artifact-emission contract or it falls back to
+                # writing files / running shell tools, which breaks grid +
+                # workbook editing for these workspaces.
+                active_skill_contract = build_artifact_emitting_skill_runtime_contract(
+                    active_skill_meta,
+                    domain=_domain_for_contract,
+                )
+            else:
+                active_skill_contract = ""
+        else:
+            active_skill_contract = ""
         if active_skill_contract:
             runtime_context_metadata["activeSkill"] = {
                 "id": str(active_skill_meta.get("skill_id") or active_skill_meta.get("id") or ""),
@@ -3767,11 +3787,68 @@ class WorkspaceToolRuntimeOrchestrator:
                 return ""
 
             event_offset = int(session_metadata.get("eventCount") or 0)
-            max_attempts = 2 if active_skill_contract else 1
+            # Per-turn retry budget. Only fire the verifier-diagnosis
+            # retry loop when the active skill ACTUALLY contracts to emit
+            # an ``<antartifact>`` block — widget-based skills (Finance
+            # Task Status, Growth Overview, etc.) finish through tool
+            # call results / ext-app cards and would otherwise trigger
+            # false-positive retries that corrupt the chat surface.
+            _norm_domain = str(domain or "").strip().lower()
+            _active_skill_meta = (
+                (context or {}).get("_active_skill") if isinstance(context, dict) else None
+            )
+            _skill_output_format = str(
+                (_active_skill_meta or {}).get("output_format")
+                if isinstance(_active_skill_meta, dict)
+                else ""
+            ).strip().lower()
+            _ctx_artifact_required = bool(
+                (context or {}).get("artifact_required")
+                or (context or {}).get("artifactRequired")
+                or (context or {}).get("require_artifact")
+                or (context or {}).get("requireArtifact")
+            )
+            _skill_expects_artifact = _skill_output_format in {
+                "artifact",
+                "antartifact",
+                "json",
+                "workbook",
+                "grid",
+            }
+            _diagnose_artifacts = (
+                _norm_domain in {"finance", "growth", "legal"}
+                and bool(active_skill_contract)
+                and (_ctx_artifact_required or _skill_expects_artifact)
+            )
+            max_attempts = 3 if _diagnose_artifacts else (2 if active_skill_contract else 1)
             attempt = 0
+            # Verifier→worker retry hint produced by the diagnosis pass
+            # at turn.ended. Consumed by the next attempt's send_message
+            # so Pi's inner LLM sees the rejection + remediation directly.
+            pending_retry_hint: RetryHint | None = None
             while attempt < max_attempts:
                 request_for_attempt = message_request
-                if attempt:
+                if attempt and pending_retry_hint is not None:
+                    request_for_attempt = CodingRuntimeMessageRequest(
+                        message=(
+                            "<choreo_retry_hint>\n"
+                            "Your previous attempt was rejected by the Choreo verifier.\n"
+                            f"Failure mode: {pending_retry_hint.failure_mode}\n"
+                            f"Authoritative feedback: {pending_retry_hint.hint}\n"
+                            "Read the failure mode and the feedback above, address exactly the "
+                            "failure named, and re-emit your full reply. Do not repeat the same "
+                            "mistake. Honor the artifact-emission contract from the system prompt."
+                            "\n</choreo_retry_hint>"
+                        ),
+                        system_prompt=effective_system_prompt,
+                        metadata={
+                            **message_request.metadata,
+                            "retryAttempt": attempt + 1,
+                            "retryReason": f"verifier_diagnosis:{pending_retry_hint.failure_mode}",
+                        },
+                    )
+                    pending_retry_hint = None  # consumed by this attempt
+                elif attempt:
                     request_for_attempt = CodingRuntimeMessageRequest(
                         message=(
                             f"{prompt}\n\n"
@@ -3791,7 +3868,22 @@ class WorkspaceToolRuntimeOrchestrator:
                 await self.coding_runtime.send_message(session_id, request_for_attempt)
                 visible_text_seen = False
                 retry_reason = ""
+                # Accumulate the live turn's evidence so the verifier
+                # diagnosis at turn.ended can inspect it without
+                # touching the orchestrator's outer stream state.
+                turn_assistant_text = ""
+                turn_tool_calls: list[dict[str, Any]] = []
                 async for event in self.coding_runtime.stream_events(session_id, offset=event_offset):
+                    _evt_type = str((event or {}).get("type") or "").strip()
+                    _evt_data = event.get("data") if isinstance(event.get("data"), dict) else {}
+
+                    if _evt_type == "item.delta":
+                        _delta = str(_evt_data.get("delta") or event.get("delta") or "")
+                        if _delta:
+                            turn_assistant_text += _delta
+                    elif _evt_type in {"tool_call_result", "tool_call_completed"}:
+                        turn_tool_calls.append(dict(_evt_data or {}))
+
                     if _event_visible_text(event).strip():
                         visible_text_seen = True
                     if not visible_text_seen:
@@ -3810,14 +3902,90 @@ class WorkspaceToolRuntimeOrchestrator:
                     # ("code-runtime — Running Pi through Agent OS via HybrIE…")
                     # so it doesn't leak into the chat surface. The supervisor
                     # card already conveys what's running.
-                    _evt_type = str((event or {}).get("type") or "").strip()
                     if _evt_type == "status_update":
-                        _evt_data = event.get("data") if isinstance(event.get("data"), dict) else {}
                         if str((_evt_data or {}).get("label") or "").strip().lower() == "code-runtime":
                             continue
-                    yield event
-                    if str((event or {}).get("type") or "").strip() == "turn.ended":
+
+                    if _evt_type == "turn.ended":
+                        # Verifier diagnosis on the just-finished turn.
+                        # For artifact-emitting workspaces, run the same
+                        # detectors used by the Choreo plan runner: if
+                        # the turn produced no artifact / malformed JSON
+                        # / ext-app failure / truncated text, prepare a
+                        # retry hint and skip yielding turn.ended so the
+                        # orchestrator's outer loop doesn't end the chat.
+                        if _diagnose_artifacts and attempt + 1 < max_attempts:
+                            worker_evidence = {
+                                "assistantText": turn_assistant_text,
+                                "evidence": {"toolCalls": turn_tool_calls},
+                            }
+                            hint = diagnose_worker_failure(worker_evidence)
+                            if hint is not None:
+                                # Status row so the user sees self-correction
+                                yield {
+                                    "type": "status_update",
+                                    "data": {
+                                        "label": "Choreo Supervisor",
+                                        "detail": (
+                                            f"Retrying with verifier diagnosis: "
+                                            f"{hint.failure_mode}"
+                                        ),
+                                        "status_family": "warning",
+                                        "choreo_retry": hint.to_dict(),
+                                    },
+                                }
+                                # Internal signal for the outer
+                                # ``stream_chat_turn`` to persist a
+                                # FAILURE verifier handoff against the
+                                # supervisor plan's ``verify-work``
+                                # task AND emit a durable runtime
+                                # checkpoint + visible "Checkpointing
+                                # retry attempt N" status row. The
+                                # outer loop owns those because it has
+                                # access to ``engineering_foreground_choreo``
+                                # (plan id) — this generator only knows
+                                # the Pi session id.
+                                yield {
+                                    "type": "verifier_diagnosis",
+                                    "data": {
+                                        # ``attempt``: the 1-indexed
+                                        # attempt the verifier just
+                                        # rejected. Persisted on the
+                                        # ``verify-work`` handoff so
+                                        # the audit trail matches the
+                                        # plan's task attempt counter.
+                                        "attempt": attempt + 1,
+                                        # ``next_attempt``: the
+                                        # upcoming retry's 1-indexed
+                                        # number. Used for the visible
+                                        # "Checkpointing retry attempt
+                                        # N" supervisor row and the
+                                        # runtime_checkpoint payload.
+                                        "next_attempt": attempt + 2,
+                                        "hint": hint.to_dict(),
+                                        "runtime_session_id": session_id,
+                                    },
+                                }
+                                pending_retry_hint = hint
+                                # Bump event_offset so the next stream
+                                # picks up only NEW events from Pi.
+                                event_offset = int(
+                                    (await self.coding_runtime.get_session(session_id)).get(
+                                        "eventCount"
+                                    ) or event_offset
+                                )
+                                break  # to outer while; attempt += 1
+                        yield event
                         return
+
+                    yield event
+                # Inner async-for ended. Decide whether to loop:
+                #   - pending verifier-driven retry hint? → loop
+                #   - legacy advisory retry triggered? → loop
+                #   - neither? → done.
+                if pending_retry_hint is not None:
+                    attempt += 1
+                    continue
                 if not retry_reason or attempt + 1 >= max_attempts:
                     return
                 attempt += 1
@@ -5063,6 +5231,14 @@ class WorkspaceToolRuntimeOrchestrator:
             code_runtime_recovery_reason = ""
             engineering_prepare_handoff_written = False
             engineering_completion_handoffs_written = False
+            # Count of verifier-driven retries that fired during this
+            # chat turn. Used to write the completion verify-work handoff
+            # at attempt = (count + 1) so the final SUCCESS lands at a
+            # higher attempt slot than the FAILURE handoffs from each
+            # diagnosis — otherwise the (plan_id, task, attempt=1)
+            # unique key clobbers state-update order and leaves
+            # ``state_json["verify-work"]`` flipping back to error.
+            verifier_diagnosis_count = 0
             direct_system_prompt = system_prompt
             writing_phase_emitted = False
             reasoning_phase_emitted = False
@@ -5197,6 +5373,14 @@ class WorkspaceToolRuntimeOrchestrator:
                         summary="implementation evidence collected from foreground stream",
                         evidence=implementation_evidence,
                     )
+                    # Verify-work SUCCESS must land at a higher attempt
+                    # slot than any FAILURE handoffs the diagnosis loop
+                    # already wrote. Otherwise the unique constraint
+                    # (plan_id, task_name, attempt) leaves stale failure
+                    # rows that keep ``state_json["verify-work"]`` flipping
+                    # to ``error`` on each handoff write and the
+                    # supervisor card never transitions to green.
+                    final_verify_attempt = verifier_diagnosis_count + 1
                     await self._persist_engineering_foreground_handoff(
                         db=db,
                         plan_id=engineering_foreground_choreo["planId"],
@@ -5206,6 +5390,7 @@ class WorkspaceToolRuntimeOrchestrator:
                         summary="Verified foreground code-runtime turn completed",
                         evidence=implementation_evidence,
                         verdict="live-ui-verified",
+                        attempt=final_verify_attempt,
                     )
                     await self._persist_engineering_foreground_handoff(
                         db=db,
@@ -5217,8 +5402,12 @@ class WorkspaceToolRuntimeOrchestrator:
                         evidence={"delivery": {"status": "synced", "target": "stimulir_engineering_workspace"}},
                     )
                 else:
+                    # On failure, stamp verify-work at the next attempt
+                    # past any diagnosis-driven FAILURE rows so the
+                    # state_json ends on a deterministic final value.
+                    final_verify_attempt = verifier_diagnosis_count + 1
                     for target in ("collect-implementation", "verify-work", "sync-back"):
-                        await self._persist_engineering_foreground_handoff(
+                        kwargs: dict[str, Any] = dict(
                             db=db,
                             plan_id=engineering_foreground_choreo["planId"],
                             session_id=engineering_foreground_choreo["sessionId"],
@@ -5228,6 +5417,9 @@ class WorkspaceToolRuntimeOrchestrator:
                             evidence=implementation_evidence,
                             error_text=error_text,
                         )
+                        if target == "verify-work":
+                            kwargs["attempt"] = final_verify_attempt
+                        await self._persist_engineering_foreground_handoff(**kwargs)
                 engineering_completion_handoffs_written = True
 
             def _engineering_exact_readback_completion_from_tools() -> str:
@@ -5705,6 +5897,121 @@ class WorkspaceToolRuntimeOrchestrator:
                                 if engineering_foreground_choreo:
                                     engineering_status_updates.append(dict(data))
                                 yield self._sse(payload)
+                                continue
+
+                            if event_type == "verifier_diagnosis":
+                                # Internal event from
+                                # ``_iter_coding_runtime_events`` when
+                                # the per-turn diagnosis pass diagnoses
+                                # a worker failure and stages a retry.
+                                # Three things happen here:
+                                #  1. Persist a FAILURE handoff against
+                                #     the supervisor plan's
+                                #     ``verify-work`` task so the
+                                #     durable run reflects the
+                                #     rejection + remediation.
+                                #  2. Emit a structured
+                                #     ``runtime_checkpoint`` event so a
+                                #     mid-retry refresh can resume the
+                                #     loop (the frontend writes the
+                                #     payload into chat session
+                                #     metadata).
+                                #  3. Emit a visible
+                                #     "Checkpointing retry attempt N"
+                                #     status row paired with the
+                                #     checkpoint, mirroring the
+                                #     supervisor-armed row from turn
+                                #     start.
+                                hint_payload = data.get("hint") if isinstance(data, dict) else None
+                                # The verifier-attempt that JUST FAILED — used for the
+                                # ``verify-work`` handoff so it matches the plan's
+                                # task attempt counter.
+                                failed_attempt = int(data.get("attempt") or 1)
+                                # The upcoming retry's number — used for the visible
+                                # "Checkpointing retry attempt N" row + checkpoint.
+                                next_attempt = int(data.get("next_attempt") or (failed_attempt + 1))
+                                runtime_session_id_for_retry = str(data.get("runtime_session_id") or "").strip()
+                                failure_mode_label = (
+                                    str((hint_payload or {}).get("failure_mode") or "unknown")
+                                    if isinstance(hint_payload, dict)
+                                    else "unknown"
+                                )
+                                if engineering_foreground_choreo and isinstance(hint_payload, dict):
+                                    with contextlib.suppress(Exception):
+                                        await self._persist_engineering_foreground_handoff(
+                                            db=db,
+                                            plan_id=engineering_foreground_choreo["planId"],
+                                            session_id=engineering_foreground_choreo["sessionId"],
+                                            target="verify-work",
+                                            status="error",
+                                            summary=(
+                                                f"Verifier rejected attempt "
+                                                f"{failed_attempt}: "
+                                                f"{failure_mode_label}"
+                                            ),
+                                            evidence={
+                                                "choreo_retry": hint_payload,
+                                                "attempt": failed_attempt,
+                                            },
+                                            error_text=str(hint_payload.get("hint") or ""),
+                                            verdict="verifier-failed",
+                                            attempt=failed_attempt,
+                                        )
+                                if engineering_foreground_choreo and isinstance(hint_payload, dict):
+                                    retry_checkpoint = {
+                                        "status": "verifier_retry",
+                                        "plan_id": engineering_foreground_choreo.get("planId"),
+                                        "chat_session_id": engineering_foreground_choreo.get("sessionId"),
+                                        "session_id": runtime_session_id_for_retry,
+                                        "ops_domain": str(domain or "").strip().lower(),
+                                        "attempt": next_attempt,
+                                        "rejected_attempt": failed_attempt,
+                                        "failure_mode": failure_mode_label,
+                                        "hint": hint_payload,
+                                    }
+                                    engineering_runtime_checkpoint = dict(retry_checkpoint)
+                                    yield self._sse({
+                                        "type": "runtime_checkpoint",
+                                        "checkpoint": retry_checkpoint,
+                                    })
+                                    yield self._sse({
+                                        "type": "status_update",
+                                        "label": "Choreo Supervisor",
+                                        "detail": (
+                                            f"Checkpointing retry attempt "
+                                            f"{next_attempt} ({failure_mode_label})"
+                                        ),
+                                    })
+                                    # Drop the failed attempt's content +
+                                    # parsed artifacts from the chat
+                                    # surface so the retry doesn't
+                                    # concatenate onto the corrupted
+                                    # prior reply. Status rows, tool
+                                    # calls, and ext-app cards stay —
+                                    # only the assistant text + parsed
+                                    # artifact list are reset.
+                                    yield self._sse({
+                                        "type": "stream_reset",
+                                        "reason": "verifier_retry",
+                                        "rejected_attempt": failed_attempt,
+                                        "next_attempt": next_attempt,
+                                        "failure_mode": failure_mode_label,
+                                    })
+                                    # Local outer-loop state mirrors
+                                    # the frontend reset so accumulated
+                                    # text from the failed attempt
+                                    # doesn't bleed into completion
+                                    # handoff evidence. The chunker's
+                                    # internal buffer is cleared too so
+                                    # half-emitted prose from attempt 1
+                                    # doesn't get glued onto attempt 2.
+                                    streamed_text_accumulated = ""
+                                    content_emitted = False
+                                    writing_phase_emitted = False
+                                    artifact_phase_emitted = False
+                                    artifact_marker_window = ""
+                                    chunker.clear_pending_buffer()
+                                verifier_diagnosis_count += 1
                                 continue
 
                             if event_type == "runtime_checkpoint":

@@ -33,6 +33,9 @@ from app.services.choreo_orchestrate.handoff import (
     VerifierVerdict,
 )
 from app.services.choreo_orchestrate.plan import Task, TaskType
+from app.services.choreo_orchestrate.retry_hint import (
+    WORKER_ARG_RETRY_HINT_KEY,
+)
 from app.services.choreo_orchestrate.spawner import SpawnerError
 
 logger = logging.getLogger(__name__)
@@ -247,13 +250,43 @@ class LLMSpawner:
                     task.capability,
                 )
 
+        # Pull the verifier→worker retry hint (if any) out of args so it
+        # gets a dedicated, directive section in the prompt instead of
+        # being buried as a noisy YAML key. The runner stashes this when
+        # a prior verifier diagnosed a specific failure mode; the model
+        # must treat it as authoritative feedback on its last attempt.
+        retry_hint = None
+        if isinstance(task.args, dict):
+            raw_hint = task.args.get(WORKER_ARG_RETRY_HINT_KEY)
+            if isinstance(raw_hint, dict):
+                retry_hint = raw_hint
+        clean_args = {
+            k: v
+            for k, v in (task.args or {}).items()
+            if k != WORKER_ARG_RETRY_HINT_KEY
+        }
+
         user_content = task.scoped_goal
-        if task.args:
+        if clean_args:
             # Append a tiny YAML-ish block so the worker has the args
             # alongside the goal — keeps the prompt clean without
             # forcing the planner to bake args into prose.
-            arg_lines = "\n".join(f"  {k}: {v}" for k, v in task.args.items())
+            arg_lines = "\n".join(f"  {k}: {v}" for k, v in clean_args.items())
             user_content = f"{task.scoped_goal}\n\nargs:\n{arg_lines}"
+        if retry_hint:
+            mode = str(retry_hint.get("failure_mode") or "other").strip()
+            hint_text = str(retry_hint.get("hint") or "").strip()
+            pointer = str(retry_hint.get("evidence_pointer") or "").strip()
+            pointer_line = f" (evidence: {pointer})" if pointer else ""
+            user_content = (
+                f"{user_content}\n\n"
+                "<choreo_retry_hint>\n"
+                "Your previous attempt was rejected by the Choreo verifier.\n"
+                f"Failure mode: {mode}{pointer_line}\n"
+                f"Authoritative feedback: {hint_text}\n"
+                "Address this directly in your next reply — do not repeat the same failure."
+                "\n</choreo_retry_hint>"
+            )
 
         request_metadata = {
             **self._metadata,

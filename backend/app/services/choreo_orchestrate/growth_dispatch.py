@@ -138,10 +138,12 @@ def build_growth_worker_plan(
         "publish progress through the Choreo handoff stream and let the Growth worker "
         "own the domain-specific artifact generation."
     )
+    user_id = str(clean_args.get("userId") or clean_args.get("user_id") or "").strip() or None
 
     return Plan(
         session_id=session_id,
         business_profile_id=str(business_profile_id),
+        user_id=user_id,
         root_slug=f"growth-{worker_key.replace('_', '-')}-{_slug(summary_subject)}",
         goal=f"Orchestrate Growth {spec.label}: {summary_subject}",
         summary=summary,

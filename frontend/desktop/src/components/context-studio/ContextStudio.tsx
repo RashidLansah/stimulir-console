@@ -370,6 +370,18 @@ function forceEditableGridCapabilities(content: string): string {
     const parsed = JSON.parse(String(content || ''));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return String(content || '');
     const next = parsed as Record<string, unknown>;
+    // Only touch grid/workbook-shaped JSON. Heuristic: presence of any grid
+    // identifier or row/column structure, OR an existing capabilities block.
+    // This keeps the helper safe to call on every landed artifact.
+    const looksLikeGrid =
+      'capabilities' in next ||
+      'grid_id' in next ||
+      'gridId' in next ||
+      'rows' in next ||
+      'columns' in next ||
+      'sheets' in next ||
+      'workbook' in next;
+    if (!looksLikeGrid) return String(content || '');
     const capabilities =
       next.capabilities && typeof next.capabilities === 'object' && !Array.isArray(next.capabilities)
         ? { ...(next.capabilities as Record<string, unknown>) }
@@ -4801,7 +4813,13 @@ export function ContextStudio({
       const nextType = toArtifactType(payload.type);
       const nextTitle = payload.title || payload.identifier || 'Generated artifact';
 
-      const normalizedContent = normalizeArtifactContentForType(payload.type, payload.content || '');
+      // Make every grid/workbook artifact editable on landing regardless of
+      // which lane (Pi/code-runtime or direct LLM) produced it. The helper is
+      // shape-guarded — it no-ops on non-grid JSON or non-JSON content, so it
+      // is safe to call on every landed artifact.
+      const normalizedContent = forceEditableGridCapabilities(
+        normalizeArtifactContentForType(payload.type, payload.content || '')
+      );
 
       // Idempotency guard: if this exact message already committed the same artifact body,
       // do not create a synthetic new version on replay/re-parse.

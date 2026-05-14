@@ -252,11 +252,12 @@ locals {
           name  = "stimulir-api"
           image = "${try(module.ecr.repository_urls["stimulir-api"], "")}:${var.image_tag}"
           environment = merge(local.runtime_env_base, {
-            APP_ROLE        = "all"
-            DB_POOL_SIZE    = "30"
-            DB_MAX_OVERFLOW = "30"
-            DB_POOL_TIMEOUT = "30"
-            REDIS_URL       = "redis://localhost:6379"
+            APP_ROLE         = "all"
+            DB_POOL_SIZE     = "30"
+            DB_MAX_OVERFLOW  = "30"
+            DB_POOL_TIMEOUT  = "30"
+            DB_POOL_PRE_PING = "true"
+            REDIS_URL        = "redis://localhost:6379"
           })
           secrets = {
             EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"

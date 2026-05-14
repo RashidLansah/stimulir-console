@@ -45,6 +45,12 @@ class ChoreoPlanRow(Base):
         nullable=True,
         index=True,
     )
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     root_slug = Column(String(80), nullable=False)
     goal = Column(Text, nullable=False)
     summary = Column(Text, nullable=False, default="")

@@ -77,6 +77,13 @@ class Plan(BaseModel):
         "Optional in the schema for forward-compat; the API layer "
         "enforces presence + membership.",
     )
+    user_id: str | None = Field(
+        default=None,
+        description="UUID of the tenant user (account) that initiated this "
+        "plan. Persisted to ``choreo_plans.user_id`` for per-user "
+        "attribution and filtering — orchestrator runs track at the "
+        "user level, not just the organisation level.",
+    )
     root_slug: str = Field(min_length=1, max_length=80)
     goal: str = Field(min_length=1)
     summary: str = ""

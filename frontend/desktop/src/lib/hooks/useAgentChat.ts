@@ -2675,6 +2675,28 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         }
         break;
 
+      case 'stream_reset':
+        // Verifier-driven retry: clear the failed attempt's content +
+        // text parts from the assistant message so the retry's deltas
+        // don't concatenate onto the corrupted prior reply. Status
+        // rows, tool calls, ext-app cards, and reasoning blocks stay
+        // — they're the audit trail. The next item.delta starts the
+        // assistant text from scratch.
+        if (event.messageId) {
+          setMessages(prev => prev.map(msg => {
+            if (msg.id !== event.messageId) return msg;
+            const parts = (msg.contentParts || []).filter(
+              (p) => p.type !== 'text',
+            );
+            return {
+              ...msg,
+              content: '',
+              contentParts: parts,
+            };
+          }));
+        }
+        break;
+
       case 'status_update':
         if (event.messageId) {
           const nowIso = new Date().toISOString();

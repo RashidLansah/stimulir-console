@@ -391,7 +391,8 @@ export type StreamEventType =
   | 'session_update'
   | 'browser_screenshot'
   | 'file_change'
-  | 'status_update';
+  | 'status_update'
+  | 'stream_reset';
 
 export interface StreamEvent {
   type: StreamEventType;

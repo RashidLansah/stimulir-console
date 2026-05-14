@@ -80,9 +80,12 @@ def build_contract_review_plan(
         "execution evidence."
     )
 
+    user_id = str(args.get("userId") or args.get("user_id") or "").strip() or None
+
     return Plan(
         session_id=session_id,
         business_profile_id=str(business_profile_id),
+        user_id=user_id,
         root_slug=f"legal-review-{summary[:40].lower().replace(' ', '-') or 'doc'}",
         goal=f"Review and verify the contract '{summary}'",
         summary=f"Legal contract review for {summary}",
@@ -144,9 +147,12 @@ def build_compliance_check_plan(
         "block."
     )
 
+    user_id = str(args.get("userId") or args.get("user_id") or "").strip() or None
+
     return Plan(
         session_id=session_id,
         business_profile_id=str(business_profile_id),
+        user_id=user_id,
         root_slug=f"legal-compliance-{regulation[:40].lower().replace(' ', '-')}",
         goal=f"Compliance check: {subject} vs {regulation}",
         summary=f"Compliance check for {subject} against {regulation}",
