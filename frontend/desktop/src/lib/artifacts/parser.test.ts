@@ -265,8 +265,8 @@ describe('artifact parser', () => {
 
     expect(output).toContain('### Situation');
     expect(output).toContain('## Business Stake');
-    expect(output).toContain('## Confidence\nHigh because the data comes directly from Stripe.');
-    expect(output).toContain('## Next Action\nPush the three open invoices to payment before close.');
+    expect(output).toContain('## Confidence\n\nHigh because the data comes directly from Stripe.');
+    expect(output).toContain('## Next Action\n\nPush the three open invoices to payment before close.');
   });
 
   it('fixes mixed pipe/I separators and duplicate separator rows in tables', () => {
@@ -328,5 +328,24 @@ describe('artifact parser', () => {
     expect(output).toContain('+## Code Runtime');
     expect(output).toContain('+- **Sandbox Environment**: Isolated code execution.');
     expect(output).toContain('```');
+  });
+
+  it('repairs code-runtime fused engineering heading and paragraph text', () => {
+    const input =
+      '# Hybrie Integration Plan — Acme CorporationGiven you specified the full modality stack, this is the plan.';
+    const output = normalizeMarkdownForDisplay(input);
+
+    expect(output).toContain('# Hybrie Integration Plan — Acme Corporation\n\nGiven you specified');
+  });
+
+  it('repairs fused engineering headings and inline list chains', () => {
+    const input =
+      '## Tenant Boundary- Tenant owns: provider API keys and file uploads.- Hybrie owns: policy routing and usage metering.## Verification- Smoke Test: call /v1/chat/completions.- Tool Call Test: invoke a dummy tool.';
+    const output = normalizeMarkdownForDisplay(input);
+
+    expect(output).toContain('## Tenant Boundary\n\n- Tenant owns: provider API keys and file uploads.');
+    expect(output).toContain('- Hybrie owns: policy routing and usage metering.');
+    expect(output).toContain('## Verification\n\n- Smoke Test: call /v1/chat/completions.');
+    expect(output).toContain('- Tool Call Test: invoke a dummy tool.');
   });
 });

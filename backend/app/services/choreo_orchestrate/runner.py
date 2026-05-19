@@ -36,6 +36,11 @@ from app.services.choreo_orchestrate.plan import (
     TaskRunStatus,
     TaskType,
 )
+from app.services.choreo_orchestrate.retry_hint import (
+    WORKER_ARG_RETRY_HINT_KEY,
+    RetryHint,
+    parse_retry_hint,
+)
 from app.services.choreo_orchestrate.spawner import Spawner, SpawnerError
 
 HandoffSink = Callable[[Handoff], Awaitable[None]]
@@ -50,6 +55,11 @@ class _TaskState:
     status: TaskRunStatus = TaskRunStatus.PENDING
     attempts: int = 0
     handoffs: list[Handoff] = field(default_factory=list)
+    # Verifier→worker feedback loop. When the verifier of this task
+    # publishes a structured retry diagnosis (``evidence.choreo_retry``)
+    # and the task still has retry budget, the hint is stashed here and
+    # injected into the next spawn's args. Cleared after injection.
+    retry_hint: RetryHint | None = None
 
 
 @dataclass
@@ -178,6 +188,36 @@ def _task_with_verifier_context(
     )
 
 
+def _task_with_retry_hint(task: Task, hint: RetryHint | None) -> Task:
+    """Inject the stashed verifier→worker retry hint into worker args.
+
+    Worker tasks (or LLM workers that read structured args) check
+    ``args["_choreo_retry_hint"]`` on each turn and treat it as
+    authoritative feedback from the prior verifier. No-op when no hint
+    is staged or when the task is not a worker.
+    """
+    if hint is None or task.type is not TaskType.WORKER:
+        return task
+    return task.model_copy(
+        update={
+            "args": {
+                **dict(task.args or {}),
+                WORKER_ARG_RETRY_HINT_KEY: hint.to_dict(),
+            }
+        }
+    )
+
+
+def _is_verifier_failure(handoff: Handoff) -> bool:
+    """A verifier outcome that says "the worker output isn't acceptable"."""
+    return handoff.status in (
+        HandoffStatus.FAILURE,
+        HandoffStatus.ERROR,
+        HandoffStatus.BLOCKED,
+        HandoffStatus.PARTIAL,
+    )
+
+
 def _hydrate_initial_handoffs(
     *,
     plan: Plan,
@@ -236,6 +276,10 @@ def _synthetic_failure_handoff(
             exit_code=err.exit_code,
         )
     )
+    # Propagate any structured evidence the spawner attached (e.g.
+    # ``choreo_retry`` from a verifier capability's diagnosis) so the
+    # runner's retry-hint loop sees it on the synthetic handoff.
+    extra_evidence = dict(getattr(err, "evidence", None) or {})
     return Handoff(
         session_id=session_id,
         target=task.name,
@@ -251,6 +295,7 @@ def _synthetic_failure_handoff(
             f"retry_strategy: {classification.retry_strategy.value}",
             f"error_type: {err.error_type}" if err.error_type else "error_type: (unknown)",
         ],
+        evidence=extra_evidence,
         started_at=started_at,
         finished_at=datetime.now(timezone.utc),
     )
@@ -346,18 +391,21 @@ async def run_plan(
             states[t.name].status = TaskRunStatus.RUNNING
             states[t.name].attempts += 1
 
-        coros = [
-            _run_one_task(
-                task=_task_with_verifier_context(
-                    t,
-                    all_handoffs=all_handoffs,
-                ),
-                session_id=plan.session_id,
-                attempt=states[t.name].attempts,
-                spawner=spawner,
+        coros = []
+        for t in eligible:
+            prepared = _task_with_verifier_context(t, all_handoffs=all_handoffs)
+            prepared = _task_with_retry_hint(prepared, states[t.name].retry_hint)
+            coros.append(
+                _run_one_task(
+                    task=prepared,
+                    session_id=plan.session_id,
+                    attempt=states[t.name].attempts,
+                    spawner=spawner,
+                )
             )
-            for t in eligible
-        ]
+            # Hint is consumed by this spawn; the verifier (or a follow-up
+            # diagnosis) decides whether to stage a new one.
+            states[t.name].retry_hint = None
         wave = await asyncio.gather(*coros)
 
         for task, handoff in zip(eligible, wave):
@@ -385,6 +433,48 @@ async def run_plan(
                 )
                 st.status = TaskRunStatus.PENDING
                 continue
+
+            # Verifier→worker feedback loop. When a verifier reports a
+            # rejection AND publishes a structured ``choreo_retry`` hint,
+            # and the verified worker still has retry budget, reset both
+            # tasks to PENDING and stash the hint for the worker's next
+            # spawn. Bounded by ``worker.max_attempts`` — no infinite
+            # loop because the worker's attempt counter keeps climbing.
+            if (
+                task.type is TaskType.VERIFIER
+                and task.verifies
+                and _is_verifier_failure(handoff)
+            ):
+                hint = parse_retry_hint(handoff.evidence)
+                if hint is not None:
+                    worker_task = next(
+                        (wt for wt in plan.tasks if wt.name == task.verifies),
+                        None,
+                    )
+                    worker_st = states.get(task.verifies)
+                    if (
+                        worker_task is not None
+                        and worker_st is not None
+                        and worker_st.attempts < worker_task.max_attempts
+                    ):
+                        logger.info(
+                            "verifier=%s rejected worker=%s with diagnosis=%s; "
+                            "scheduling worker retry (attempt %d/%d) with hint",
+                            task.name,
+                            worker_task.name,
+                            hint.failure_mode,
+                            worker_st.attempts + 1,
+                            worker_task.max_attempts,
+                        )
+                        worker_st.retry_hint = hint
+                        worker_st.status = TaskRunStatus.PENDING
+                        # Reset the verifier too so it can re-verify the
+                        # new worker output. Decrement attempts so the
+                        # verifier's own ``max_attempts`` cap doesn't trip
+                        # on the first verifier-driven loop.
+                        st.status = TaskRunStatus.PENDING
+                        st.attempts = max(0, st.attempts - 1)
+                        continue
 
             st.status = _status_from_handoff(handoff)
 

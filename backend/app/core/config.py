@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     API_V1_STR: str = "/api/v1"
     # Runtime role controls which process responsibilities are enabled.
     # Values: api, worker-research, worker-bookkeeper, worker-growth, scheduler, all
-    APP_ROLE: str = "all"
+    APP_ROLE: str = "api"
     APP_VERSION: str = ""
     APP_COMMIT: str = ""
 
@@ -32,12 +32,67 @@ class Settings(BaseSettings):
     DB_MAX_OVERFLOW: int = 10
     DB_POOL_TIMEOUT: int = 10
     DB_POOL_RECYCLE_SECONDS: int = 300  # Recycle every 5 minutes
+    DB_ECHO_SQL: bool = False
     # pool_pre_ping issues a `SELECT 1` on every acquire. That's an extra
     # round-trip per query — wasted work when pool_recycle + asyncpg's own
     # dead-conn detection already rotate stale connections. Flip to true via
     # env (DB_POOL_PRE_PING=true) if you hit "connection was closed" mid-tx.
     DB_POOL_PRE_PING: bool = False
     DB_MAX_POOL_CONN_LIFETIME: int = 60  # Max lifetime in seconds
+    # Keep this above normal agent/LLM stream duration. Request-scoped sessions
+    # are being retired, but active prod streams can still exceed 30 seconds.
+    DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: int = 300000
+
+    # ============================================
+    # Scale-out + readiness probe knobs
+    # ============================================
+    # Startup gate: lifespan probes the database before accepting
+    # traffic. A pod that can't open a connection (bad env, VPC route
+    # flake, Postgres at max_connections mid-rollout) exits and lets the
+    # orchestrator restart it instead of joining the load balancer
+    # half-broken. Tune retries down for snappier rollouts, up for
+    # noisier infra.
+    STARTUP_DB_PROBE_MAX_ATTEMPTS: int = 10
+    STARTUP_DB_PROBE_INITIAL_BACKOFF: float = 0.5
+    STARTUP_DB_PROBE_MAX_BACKOFF: float = 5.0
+    STARTUP_DB_PROBE_TIMEOUT: float = 2.0
+
+    # /ready probe knobs.
+    #
+    # Saturation warning is a logger.warning; saturation fail is a 503
+    # so the load balancer evicts a saturated pod before queries start
+    # timing out waiting for a pool slot.
+    #
+    # The right knob to tune when you scale replicas:
+    #   max_connections >= (DB_POOL_SIZE + DB_MAX_OVERFLOW) * workers * replicas
+    # Supabase Pro defaults to 200. At DB_POOL_SIZE=10, DB_MAX_OVERFLOW=10
+    # (20 per process), that's 10 process-slots across all roles before
+    # you start failing connect(). At >10 replicas with multiple workers,
+    # *drop* DB_POOL_SIZE rather than racing the ceiling.
+    READY_DB_PROBE_TIMEOUT: float = 2.0
+    READY_POOL_SATURATION_WARN: float = 0.90
+    READY_POOL_SATURATION_FAIL: float = 0.98
+    # Set true once Redis is a hard dependency (cache eviction logic
+    # depends on it). Default false because the existing local-fallback
+    # cache keeps the API serviceable when Redis is briefly unavailable.
+    READY_REQUIRE_REDIS: bool = False
+
+    # Multi-replica singleton leadership.
+    # Replica-local scheduler/dispatcher loops that must run exactly once
+    # across the fleet compete on PostgreSQL advisory locks instead of being
+    # topology-split into separate ECS services.
+    RUNTIME_SINGLETON_LEADER_RETRY_SECONDS: float = 15.0
+    EXPERIMENT_SCHEDULER_LEADER_LOCK_ID: int = 438726
+    NOTIFICATION_DISPATCHER_LEADER_LOCK_ID: int = 438727
+    SKILL_FEEDBACK_DISPATCHER_LEADER_LOCK_ID: int = 438728
+    PENDING_CONFIRMATION_RESOLUTION_LEADER_LOCK_ID: int = 438729
+    PENDING_SKILL_EXECUTION_RESOLUTION_LEADER_LOCK_ID: int = 438730
+    DEGRADED_SKILL_RECHECKER_LEADER_LOCK_ID: int = 438731
+    ADAPTER_GENERATION_DISPATCHER_LEADER_LOCK_ID: int = 438732
+    SCHEDULE_TICKER_LEADER_LOCK_ID: int = 438733
+    SIGNUP_ONBOARDING_SCHEDULER_LEADER_LOCK_ID: int = 438734
+    LINEAR_INGESTION_LEADER_LOCK_ID: int = 438735
+    OPS_OUTBOX_DISPATCHER_LEADER_LOCK_ID: int = 438736
 
     # Redis
     REDIS_URL: str = "redis://localhost:6379"
@@ -128,8 +183,8 @@ class Settings(BaseSettings):
     # Bookkeeper browser model retry policy:
     # - Use the primary model for early attempts to maximize repeatability.
     # - Switch to the secondary model only on tail retries for model diversity.
-    BOOKKEEPER_RETRY_PRIMARY_MODEL: str = "MiniMaxAI/MiniMax-M2.5"
-    BOOKKEEPER_RETRY_SECONDARY_MODEL: str = "MiniMaxAI/MiniMax-M2.5"
+    BOOKKEEPER_RETRY_PRIMARY_MODEL: str = "zai-org/GLM-5.1"
+    BOOKKEEPER_RETRY_SECONDARY_MODEL: str = "zai-org/GLM-5.1"
     BOOKKEEPER_RETRY_SECONDARY_START_ATTEMPT: int = 5
     BOOKKEEPER_PAID_MATCH_V2_ENABLED: bool = True
     BOOKKEEPER_PAID_MATCH_V2_MODEL: str = ""
@@ -335,6 +390,7 @@ class Settings(BaseSettings):
         "https://www.googleapis.com/auth/calendar.events "
         "https://www.googleapis.com/auth/drive.file"
     )
+    GOOGLE_OAUTH_ALLOW_EXTRA_SCOPES: bool = False
     GOOGLE_OAUTH_REDIRECT_URI: str = ""
 
     # ============================================

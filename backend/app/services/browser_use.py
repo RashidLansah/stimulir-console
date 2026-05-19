@@ -35,7 +35,7 @@ _BROWSER_USE_BRANDING_PATCHED = False
 
 # HybrIE inference endpoint (OpenAI-compatible)
 HYBRIE_API_URL = settings.HYBRIE_API_URL
-HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.5"
+HYBRIE_MODEL = "zai-org/GLM-5.1"
 
 # Agent GUI Protocol: System prompt for dynamic input requests
 # The agent can request user input by outputting a special JSON structure

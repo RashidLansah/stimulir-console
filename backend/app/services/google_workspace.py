@@ -65,6 +65,24 @@ class GoogleWorkspaceError(Exception):
         self.status_code = status_code
 
 
+class GoogleWorkspaceScopeError(GoogleWorkspaceError):
+    """Raised when Google rejects a call with insufficient_scope / 403.
+
+    Carries `missing_scopes` so the API layer can return a structured
+    needs_reconnect payload to the client without re-fetching status.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 409,
+        missing_scopes: tuple[str, ...] | list[str] | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code)
+        self.missing_scopes: list[str] = list(missing_scopes or [])
+
+
 @lru_cache(maxsize=1)
 def _iana_timezone_lookup() -> dict[str, str]:
     from zoneinfo import available_timezones
@@ -195,11 +213,25 @@ def _retry_google_oauth_secret_preload() -> None:
 
 
 def google_capability_scopes() -> list[str]:
+    """Return the required capability scopes for Google Workspace.
+
+    `GOOGLE_WORKSPACE_REQUIRED_SCOPES` is the non-negotiable baseline.
+    Stale env/secrets must not silently re-expand consent back to broad
+    Docs/Sheets scopes; extras are opt-in via GOOGLE_OAUTH_ALLOW_EXTRA_SCOPES.
+    """
     raw = str(settings.GOOGLE_OAUTH_SCOPES or "").strip()
-    if not raw:
-        return list(GOOGLE_WORKSPACE_REQUIRED_SCOPES)
-    parts = [part.strip() for part in re.split(r"[\s,]+", raw) if part.strip()]
-    return parts or list(GOOGLE_WORKSPACE_REQUIRED_SCOPES)
+    required = list(GOOGLE_WORKSPACE_REQUIRED_SCOPES)
+    if not raw or not bool(getattr(settings, "GOOGLE_OAUTH_ALLOW_EXTRA_SCOPES", False)):
+        return required
+    env_parts = [part.strip() for part in re.split(r"[\s,]+", raw) if part.strip()]
+    # Union (preserving order: required first, then any extra env entries).
+    seen: set[str] = set(required)
+    merged = list(required)
+    for scope in env_parts:
+        if scope not in seen:
+            merged.append(scope)
+            seen.add(scope)
+    return merged
 
 
 def google_oauth_scopes() -> list[str]:
@@ -831,22 +863,28 @@ async def publish_grid_artifact_to_google_sheet(
     artifact_title: str,
     artifact_content: str,
 ) -> dict[str, Any]:
-    access_token, _row = await ensure_google_workspace_access_token(
+    access_token, row = await ensure_google_workspace_access_token(
         db,
         business_profile_id=business_profile_id,
         owner_user_id=owner_user_id,
     )
     filename, workbook_bytes = grid_artifact_to_xlsx(artifact_content, artifact_title)
-    spreadsheet = await _google_drive_multipart_upload(
-        access_token=access_token,
-        metadata={
-            "name": str(artifact_title or "Stimulir export").strip() or "Stimulir export",
-            "mimeType": "application/vnd.google-apps.spreadsheet",
-        },
-        filename=filename,
-        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        file_bytes=workbook_bytes,
-    )
+    try:
+        spreadsheet = await _google_drive_multipart_upload(
+            access_token=access_token,
+            metadata={
+                "name": str(artifact_title or "Stimulir export").strip() or "Stimulir export",
+                "mimeType": "application/vnd.google-apps.spreadsheet",
+            },
+            filename=filename,
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            file_bytes=workbook_bytes,
+        )
+    except GoogleWorkspaceScopeError as exc:
+        exc.missing_scopes = google_missing_scopes(row) or [
+            "https://www.googleapis.com/auth/drive.file"
+        ]
+        raise
     spreadsheet_id = str(spreadsheet.get("id") or spreadsheet.get("spreadsheetId") or "").strip()
     if not spreadsheet_id:
         raise GoogleWorkspaceError("Google Sheets did not return a spreadsheet id.", status_code=502)
@@ -870,7 +908,7 @@ async def publish_document_artifact_to_google_doc(
     artifact_rendered_text: str | None = None,
     artifact_rendered_html: str | None = None,
 ) -> dict[str, Any]:
-    access_token, _row = await ensure_google_workspace_access_token(
+    access_token, row = await ensure_google_workspace_access_token(
         db,
         business_profile_id=business_profile_id,
         owner_user_id=owner_user_id,
@@ -882,16 +920,22 @@ async def publish_document_artifact_to_google_doc(
         artifact_rendered_text=artifact_rendered_text,
         artifact_rendered_html=artifact_rendered_html,
     )
-    document = await _google_drive_multipart_upload(
-        access_token=access_token,
-        metadata={
-            "name": str(artifact_title or "Stimulir export").strip() or "Stimulir export",
-            "mimeType": "application/vnd.google-apps.document",
-        },
-        filename="artifact.html",
-        content_type="text/html",
-        file_bytes=html_source.encode("utf-8"),
-    )
+    try:
+        document = await _google_drive_multipart_upload(
+            access_token=access_token,
+            metadata={
+                "name": str(artifact_title or "Stimulir export").strip() or "Stimulir export",
+                "mimeType": "application/vnd.google-apps.document",
+            },
+            filename="artifact.html",
+            content_type="text/html",
+            file_bytes=html_source.encode("utf-8"),
+        )
+    except GoogleWorkspaceScopeError as exc:
+        exc.missing_scopes = google_missing_scopes(row) or [
+            "https://www.googleapis.com/auth/drive.file"
+        ]
+        raise
     document_id = str(document.get("id") or "").strip()
     if not document_id:
         raise GoogleWorkspaceError("Google Docs did not return a document id.", status_code=502)
@@ -941,20 +985,53 @@ def _raise_for_google_error(
     if response.status_code < 400:
         return
     message = default_message
+    error_obj: Any = None
     try:
         payload = response.json()
-        error = payload.get("error") if isinstance(payload, dict) else None
-        if isinstance(error, dict):
-            extracted = str(error.get("message") or "").strip()
+        error_obj = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error_obj, dict):
+            extracted = str(error_obj.get("message") or "").strip()
             if extracted:
                 message = extracted
-        elif isinstance(error, str) and error.strip():
-            message = error.strip()
+        elif isinstance(error_obj, str) and error_obj.strip():
+            message = error_obj.strip()
     except Exception:
         body = (response.text or "").strip()
         if body:
             message = body[:500]
+    if response.status_code in (401, 403) and _is_google_scope_error(response, error_obj):
+        raise GoogleWorkspaceScopeError(
+            message or "Google Workspace token is missing required scopes — please reconnect.",
+            status_code=409,
+        )
     raise GoogleWorkspaceError(message, status_code=response.status_code or default_status)
+
+
+def _is_google_scope_error(response: httpx.Response, error_obj: Any) -> bool:
+    """Detect Drive/Docs/Sheets responses that indicate the granted token lacks a required scope."""
+    auth_header = response.headers.get("WWW-Authenticate", "")
+    if "insufficient_scope" in auth_header.lower():
+        return True
+    if isinstance(error_obj, dict):
+        status_value = str(error_obj.get("status") or "").upper()
+        if status_value == "PERMISSION_DENIED":
+            return True
+        for detail in error_obj.get("details") or []:
+            if not isinstance(detail, dict):
+                continue
+            reason = str(detail.get("reason") or "").lower()
+            if reason in {"insufficientpermissions", "insufficient_scope"}:
+                return True
+        for err in error_obj.get("errors") or []:
+            if isinstance(err, dict) and str(err.get("reason") or "").lower() in {
+                "insufficientpermissions",
+                "insufficient_scope",
+            }:
+                return True
+        message = str(error_obj.get("message") or "").lower()
+        if "insufficient" in message and "scope" in message:
+            return True
+    return False
 
 
 def _google_scope_satisfied(granted: set[str], required: str) -> bool:

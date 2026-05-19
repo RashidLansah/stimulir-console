@@ -30,7 +30,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment } from '@/lib/types/agent-chat';
+import type { ChatMessage as ChatMessageType, ChatStreamEvent, ToolCall, ChatAttachment } from '@/lib/types/agent-chat';
 import { ThinkingBlock } from './ThinkingBlock';
 import { ExtAppCardHost } from './ExtAppCardHost';
 import {
@@ -151,6 +151,58 @@ function loadSyntaxHighlighterModule(): Promise<SyntaxHighlighterModule> {
 function formatSkillPreparationLabel(skillName: string): string {
   const label = String(skillName || '').trim();
   return label ? `Preparing ${label} widget...` : 'Preparing widget...';
+}
+
+function isReasoningLikeActivity(label: string): boolean {
+  return /\b(reasoning|analysis|analyzing|analysing)\b/i.test(label);
+}
+
+function isLiveStreamEvent(event: ChatStreamEvent): boolean {
+  const status = String(event.status || 'active').toLowerCase();
+  return status !== 'complete';
+}
+
+function streamEventPriority(event: ChatStreamEvent): number {
+  const status = String(event.status || '').toLowerCase();
+  const label = String(event.label || '').toLowerCase();
+  const statusBoost = status === 'error' || status === 'blocked' ? 1000 : 0;
+  if (event.kind === 'artifact') return statusBoost + 120;
+  if (event.kind === 'tool') return statusBoost + 110;
+  if (event.kind === 'input') return statusBoost + 105;
+  if (event.kind === 'status') return statusBoost + 95;
+  if (event.kind === 'runtime') return statusBoost + 85;
+  if (event.kind === 'phase') {
+    if (label.includes('writing') || label.includes('finalizing') || label.includes('artifact')) {
+      return statusBoost + 100;
+    }
+    return statusBoost + 45;
+  }
+  if (event.kind === 'skill') return statusBoost + 75;
+  return statusBoost + 50;
+}
+
+function eventTimestampMs(event: ChatStreamEvent): number {
+  const raw = event.updatedAt || event.startedAt || event.completedAt || '';
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function pickVisibleStreamEvent(
+  events: ChatStreamEvent[] | undefined,
+  hasReasoningLane: boolean,
+): ChatStreamEvent | null {
+  const candidates = (events || [])
+    .filter((event) => String(event.label || '').trim().length > 0)
+    .filter(isLiveStreamEvent)
+    .filter((event) => !(hasReasoningLane && event.kind === 'phase' && isReasoningLikeActivity(event.label)));
+
+  if (candidates.length === 0) return null;
+
+  return [...candidates].sort((a, b) => {
+    const priorityDelta = streamEventPriority(b) - streamEventPriority(a);
+    if (priorityDelta !== 0) return priorityDelta;
+    return eventTimestampMs(b) - eventTimestampMs(a);
+  })[0];
 }
 
 async function writeTextToClipboard(text: string): Promise<void> {
@@ -380,20 +432,15 @@ export function ChatMessage({
 
   useEffect(() => {
     if (!isStreaming) return;
-    const hasLiveLatency = Boolean(message.activityStartedAt || message.thinkingStartedAt);
+    const hasLiveStreamEventLatency = Boolean(
+      (message.streamEvents || []).some((event) => event.startedAt || event.updatedAt)
+    );
+    const hasLiveLatency = Boolean(message.activityStartedAt || message.thinkingStartedAt || hasLiveStreamEventLatency);
     if (!hasLiveLatency) return;
     const id = window.setInterval(() => setNowMs(Date.now()), 500);
     return () => window.clearInterval(id);
-  }, [isStreaming, message.activityStartedAt, message.thinkingStartedAt]);
+  }, [isStreaming, message.activityStartedAt, message.thinkingStartedAt, message.streamEvents]);
 
-  const activityIcon = (() => {
-    const normalized = activityLabel.toLowerCase();
-    if (!normalized) return null;
-    if (normalized.includes('artifact')) return FileCode2;
-    if (normalized.includes('tool')) return Wrench;
-    if (normalized.includes('analyz') || normalized.includes('retriev') || normalized.includes('validat')) return Database;
-    return Sparkles;
-  })();
   const hasBrowserSteps = Boolean(message.browserSteps && message.browserSteps.length > 0);
   const hasVisibleReasoningParts = normalizedContentParts.some(
     (part) =>
@@ -407,16 +454,44 @@ export function ChatMessage({
     typeof message.thinkingDurationMs === 'number' ||
     Boolean(message.thinkingStartedAt);
   const shouldRenderThinkingBlock = hasBrowserSteps || (!hasVisibleReasoningParts && hasThinkingBlock);
+  const hasReasoningLane = hasVisibleReasoningParts || shouldRenderThinkingBlock;
+  const visibleStreamEvent = pickVisibleStreamEvent(message.streamEvents, hasReasoningLane);
+  const structuredActivityLabel = String(visibleStreamEvent?.label || '').trim();
+  const isReasoningActivity = isReasoningLikeActivity(activityLabel);
+  const shouldSuppressReasoningActivity = hasReasoningLane && isReasoningActivity && !skillLabel && !structuredActivityLabel;
+  const visibleActivityLabel =
+    structuredActivityLabel ||
+    (hasReasoningLane && isReasoningActivity && skillLabel
+      ? skillLabel
+      : activityLabel);
+  const visibleActivityElapsedSeconds = useMemo(() => {
+    const startMs = parseIsoMs(visibleStreamEvent?.startedAt || message.activityStartedAt);
+    if (startMs === null) return activityElapsedSeconds;
+    return Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  }, [activityElapsedSeconds, message.activityStartedAt, nowMs, visibleStreamEvent?.startedAt]);
+  const activityIcon = (() => {
+    const normalized = visibleActivityLabel.toLowerCase();
+    if (!normalized) return null;
+    if (visibleStreamEvent?.kind === 'artifact' || normalized.includes('artifact')) return FileCode2;
+    if (visibleStreamEvent?.kind === 'tool' || normalized.includes('tool')) return Wrench;
+    if (normalized.includes('analyz') || normalized.includes('retriev') || normalized.includes('validat')) return Database;
+    return Sparkles;
+  })();
+  // The `isStreaming` prop is a single global flag — it flips to true whenever
+  // ANY turn is active, including a newer turn that started after this message
+  // finished. Gate on the message's own status so completed messages don't
+  // keep showing activity chips (e.g. lingering "finalizing... 4s") when the
+  // next queued turn kicks off.
   const shouldRenderActivityRow =
     isAssistant &&
     isStreaming &&
-    activityLabel &&
+    visibleActivityLabel &&
     activityIcon &&
-    !(shouldRenderThinkingBlock && activityLabel.toLowerCase().includes('reasoning'));
+    !shouldSuppressReasoningActivity;
   const shouldRenderLongRunningHandoffHint =
     shouldRenderActivityRow &&
-    typeof activityElapsedSeconds === 'number' &&
-    activityElapsedSeconds >= 30 &&
+    typeof visibleActivityElapsedSeconds === 'number' &&
+    visibleActivityElapsedSeconds >= 30 &&
     extAppCards.length === 0 &&
     !hasInterleavedToolCalls &&
     inlineArtifacts.length === 0;
@@ -692,9 +767,9 @@ export function ChatMessage({
                 {React.createElement(activityIcon, {
                   className: 'h-4 w-4 flex-shrink-0 animate-pulse text-[hsl(var(--chat-accent,27_55%_63%))]',
                 })}
-                <span className="text-[hsl(var(--chat-accent,27_55%_63%))]">{activityLabel}...</span>
-                {typeof activityElapsedSeconds === 'number' && (
-                  <span className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">{activityElapsedSeconds}s</span>
+                <span className="text-[hsl(var(--chat-accent,27_55%_63%))]">{visibleActivityLabel}...</span>
+                {typeof visibleActivityElapsedSeconds === 'number' && (
+                  <span className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">{visibleActivityElapsedSeconds}s</span>
                 )}
               </div>
               {shouldRenderLongRunningHandoffHint ? (

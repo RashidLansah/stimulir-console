@@ -28,7 +28,7 @@ while :; do
     fi
 done
 
-APP_ROLE=${APP_ROLE:-all}
+APP_ROLE=${APP_ROLE:-api}
 echo "[backend] APP_ROLE=$APP_ROLE"
 
 if [ "${AGENT_OS_RUNTIME_ENABLED:-true}" != "false" ] \

@@ -92,9 +92,15 @@ def build_financial_modeling_plan(
         "Then include concrete execution evidence."
     )
 
+    # Per-tenant-user attribution: orchestrator/UI threads the initiating
+    # user's id through args as ``userId``; promote it to a top-level
+    # Plan field so the row gets an indexed user_id column.
+    user_id = str(args.get("userId") or args.get("user_id") or "").strip() or None
+
     return Plan(
         session_id=session_id,
         business_profile_id=str(business_profile_id),
+        user_id=user_id,
         root_slug=f"finance-model-{summary[:40].lower().replace(' ', '-') or 'workbook'}",
         goal=f"Build and verify the financial model '{summary}'",
         summary=f"Financial model build for {summary}",

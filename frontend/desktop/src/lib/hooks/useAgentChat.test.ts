@@ -409,6 +409,33 @@ describe('useAgentChat pinned attachments', () => {
     expect(assistant?.thinking).toContain('Validate confidence bounds.');
   });
 
+  it('keeps the canonical reasoning lane after reasoning completes', async () => {
+    streamEvents = [
+      { type: 'reasoning_delta', reasoning: 'Private plan stays in the reasoning lane.' },
+      { type: 'reasoning_done' },
+      { type: 'item.delta', data: { delta: 'Visible response text.' } },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Summarize the tasks');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.content).toContain('Visible response text.');
+    expect(assistant?.content).not.toContain('Private plan');
+    const reasoningPart = assistant?.contentParts?.find((part: any) => part.type === 'reasoning') as any;
+    expect(reasoningPart).toBeTruthy();
+    expect(reasoningPart?.streaming).toBe(false);
+    expect(reasoningPart?.text).toContain('Private plan stays in the reasoning lane.');
+  });
+
   it('does not create a visible reasoning timer when reasoning_start has no deltas', async () => {
     streamEvents = [
       { type: 'phase', phase: 'reasoning' },
@@ -549,6 +576,11 @@ describe('useAgentChat pinned attachments', () => {
     );
     expect(inFlightAssistant?.skillName).toBe('Finance Close Tracker');
     expect(inFlightAssistant?.activity).toBe('Finance Close Tracker');
+    expect(inFlightAssistant?.streamEvents?.some((event) =>
+      event.kind === 'skill' &&
+      event.label === 'Finance Close Tracker' &&
+      event.status === 'active'
+    )).toBe(true);
 
     await act(async () => {
       await pendingComplete?.();
@@ -590,6 +622,11 @@ describe('useAgentChat pinned attachments', () => {
     );
     expect(inFlightAssistant?.skillName).toBe('Finance Close Tracker');
     expect(inFlightAssistant?.activity).toBe('Finalizing');
+    expect(inFlightAssistant?.streamEvents?.some((event) =>
+      event.kind === 'phase' &&
+      event.label === 'Finalizing' &&
+      event.status === 'active'
+    )).toBe(true);
 
     await act(async () => {
       await pendingComplete?.();
@@ -1172,6 +1209,45 @@ describe('useAgentChat pinned attachments', () => {
     expect(assistant?.content).toContain('<antArtifact');
     expect(assistant?.content).toContain('Acme Corporation - March 2026 Month-End Close Report');
     expect(Array.isArray((assistant?.metadata as any)?.artifacts)).toBe(true);
+  });
+
+  it('preserves live structured stream events when durable hydration returns a poorer transcript', () => {
+    const sessionId = 'stream-events-restore-1';
+    const merged = mergeLocalRichParts(
+      [
+        {
+          id: 'assistant-1',
+          sessionId,
+          role: 'assistant',
+          content: '',
+          status: 'streaming',
+          metadata: { durableRunId: 'run-1' },
+          createdAt: '2026-04-03T09:00:01.000Z',
+        },
+      ] as any,
+      [
+        {
+          id: 'assistant-1',
+          sessionId,
+          role: 'assistant',
+          content: '',
+          status: 'streaming',
+          metadata: { durableRunId: 'run-1' },
+          streamEvents: [
+            {
+              id: 'skill:finance_task_status',
+              kind: 'skill',
+              label: 'Finance Task Status',
+              status: 'active',
+              startedAt: '2026-04-03T09:00:01.000Z',
+            },
+          ],
+          createdAt: '2026-04-03T09:00:01.000Z',
+        },
+      ] as any,
+    );
+
+    expect(merged[0].streamEvents?.[0]?.label).toBe('Finance Task Status');
   });
 
   it('attaches separate ext-app card events to matching content-parts tool calls', async () => {

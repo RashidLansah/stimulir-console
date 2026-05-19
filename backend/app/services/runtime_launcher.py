@@ -4,11 +4,13 @@ import asyncio
 from dataclasses import dataclass
 import logging
 import os
+import signal
 import shlex
 from pathlib import Path
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from app.core.config import settings
+from app.services.singleton_leader import run_with_pg_advisory_lock
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +48,10 @@ STRICT_REQUIRED_PROMPT_KEYS = {
 
 
 def normalize_role(role: Optional[str]) -> str:
-    raw = (role or "all").strip().lower()
+    raw = (role or "api").strip().lower()
     if raw not in VALID_APP_ROLES:
-        logger.warning("Unknown APP_ROLE=%s, defaulting to 'all'", raw)
-        return "all"
+        logger.warning("Unknown APP_ROLE=%s, defaulting to 'api'", raw)
+        return "api"
     return raw
 
 
@@ -106,6 +108,26 @@ class RuntimeTasks:
         ):
             if task:
                 yield task
+
+
+def _start_singleton_task(
+    *,
+    name: str,
+    lock_id: int,
+    runner: Callable[[], Awaitable[None]],
+) -> asyncio.Task:
+    retry_interval = max(
+        1.0,
+        float(getattr(settings, "RUNTIME_SINGLETON_LEADER_RETRY_SECONDS", 15.0) or 15.0),
+    )
+    return asyncio.create_task(
+        run_with_pg_advisory_lock(
+            name=name,
+            lock_id=lock_id,
+            runner=runner,
+            retry_interval_seconds=retry_interval,
+        )
+    )
 
 
 async def start_agent_os_runtime_process() -> Optional[asyncio.subprocess.Process]:
@@ -173,12 +195,31 @@ async def start_agent_os_runtime_process() -> Optional[asyncio.subprocess.Proces
     env.setdefault("CODE_RUNTIME_API_KEY", str(getattr(settings, "CODE_RUNTIME_API_KEY", "")))
     env.setdefault("CODE_RUNTIME_DEFAULT_MODEL", code_runtime_model)
     env.setdefault("DEFAULT_AGENT_MODEL", str(getattr(settings, "DEFAULT_AGENT_MODEL", "MiniMaxAI/MiniMax-M2.5")))
+    runtime_host = str(env.get("AGENT_OS_RUNTIME_HOST") or "127.0.0.1")
+    runtime_port = int(str(env.get("AGENT_OS_RUNTIME_PORT") or "2478"))
+
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(runtime_host, runtime_port),
+            timeout=0.25,
+        )
+        writer.close()
+        await writer.wait_closed()
+        logger.info(
+            "Agent OS TS runtime already listening at http://%s:%s; reusing existing process",
+            runtime_host,
+            runtime_port,
+        )
+        return None
+    except (OSError, asyncio.TimeoutError):
+        pass
 
     try:
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=cwd,
             env=env,
+            start_new_session=True,
         )
     except FileNotFoundError as exc:
         logger.error("Agent OS runtime start failed: %s", exc)
@@ -187,8 +228,8 @@ async def start_agent_os_runtime_process() -> Optional[asyncio.subprocess.Proces
     logger.info(
         "Started Agent OS TS runtime pid=%s url=http://%s:%s",
         process.pid,
-        env.get("AGENT_OS_RUNTIME_HOST"),
-        env.get("AGENT_OS_RUNTIME_PORT"),
+        runtime_host,
+        runtime_port,
     )
     return process
 
@@ -327,77 +368,121 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
         from app.services.experiment_scheduler import ExperimentScheduler
 
         scheduler = ExperimentScheduler()
-        tasks.experiment_scheduler_task = asyncio.create_task(scheduler.run_loop())
-        logger.info("Started experiment scheduler")
+        tasks.experiment_scheduler_task = _start_singleton_task(
+            name="Experiment scheduler",
+            lock_id=int(getattr(settings, "EXPERIMENT_SCHEDULER_LEADER_LOCK_ID", 438726) or 438726),
+            runner=scheduler.run_loop,
+        )
+        logger.info("Armed experiment scheduler leader-election task")
 
     if run_scheduler and getattr(settings, "NOTIFICATION_DISPATCHER_ENABLED", False):
         from app.services.notification_dispatcher import start_notification_dispatcher
 
-        tasks.notification_dispatcher_task = asyncio.create_task(start_notification_dispatcher())
-        logger.info("Started notification dispatcher")
+        tasks.notification_dispatcher_task = _start_singleton_task(
+            name="Notification dispatcher",
+            lock_id=int(getattr(settings, "NOTIFICATION_DISPATCHER_LEADER_LOCK_ID", 438727) or 438727),
+            runner=start_notification_dispatcher,
+        )
+        logger.info("Armed notification dispatcher leader-election task")
 
     if run_scheduler and getattr(settings, "SKILL_FEEDBACK_DISPATCHER_ENABLED", True):
         from app.services.skill_reflection_worker import start_skill_feedback_dispatcher
 
-        tasks.skill_feedback_dispatcher_task = asyncio.create_task(start_skill_feedback_dispatcher())
-        logger.info("Started skill feedback dispatcher")
+        tasks.skill_feedback_dispatcher_task = _start_singleton_task(
+            name="Skill feedback dispatcher",
+            lock_id=int(getattr(settings, "SKILL_FEEDBACK_DISPATCHER_LEADER_LOCK_ID", 438728) or 438728),
+            runner=start_skill_feedback_dispatcher,
+        )
+        logger.info("Armed skill feedback dispatcher leader-election task")
 
     if run_scheduler and getattr(settings, "PENDING_CONFIRMATION_RESOLUTION_ENABLED", True):
         from app.services.pending_confirmation_resolution import (
             start_pending_confirmation_resolution_dispatcher,
         )
 
-        tasks.pending_confirmation_resolution_task = asyncio.create_task(
-            start_pending_confirmation_resolution_dispatcher()
+        tasks.pending_confirmation_resolution_task = _start_singleton_task(
+            name="Pending confirmation resolution dispatcher",
+            lock_id=int(
+                getattr(settings, "PENDING_CONFIRMATION_RESOLUTION_LEADER_LOCK_ID", 438729)
+                or 438729
+            ),
+            runner=start_pending_confirmation_resolution_dispatcher,
         )
-        logger.info("Started pending confirmation resolution dispatcher")
+        logger.info("Armed pending confirmation resolution leader-election task")
 
     if run_scheduler and getattr(settings, "PENDING_SKILL_EXECUTION_RESOLUTION_ENABLED", True):
         from app.services.pending_skill_execution_resolution import (
             start_pending_skill_execution_resolution_dispatcher,
         )
 
-        tasks.pending_skill_execution_resolution_task = asyncio.create_task(
-            start_pending_skill_execution_resolution_dispatcher()
+        tasks.pending_skill_execution_resolution_task = _start_singleton_task(
+            name="Pending skill execution resolution dispatcher",
+            lock_id=int(
+                getattr(settings, "PENDING_SKILL_EXECUTION_RESOLUTION_LEADER_LOCK_ID", 438730)
+                or 438730
+            ),
+            runner=start_pending_skill_execution_resolution_dispatcher,
         )
-        logger.info("Started pending skill execution resolution dispatcher")
+        logger.info("Armed pending skill execution resolution leader-election task")
 
     if run_scheduler and getattr(settings, "DEGRADED_SKILL_RECHECKER_ENABLED", True):
         from app.services.degraded_skill_rechecker import (
             start_degraded_skill_rechecker_dispatcher,
         )
 
-        tasks.degraded_skill_rechecker_task = asyncio.create_task(
-            start_degraded_skill_rechecker_dispatcher()
+        tasks.degraded_skill_rechecker_task = _start_singleton_task(
+            name="Degraded skill rechecker",
+            lock_id=int(getattr(settings, "DEGRADED_SKILL_RECHECKER_LEADER_LOCK_ID", 438731) or 438731),
+            runner=start_degraded_skill_rechecker_dispatcher,
         )
-        logger.info("Started degraded skill rechecker dispatcher")
+        logger.info("Armed degraded skill rechecker leader-election task")
 
     if run_scheduler:
         from app.services.adaptive_execution_generation_worker import start_adapter_generation_dispatcher
         from app.services.schedule_choreo_worker import start_schedule_ticker
 
-        tasks.adapter_generation_dispatcher_task = asyncio.create_task(start_adapter_generation_dispatcher())
-        logger.info("Started adapter generation dispatcher")
-        tasks.schedule_ticker_task = asyncio.create_task(start_schedule_ticker())
-        logger.info("Started schedule ticker")
+        tasks.adapter_generation_dispatcher_task = _start_singleton_task(
+            name="Adaptive execution generation dispatcher",
+            lock_id=int(getattr(settings, "ADAPTER_GENERATION_DISPATCHER_LEADER_LOCK_ID", 438732) or 438732),
+            runner=start_adapter_generation_dispatcher,
+        )
+        logger.info("Armed adapter generation leader-election task")
+        tasks.schedule_ticker_task = _start_singleton_task(
+            name="Schedule ticker",
+            lock_id=int(getattr(settings, "SCHEDULE_TICKER_LEADER_LOCK_ID", 438733) or 438733),
+            runner=start_schedule_ticker,
+        )
+        logger.info("Armed schedule ticker leader-election task")
 
     if run_scheduler and getattr(settings, "SIGNUP_ONBOARDING_SCHEDULER_ENABLED", False):
         from app.services.signup_onboarding_scheduler import start_signup_onboarding_scheduler
 
-        tasks.signup_onboarding_task = asyncio.create_task(start_signup_onboarding_scheduler())
-        logger.info("Started signup onboarding scheduler")
+        tasks.signup_onboarding_task = _start_singleton_task(
+            name="Signup onboarding scheduler",
+            lock_id=int(getattr(settings, "SIGNUP_ONBOARDING_SCHEDULER_LEADER_LOCK_ID", 438734) or 438734),
+            runner=start_signup_onboarding_scheduler,
+        )
+        logger.info("Armed signup onboarding leader-election task")
 
     if run_scheduler and getattr(settings, "LINEAR_INGESTION_ENABLED", False):
         from app.services.linear_ingestion_worker import run_loop as run_linear_ingestion_loop
 
-        tasks.linear_ingestion_task = asyncio.create_task(run_linear_ingestion_loop())
-        logger.info("Started Linear ingestion worker")
+        tasks.linear_ingestion_task = _start_singleton_task(
+            name="Linear ingestion worker",
+            lock_id=int(getattr(settings, "LINEAR_INGESTION_LEADER_LOCK_ID", 438735) or 438735),
+            runner=run_linear_ingestion_loop,
+        )
+        logger.info("Armed Linear ingestion leader-election task")
 
     if run_scheduler and getattr(settings, "OPS_OUTBOX_DISPATCHER_ENABLED", False):
         from app.services.ops_outbox_dispatcher import start_ops_outbox_dispatcher
 
-        tasks.ops_outbox_task = asyncio.create_task(start_ops_outbox_dispatcher())
-        logger.info("Started ops outbox dispatcher")
+        tasks.ops_outbox_task = _start_singleton_task(
+            name="Ops outbox dispatcher",
+            lock_id=int(getattr(settings, "OPS_OUTBOX_DISPATCHER_LEADER_LOCK_ID", 438736) or 438736),
+            runner=start_ops_outbox_dispatcher,
+        )
+        logger.info("Armed ops outbox leader-election task")
 
     if run_scheduler and getattr(settings, "TRUELAYER_SYNC_SCHEDULER_ENABLED", False):
         from app.services.truelayer_sync_scheduler import run_loop as run_truelayer_sync_loop
@@ -424,11 +509,21 @@ async def stop_runtime_tasks(tasks: RuntimeTasks) -> None:
     if tasks.agent_os_runtime_process is not None:
         process = tasks.agent_os_runtime_process
         if process.returncode is None:
-            process.terminate()
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), timeout=5)
             except asyncio.TimeoutError:
-                process.kill()
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    process.kill()
                 await process.wait()
 
     for task in tasks.iter_tasks():

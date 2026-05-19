@@ -132,7 +132,23 @@ function extractStreamText(data: Record<string, any>): string {
 
 function extractStreamContentKind(data: Record<string, any>): string {
   const nested = data?.data && typeof data.data === 'object' ? data.data : {};
-  return String(data.content_kind || nested.content_kind || '');
+  const explicitKind = String(
+    data.content_kind ||
+    data.content_type ||
+    nested.content_kind ||
+    nested.content_type ||
+    ''
+  ).trim().toLowerCase();
+  if (explicitKind === 'analysis') return 'reasoning';
+  if (explicitKind) return explicitKind;
+
+  if (typeof data.reasoning === 'string' || typeof nested.reasoning === 'string') {
+    return 'reasoning';
+  }
+
+  const nestedType = String(nested.type || '').trim().toLowerCase();
+  if (nestedType === 'reasoning' || nestedType === 'analysis') return 'reasoning';
+  return '';
 }
 
 type SseDispatchResult = 'continue' | 'done' | 'error';
@@ -616,6 +632,79 @@ export const chatRunsApi = {
       params: { after_seq: afterSeq },
     });
     return res.data || [];
+  },
+
+  streamEvents: async (
+    runId: string,
+    options: {
+      afterSeq?: number;
+      signal?: AbortSignal;
+      onEvent: (event: ChatRunEvent) => void;
+      onDone?: () => void;
+      onError?: (error: string) => void;
+    },
+  ): Promise<void> => {
+    const cleanRunId = encodeURIComponent(String(runId || '').trim());
+    if (!cleanRunId) return;
+    const baseUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000');
+    const afterSeq = Math.max(0, Number(options.afterSeq || 0));
+    const session = getRuntimeSession() ?? await getSessionSafely(1_500);
+    const token = String(session?.access_token || '').trim();
+    const response = await fetch(
+      `${baseUrl}${CHAT_RUNS_BASE}/${cleanRunId}/events/stream?after_seq=${afterSeq}`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'text/event-stream',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        signal: options.signal,
+      },
+    );
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => '');
+      const message = `HTTP ${response.status}${errorText ? `: ${errorText}` : ''}`;
+      options.onError?.(message);
+      return;
+    }
+    const reader = response.body?.getReader();
+    if (!reader) {
+      options.onError?.('Streaming unavailable: response body reader not available on this platform.');
+      return;
+    }
+
+    const decoder = new TextDecoder();
+    const sseState = createSseParseState();
+    const dispatchDataLine = (dataStr: string): SseDispatchResult => {
+      if (dataStr.trim() === '[DONE]') {
+        options.onDone?.();
+        return 'done';
+      }
+      try {
+        const parsed = JSON.parse(dataStr.trim()) as ChatRunEvent;
+        if (parsed && typeof parsed === 'object' && parsed.run_id) {
+          options.onEvent(parsed);
+        }
+      } catch {
+        return 'continue';
+      }
+      return 'continue';
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        flushSseState(sseState, dispatchDataLine);
+        options.onDone?.();
+        return;
+      }
+      const terminal = consumeSseChunk(
+        decoder.decode(value, { stream: true }),
+        sseState,
+        dispatchDataLine,
+      );
+      if (terminal === 'done' || terminal === 'error') return;
+    }
   },
 };
 

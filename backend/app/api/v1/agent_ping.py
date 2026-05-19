@@ -27,7 +27,7 @@ from uuid import UUID
 import secrets
 
 import httpx
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, false, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pydantic import BaseModel, Field
@@ -38,7 +38,13 @@ from app.api import deps
 from app.api.business_scope import resolve_authorized_business_scope
 from app.api.v1.business_settings import check_business_owner_access
 from app.services.agent_ping_client import AgentPingClient
-from app.models.agent_trace import AgentChat, AgentMessage
+from app.models.agent_trace import (
+    AgentChat,
+    AgentChatBranch,
+    AgentDebugLog,
+    AgentMessage,
+    AgentToolCall,
+)
 from app.models.business_operation import BusinessOperation
 from app.models.communication import CommunicationOAuthState, CommunicationRouteLink
 from app.services.ops_domains import DOMAIN_ALIASES, DOMAIN_LABELS, normalize_ops_domain
@@ -152,6 +158,18 @@ def _local_channel_identities() -> Dict[str, Any]:
             "value": whatsapp_number,
             "configured": _has_whatsapp_runtime_config(),
         },
+    }
+
+
+def _local_whatsapp_status(error: str | None = None) -> Dict[str, Any]:
+    configured = _has_whatsapp_runtime_config()
+    return {
+        "provider": "whatsapp",
+        "configured": configured,
+        "connected": False,
+        "ready": False,
+        "status": "unavailable" if configured else "not_configured",
+        "error": error,
     }
 
 
@@ -760,12 +778,15 @@ async def list_communication_session_history(
     request: Request,
     domain: Optional[str] = None,
     limit: int = 20,
+    offset: int = 0,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     """List communication adapter sessions (Slack/WhatsApp/Telegram) as chat history.
 
     Returns sessions in the same format as regular chat history for merging in the frontend sidebar.
+    Supports offset-based pagination via `limit` (max 100) and `offset`. Response includes
+    `has_more` so the client can render a "Load more" affordance without a second COUNT query.
     """
     scope = await resolve_authorized_business_scope(
         db=db, current_user=current_user, request=request,
@@ -783,6 +804,8 @@ async def list_communication_session_history(
             return "engineering_ops"
         if op_domain == "growth_ops" or "growth" in ctx or title.startswith("growth"):
             return "growth_ops"
+        if op_domain == "legal_ops" or "legal" in ctx or title.startswith("legal"):
+            return "legal_ops"
         return "finance_ops"
 
     message_stats = (
@@ -825,7 +848,15 @@ async def list_communication_session_history(
                     AgentChat.title.ilike("Growth%"),
                 )
             )
-        else:
+        elif normalized_domain == "legal_ops":
+            query = query.where(
+                or_(
+                    BusinessOperation.domain == "legal_ops",
+                    AgentChat.context_type.ilike("%legal%"),
+                    AgentChat.title.ilike("Legal%"),
+                )
+            )
+        elif normalized_domain == "finance_ops":
             query = query.where(
                 or_(
                     BusinessOperation.domain.in_(["finance", "finance_accounting", "finance_ops"]),
@@ -836,10 +867,29 @@ async def list_communication_session_history(
                     AgentChat.title.ilike("Finance%"),
                 )
             )
+        else:
+            # Unknown domain — return no rows rather than silently leaking finance
+            # data into another workspace's view.
+            query = query.where(false())
 
-    query = query.order_by(AgentChat.created_at.desc()).limit(min(limit, 50))
+    page_size = max(1, min(limit, 100))
+    page_offset = max(0, offset)
+    # Sort by the same field the frontend sorts on (last activity, falling back
+    # to created_at) so paginated pages don't interleave once merged with local
+    # state. Tie-break by `id` to keep paging deterministic when timestamps
+    # collide.
+    sort_timestamp = func.coalesce(message_stats.c.last_message_at, AgentChat.created_at)
+    # Fetch one extra row to detect whether more results exist without a separate COUNT(*).
+    query = (
+        query.order_by(sort_timestamp.desc(), AgentChat.id.desc())
+        .offset(page_offset)
+        .limit(page_size + 1)
+    )
     result = await db.execute(query)
     rows = result.all()
+    has_more = len(rows) > page_size
+    if has_more:
+        rows = rows[:page_size]
 
     sessions = []
     for chat, message_count, last_message_at in rows:
@@ -852,9 +902,12 @@ async def list_communication_session_history(
             if chat_domain == "engineering_ops"
             else "/ops/growth"
             if chat_domain == "growth_ops"
+            else "/ops/legal"
+            if chat_domain == "legal_ops"
             else "/ops/finance"
         )
-        continue_url = f"{base}{domain_path}/chat?{urlencode({'thread': 'workspace', 'session': str(chat.id), 'source': 'slack'})}"
+        source_tag = (chat.communication_provider or "communication").strip().lower() or "communication"
+        continue_url = f"{base}{domain_path}/chat?{urlencode({'thread': 'workspace', 'session': str(chat.id), 'source': source_tag})}"
 
         sessions.append({
             "id": str(chat.id),
@@ -872,7 +925,69 @@ async def list_communication_session_history(
             "continue_url": continue_url,
         })
 
-    return {"sessions": sessions, "count": len(sessions)}
+    return {
+        "sessions": sessions,
+        "count": len(sessions),
+        "limit": page_size,
+        "offset": page_offset,
+        "has_more": has_more,
+    }
+
+
+@router.delete("/sessions/communication-history/{chat_id}")
+async def delete_communication_session_history(
+    chat_id: UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Delete a communication-session chat (Slack/WhatsApp/Telegram import).
+
+    Scoped to the caller's business profile when supplied via header — a chat
+    that does not belong to the resolved profile returns 403. Bulk SQL DELETEs
+    are issued instead of relying on the ORM cascade because `AgentMessage`
+    has self-referential FKs (parent_message_id / source_message_id) that
+    confuse SQLAlchemy's in-session topological sort with a
+    CircularDependencyError. The DB FKs are `ON DELETE SET NULL`, so the
+    self-references resolve correctly at the DB layer.
+    """
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=request.headers.get("X-Business-Profile-Id"),
+        required=False,
+        context="communication session delete",
+    )
+    bp_id = scope.business_profile_id if scope else None
+
+    chat = (await db.execute(select(AgentChat).where(AgentChat.id == chat_id))).scalar_one_or_none()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+    if chat.communication_session_key is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Chat is not a communication session; use the chat-session delete endpoint instead.",
+        )
+    if bp_id is not None and chat.business_profile_id != bp_id:
+        raise HTTPException(status_code=403, detail="Chat does not belong to this business profile")
+
+    # Break message self-references first so the row delete is unambiguous,
+    # then bulk-delete children in FK order, then the chat itself.
+    await db.execute(
+        update(AgentMessage)
+        .where(AgentMessage.chat_id == chat_id)
+        .values(parent_message_id=None, source_message_id=None)
+    )
+    await db.execute(delete(AgentToolCall).where(
+        AgentToolCall.message_id.in_(select(AgentMessage.id).where(AgentMessage.chat_id == chat_id))
+    ))
+    await db.execute(delete(AgentDebugLog).where(AgentDebugLog.chat_id == chat_id))
+    await db.execute(delete(AgentMessage).where(AgentMessage.chat_id == chat_id))
+    await db.execute(delete(AgentChatBranch).where(AgentChatBranch.chat_id == chat_id))
+    await db.execute(delete(AgentChat).where(AgentChat.id == chat_id))
+    await db.commit()
+    return {"success": True, "id": str(chat_id)}
 
 
 @router.get("/channels/slack/installations", response_model=list[SlackInstallationOut])
@@ -1159,7 +1274,17 @@ async def send_message(request: Request, current_user: dict = Depends(deps.get_c
 @router.get("/channels/whatsapp/status")
 async def get_whatsapp_status(current_user: dict = Depends(deps.get_current_user)):
     client = AgentPingClient()
-    return await client.get_whatsapp_status()
+    try:
+        return await client.get_whatsapp_status()
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code if exc.response is not None else None
+        if status_code not in {404, 502, 503, 504}:
+            raise
+        logger.warning("Agent-ping WhatsApp status unavailable (%s); serving local fallback", status_code)
+        return _local_whatsapp_status(error=f"agent_ping_status_{status_code or 'unavailable'}")
+    except httpx.RequestError as exc:
+        logger.warning("Agent-ping WhatsApp status request failed; serving local fallback: %s", exc)
+        return _local_whatsapp_status(error="agent_ping_unreachable")
 
 
 @router.get("/channels/{provider}/connection-status")

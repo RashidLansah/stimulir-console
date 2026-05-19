@@ -20,7 +20,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import apiClient from '@/lib/api/client';
-import { agentPingChatApi } from '@/lib/api/agent-ping-chat';
+import { agentPingChatApi, type CommunicationSessionSummary } from '@/lib/api/agent-ping-chat';
 import {
   clearNotificationsViaCapability,
   deleteNotificationViaCapability,
@@ -49,6 +49,7 @@ import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
+const HISTORY_PAGE_SIZE = 30;
 
 // Simple relative time formatter (avoids date-fns dependency)
 function formatRelativeTime(dateString: string): string {
@@ -133,19 +134,16 @@ function writeSeenMap(map: SeenMap) {
   localStorage.setItem(CHAT_SEEN_KEY, JSON.stringify(map));
 }
 
-type HistoryDomainFilter = 'all' | 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops';
+type HistoryDomainFilter = 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops';
 
-const HISTORY_DOMAIN_OPTIONS: Array<{
-  value: HistoryDomainFilter;
-  label: string;
-  domainKey?: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops';
-}> = [
-  { value: 'all', label: 'All ops' },
-  { value: 'finance_ops', label: 'Finance', domainKey: 'finance_ops' },
-  { value: 'engineering_ops', label: 'Engineering', domainKey: 'engineering_ops' },
-  { value: 'growth_ops', label: 'Growth', domainKey: 'growth_ops' },
-  { value: 'legal_ops', label: 'Legal', domainKey: 'legal_ops' },
-];
+function getDefaultHistoryDomainFilter(
+  domain: 'finance' | 'engineering' | 'growth' | 'legal'
+): HistoryDomainFilter {
+  if (domain === 'engineering') return 'engineering_ops';
+  if (domain === 'growth') return 'growth_ops';
+  if (domain === 'legal') return 'legal_ops';
+  return 'finance_ops';
+}
 
 function markHistorySessionSeen(
   sessionId: string,
@@ -191,18 +189,27 @@ export function InboxPopover({
   );
   const hasRestoredContinuityRef = useRef(false);
 
-  // Chats
-  const [historySessions, setHistorySessions] = useState<LocalChatHistorySession[]>([]);
-  const [historyDomainFilter, setHistoryDomainFilter] = useState<HistoryDomainFilter>('all');
+  // Chats — local and backend slices live in separate state so refreshes
+  // don't collapse the list to local-only between the local read and the
+  // backend response (which caused the 85↔55↔86 badge flicker).
+  const [localSessions, setLocalSessions] = useState<LocalChatHistorySession[]>([]);
+  const [backendSessions, setBackendSessions] = useState<LocalChatHistorySession[]>([]);
+  // Filter is derived from the workspace the user is in — no manual override.
+  const historyDomainFilter = useMemo<HistoryDomainFilter>(
+    () => getDefaultHistoryDomainFilter(currentOpsDomain),
+    [currentOpsDomain]
+  );
   const [historySearchQuery, setHistorySearchQuery] = useState('');
   const [notificationSearchQuery, setNotificationSearchQuery] = useState('');
   const [seenMap, setSeenMap] = useState<SeenMap>(() => readSeenMap());
+  const [backendOffset, setBackendOffset] = useState(0);
+  const [hasMoreBackend, setHasMoreBackend] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
 
   useEffect(() => {
     const persisted = readOverlayState<{
       is_open?: boolean;
       active_tab?: 'chats' | 'notifications';
-      history_domain_filter?: HistoryDomainFilter;
     }>(continuityKey);
 
     if (persisted) {
@@ -210,45 +217,46 @@ export function InboxPopover({
       if (persisted.active_tab === 'chats' || persisted.active_tab === 'notifications') {
         setActiveTab(persisted.active_tab);
       }
-      const nextFilter = persisted.history_domain_filter;
-      if (
-        nextFilter === 'all' ||
-        nextFilter === 'finance_ops' ||
-        nextFilter === 'engineering_ops' ||
-        nextFilter === 'growth_ops' ||
-        nextFilter === 'legal_ops'
-      ) {
-        setHistoryDomainFilter(nextFilter);
-      }
     }
 
     hasRestoredContinuityRef.current = true;
   }, [continuityKey]);
-
-  // Reset filter if selected domain is no longer allowed
-  useEffect(() => {
-    if (
-      historyDomainFilter !== 'all' &&
-      !allowedDomains.includes(historyDomainFilter)
-    ) {
-      setHistoryDomainFilter('all');
-    }
-  }, [allowedDomains, historyDomainFilter]);
 
   useEffect(() => {
     if (!hasRestoredContinuityRef.current) return;
     writeOverlayState(continuityKey, {
       is_open: isOpen,
       active_tab: activeTab,
-      history_domain_filter: historyDomainFilter,
     });
-  }, [activeTab, continuityKey, historyDomainFilter, isOpen]);
+  }, [activeTab, continuityKey, isOpen]);
+
+  const historySessions = useMemo(() => {
+    const byId = new Map<string, LocalChatHistorySession>();
+    for (const item of [...localSessions, ...backendSessions]) {
+      if (!item.id) continue;
+      const existing = byId.get(item.id);
+      if (!existing || new Date(item.updatedAt).getTime() > new Date(existing.updatedAt).getTime()) {
+        byId.set(item.id, item);
+      }
+    }
+    return [...byId.values()].sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+  }, [localSessions, backendSessions]);
 
   const filteredHistorySessions = useMemo(() => {
-    const domainScoped =
-      historyDomainFilter === 'all'
-        ? historySessions
-        : historySessions.filter((s) => s.metadata?.domain === historyDomainFilter);
+    // Scope to the active workspace. Legacy sessions without a businessProfileId
+    // tag remain visible so users don't lose access to pre-scoping conversations.
+    const workspaceScoped = activeProfile?.id
+      ? historySessions.filter((s) => {
+          const sessionProfileId = String(s.metadata?.businessProfileId || '').trim();
+          return !sessionProfileId || sessionProfileId === activeProfile.id;
+        })
+      : historySessions;
+
+    const domainScoped = workspaceScoped.filter(
+      (s) => s.metadata?.domain === historyDomainFilter
+    );
 
     const query = historySearchQuery.trim().toLowerCase();
     if (!query) return domainScoped;
@@ -264,7 +272,7 @@ export function InboxPopover({
         .toLowerCase();
       return haystack.includes(query);
     });
-  }, [historyDomainFilter, historySearchQuery, historySessions]);
+  }, [activeProfile?.id, historyDomainFilter, historySearchQuery, historySessions]);
 
   const currentMode = useMemo<'chat' | 'govern'>(() => {
     if (location.pathname.includes('/setup/chat')) return 'chat';
@@ -350,8 +358,11 @@ export function InboxPopover({
     return [match, ...filteredHistorySessions.filter((session) => session.id !== currentSessionId)];
   }, [currentChatDescriptor?.session?.id, filteredHistorySessions]);
 
+  // Count unseen chats only over the freshest page-sized window so the count
+  // doesn't grow each time the user clicks "Load more chats". The counter is
+  // a freshness indicator, not a backlog total.
   const unseenChatCount = useMemo(() => {
-    return filteredHistorySessions.filter((session) => {
+    return filteredHistorySessions.slice(0, HISTORY_PAGE_SIZE).filter((session) => {
       const seenAt = seenMap[session.id];
       if (!seenAt) return true;
       return new Date(session.updatedAt).getTime() > new Date(seenAt).getTime();
@@ -386,60 +397,103 @@ export function InboxPopover({
   const [selectedContextRequest, setSelectedContextRequest] = useState<ContextRequest | null>(null);
   const [loadingContextRequest, setLoadingContextRequest] = useState(false);
 
-  const badgeCount = unseenChatCount + unreadCount;
+  // The icon badge surfaces only unread notifications — the urgent interrupt.
+  // Chat unseen counts are surfaced on the in-popover "Chats" tab so the two
+  // signals stay cleanly separated and the icon stops flickering as paginated
+  // chat fetches resolve.
+  const badgeCount = unreadCount;
+
+  const mapBackendSession = useCallback(
+    (session: CommunicationSessionSummary): LocalChatHistorySession | null => {
+      const domain = String(session.domain || '').trim();
+      if (!domain || !allowedDomains.includes(domain)) return null;
+      const createdAt = session.created_at || new Date().toISOString();
+      const updatedAt = session.updated_at || session.completed_at || createdAt;
+      const provider = String(session.provider || 'chat').trim();
+      return {
+        id: String(session.id || ''),
+        mode: 'chat',
+        title: session.title || `${provider.toUpperCase()} conversation`,
+        createdAt,
+        updatedAt,
+        messageCount: Number(session.message_count || (session.has_messages ? 1 : 0)),
+        metadata: {
+          domain,
+          threadType: 'month_workspace',
+          operationType: provider === 'slack' ? 'slack' : 'communication',
+          summary: provider === 'slack' ? 'Slack channel conversation' : 'Communication channel conversation',
+          businessProfileId: activeProfile?.id,
+          topicId: `communication:${session.id}`,
+        },
+      } satisfies LocalChatHistorySession;
+    },
+    [activeProfile?.id, allowedDomains]
+  );
 
   const refreshHistorySessions = useCallback(() => {
-    const localSessions = getLocalChatHistorySessions({ allowedDomains }).slice(0, 30);
-    setHistorySessions(localSessions);
+    // Local sessions update immediately. Backend slice is only replaced
+    // once the network call resolves to avoid an empty/short-list flash.
+    setLocalSessions(getLocalChatHistorySessions({ allowedDomains }));
 
-    if (!activeProfile?.id) return;
+    if (!activeProfile?.id) {
+      setBackendSessions([]);
+      setBackendOffset(0);
+      setHasMoreBackend(false);
+      return;
+    }
     void agentPingChatApi
-      .listCommunicationSessions(activeProfile.id)
+      .listCommunicationSessions(activeProfile.id, {
+        domain: historyDomainFilter,
+        limit: HISTORY_PAGE_SIZE,
+        offset: 0,
+      })
       .then((response) => {
-        const backendSessions: LocalChatHistorySession[] = (response.sessions || [])
-          .map((session) => {
-            const domain = String(session.domain || '').trim();
-            if (!domain || !allowedDomains.includes(domain)) return null;
-            const createdAt = session.created_at || new Date().toISOString();
-            const updatedAt = session.updated_at || session.completed_at || createdAt;
-            const provider = String(session.provider || 'chat').trim();
-            return {
-              id: String(session.id || ''),
-              mode: 'chat',
-              title: session.title || `${provider.toUpperCase()} conversation`,
-              createdAt,
-              updatedAt,
-              messageCount: Number(session.message_count || (session.has_messages ? 1 : 0)),
-              metadata: {
-                domain,
-                threadType: 'month_workspace',
-                operationType: provider === 'slack' ? 'slack' : 'communication',
-                summary: provider === 'slack' ? 'Slack channel conversation' : 'Communication channel conversation',
-                businessProfileId: activeProfile.id,
-                topicId: `communication:${session.id}`,
-              },
-            } satisfies LocalChatHistorySession;
-          })
+        const next: LocalChatHistorySession[] = (response.sessions || [])
+          .map(mapBackendSession)
           .filter(Boolean) as LocalChatHistorySession[];
-
-        const mergedById = new Map<string, LocalChatHistorySession>();
-        for (const item of [...localSessions, ...backendSessions]) {
-          if (!item.id) continue;
-          const existing = mergedById.get(item.id);
-          if (!existing || new Date(item.updatedAt).getTime() > new Date(existing.updatedAt).getTime()) {
-            mergedById.set(item.id, item);
-          }
-        }
-        setHistorySessions(
-          [...mergedById.values()]
-            .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
-            .slice(0, 50)
-        );
+        setBackendSessions(next);
+        setBackendOffset(next.length);
+        setHasMoreBackend(Boolean(response.has_more));
       })
       .catch((error) => {
         console.debug('Failed to load communication chat history:', error);
       });
-  }, [activeProfile?.id, allowedDomains]);
+  }, [activeProfile?.id, allowedDomains, historyDomainFilter, mapBackendSession]);
+
+  const loadMoreHistory = useCallback(async () => {
+    if (isLoadingMore || !hasMoreBackend || !activeProfile?.id) return;
+    setIsLoadingMore(true);
+    try {
+      const response = await agentPingChatApi.listCommunicationSessions(activeProfile.id, {
+        domain: historyDomainFilter,
+        limit: HISTORY_PAGE_SIZE,
+        offset: backendOffset,
+      });
+      const nextSessions: LocalChatHistorySession[] = (response.sessions || [])
+        .map(mapBackendSession)
+        .filter(Boolean) as LocalChatHistorySession[];
+
+      setBackendSessions((prev) => {
+        const byId = new Map<string, LocalChatHistorySession>();
+        for (const item of prev) if (item.id) byId.set(item.id, item);
+        for (const item of nextSessions) if (item.id) byId.set(item.id, item);
+        return [...byId.values()];
+      });
+      setBackendOffset((prev) => prev + nextSessions.length);
+      setHasMoreBackend(Boolean(response.has_more));
+    } catch (error) {
+      console.debug('Failed to load more communication chat history:', error);
+    } finally {
+      setIsLoadingMore(false);
+    }
+  }, [
+    activeProfile?.id,
+    backendOffset,
+    hasMoreBackend,
+    historyDomainFilter,
+    isLoadingMore,
+    mapBackendSession,
+  ]);
 
   // Close on click outside
   useEffect(() => {
@@ -734,13 +788,39 @@ export function InboxPopover({
     setIsOpen(false);
   };
 
-  const deleteChatSession = (sessionId: string) => {
-    deleteLocalChatHistorySession(sessionId);
-    setHistorySessions((prev) => prev.filter((s) => s.id !== sessionId));
+  const deleteChatSession = async (sessionItem: LocalChatHistorySession) => {
+    const sessionId = sessionItem.id;
+    const isCommunication =
+      sessionItem.metadata?.operationType === 'slack' ||
+      sessionItem.metadata?.operationType === 'communication';
+
+    // Optimistic local removal — backend chats live in backendSessions,
+    // localStorage chats live in localSessions; delete-from-both is safe.
+    setLocalSessions((prev) => prev.filter((s) => s.id !== sessionId));
+    setBackendSessions((prev) => prev.filter((s) => s.id !== sessionId));
     const nextSeen = { ...seenMap };
     delete nextSeen[sessionId];
     setSeenMap(nextSeen);
     writeSeenMap(nextSeen);
+
+    if (isCommunication) {
+      if (!activeProfile?.id) {
+        addToast('Cannot delete: no active workspace selected.', 'error');
+        refreshHistorySessions();
+        return;
+      }
+      try {
+        await agentPingChatApi.deleteCommunicationSession(sessionId, activeProfile.id);
+      } catch (error) {
+        addToast('Failed to delete conversation — restoring.', 'error');
+        console.debug('Failed to delete communication session:', error);
+        // Refetch so the row reappears if the server-side delete failed.
+        refreshHistorySessions();
+      }
+      return;
+    }
+
+    deleteLocalChatHistorySession(sessionId);
   };
 
   return (
@@ -765,11 +845,20 @@ export function InboxPopover({
             'text-muted-foreground'
           )}
         />
-        {badgeCount > 0 && (
-          <span className="absolute -right-0.5 -top-0.5 inline-flex min-w-[16px] items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-semibold text-white">
+        {badgeCount > 0 ? (
+          <span
+            className="absolute -right-0.5 -top-0.5 inline-flex min-w-[16px] items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-semibold text-white"
+            title={`${badgeCount} unread notification${badgeCount === 1 ? '' : 's'}`}
+          >
             {badgeCount > 99 ? '99+' : badgeCount}
           </span>
-        )}
+        ) : unseenChatCount > 0 ? (
+          <span
+            className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-primary ring-2 ring-card"
+            title="New chat activity"
+            aria-label="New chat activity"
+          />
+        ) : null}
       </button>
 
       <AnimatePresence>
@@ -803,30 +892,14 @@ export function InboxPopover({
                 )}
 
                 {activeTab === 'chats' && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={triggerNewChat}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-2.5 py-1.5 text-[11px] font-semibold text-primary-foreground transition-colors hover:bg-primary/90"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      New chat
-                    </button>
-                    <select
-                      value={historyDomainFilter}
-                      onChange={(e) => setHistoryDomainFilter(e.target.value as HistoryDomainFilter)}
-                      className="rounded-lg border border-border bg-background px-2 py-1 text-[11px] text-foreground"
-                      aria-label="Filter chats by workspace domain"
-                    >
-                      {HISTORY_DOMAIN_OPTIONS.filter((option) =>
-                        !option.domainKey || allowedDomains.includes(option.domainKey)
-                      ).map((option) => (
-                          <option key={option.value} value={option.value}>
-                            {option.label}
-                          </option>
-                      ))}
-                    </select>
-                  </>
+                  <button
+                    type="button"
+                    onClick={triggerNewChat}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-2.5 py-1.5 text-[11px] font-semibold text-primary-foreground transition-colors hover:bg-primary/90"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    New chat
+                  </button>
                 )}
               </div>
             </div>
@@ -843,9 +916,22 @@ export function InboxPopover({
                 )}
               >
                 Chats{' '}
-                <span className="text-[10px] text-muted-foreground/70">
-                  ({Math.min(unseenChatCount, 99)})
+                <span
+                  className="text-[10px] text-muted-foreground/70"
+                  title={
+                    unseenChatCount > 0
+                      ? `${filteredHistorySessions.length} loaded${hasMoreBackend ? '+' : ''} · ${unseenChatCount} unseen`
+                      : `${filteredHistorySessions.length} loaded${hasMoreBackend ? '+' : ''}`
+                  }
+                >
+                  ({Math.min(filteredHistorySessions.length, 999)}{hasMoreBackend ? '+' : ''})
                 </span>
+                {unseenChatCount > 0 ? (
+                  <span
+                    className="ml-1 inline-flex h-1.5 w-1.5 rounded-full bg-primary align-middle"
+                    aria-label={`${unseenChatCount} unseen`}
+                  />
+                ) : null}
               </button>
               <button
                 type="button"
@@ -976,23 +1062,42 @@ export function InboxPopover({
                             </div>
                           </button>
 
-                          {!isCommunicationSession ? (
-                            <button
-                              type="button"
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                deleteChatSession(sessionItem.id);
-                              }}
-                              className="absolute right-1.5 top-1.5 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100"
-                              aria-label={`Delete ${sessionItem.title || 'conversation'}`}
-                              title="Delete conversation"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          ) : null}
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void deleteChatSession(sessionItem);
+                            }}
+                            className="absolute right-1.5 top-1.5 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100"
+                            aria-label={`Delete ${sessionItem.title || 'conversation'}`}
+                            title={
+                              isCommunicationSession
+                                ? 'Delete conversation (also removes from server)'
+                                : 'Delete conversation'
+                            }
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
                         </div>
                       );
                     })}
+                    {hasMoreBackend ? (
+                      <button
+                        type="button"
+                        onClick={loadMoreHistory}
+                        disabled={isLoadingMore}
+                        className="mt-1 flex w-full items-center justify-center gap-2 rounded-lg border border-border bg-card px-2 py-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary/50 hover:text-foreground disabled:cursor-wait disabled:opacity-60"
+                      >
+                        {isLoadingMore ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            Loading…
+                          </>
+                        ) : (
+                          'Load more chats'
+                        )}
+                      </button>
+                    ) : null}
                   </div>
                 )
               ) : loading ? (

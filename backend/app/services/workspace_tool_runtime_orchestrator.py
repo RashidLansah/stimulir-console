@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import html
 import inspect
 import json
@@ -93,7 +94,14 @@ from app.services.tool_runtime import (
 )
 from app.services.tool_runtime.base import ToolIntent, normalize_tool_intent
 from app.services.runtime_policy import RuntimePolicy, get_runtime_policy
-from app.services.workspace_runtime_identity import build_engineering_advisory_skill_runtime_contract
+from app.services.workspace_runtime_identity import (
+    build_artifact_emitting_skill_runtime_contract,
+    build_engineering_advisory_skill_runtime_contract,
+)
+from app.services.choreo_orchestrate.retry_hint import (
+    RetryHint,
+    diagnose_worker_failure,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -936,6 +944,32 @@ class StreamChunker:
                     return next_close.end()
                 pos = next_close.end()
         return -1
+
+
+# Per-turn reasoning-budget state. Open models (GLM-5, DeepSeek-V4) don't
+# always honour ``thinking_token_budget`` upstream, so this is our safety
+# net: once the cumulative reasoning text reaches the cap, we stop relaying
+# further reasoning deltas to the UI (the model still emits them upstream
+# until it finishes). Single ContextVar with a mutable dict — asyncio-task
+# isolated, no cross-turn bleed. Reset via the token in ``stream_chat_turn``.
+_REASONING_TURN_STATE: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "stimulir_reasoning_turn_state", default=None
+)
+
+
+def _reasoning_char_budget_for(effort: str) -> int:
+    """Char budget ≈ tokens × 4 with 25 % overrun grace.
+
+    Derived from the canonical ``REASONING_BUDGET_TOKENS`` map in the
+    inference router so all three previously-drifting tables collapse into
+    one source of truth.
+    """
+    from app.services.inference.router import REASONING_BUDGET_TOKENS
+
+    tokens = REASONING_BUDGET_TOKENS.get(effort)
+    if not tokens:
+        return 0
+    return int(tokens * 4 * 1.25)
 
 
 class WorkspaceToolRuntimeOrchestrator:
@@ -1991,6 +2025,69 @@ class WorkspaceToolRuntimeOrchestrator:
     def _sse(self, payload: Dict[str, Any]) -> str:
         return f"data: {json.dumps(payload)}\n\n"
 
+    def _gate_reasoning_delta(self, delta: str) -> List[str]:
+        """Apply the client-side reasoning budget cap.
+
+        Returns a list of SSE frames to yield (zero, one, or two). The caller
+        should yield each frame in order *instead of* emitting its own
+        reasoning_delta. The cap state is per-turn, set at ``stream_chat_turn``
+        entry and reset on the next turn.
+
+        - Within budget: returns ``[reasoning_delta SSE]`` for this delta.
+        - First time over budget: returns ``[reasoning_done SSE]`` and
+          suppresses the delta — the UI ticker stops here.
+        - Subsequently over budget: returns ``[]`` (silently drop).
+        - Cap disabled (Low effort or no state): returns the delta as-is.
+
+        Callers should additionally check :meth:`_should_cancel_upstream_for_budget`
+        after each gate call to decide whether to break out of the upstream
+        stream loop. Breaking the loop closes the httpx connection, which
+        propagates a cancellation upstream — the model server actually stops
+        generating, rather than us silently dropping its output.
+        """
+        delta_str = str(delta or "")
+        if not delta_str:
+            return []
+        state = _REASONING_TURN_STATE.get()
+        # No state (e.g. non-chat-turn callers) or cap disabled.
+        if not state or state.get("cap", 0) <= 0:
+            return [self._sse({"type": "reasoning_delta", "reasoning": delta_str})]
+        if state.get("capped"):
+            return []
+        state["chars"] = int(state.get("chars", 0)) + len(delta_str)
+        if state["chars"] < state["cap"]:
+            return [self._sse({"type": "reasoning_delta", "reasoning": delta_str})]
+        # Just crossed the cap.
+        state["capped"] = True
+        if state.get("done_emitted"):
+            return []
+        state["done_emitted"] = True
+        return [
+            self._sse({"type": "reasoning_delta", "reasoning": delta_str}),
+            self._sse({"type": "reasoning_done", "reason": "client_budget_exceeded"}),
+        ]
+
+    def _should_cancel_upstream_for_budget(self, *, content_started: bool) -> bool:
+        """Decide whether the caller should break out of an upstream stream
+        because the reasoning budget was exceeded.
+
+        Cancelling closes our httpx connection, which is propagated as
+        cancellation to HybrIE → model server. The model actually stops
+        generating tokens — no more wasted compute, no more waiting.
+
+        We only cancel when **no visible content has started yet**. If content
+        is already streaming, the user is mid-answer and aborting would lose
+        the partial result. In that case we keep dropping reasoning deltas
+        silently and let the content finish.
+        """
+        if content_started:
+            return False
+        state = _REASONING_TURN_STATE.get()
+        if not state or not state.get("capped"):
+            return False
+        # Cancel-on-cap is opt-out via state.cancel_on_exceed (default True).
+        return bool(state.get("cancel_on_exceed", True))
+
     @staticmethod
     def _is_widget_artifact_type(artifact_type: str | None) -> bool:
         normalized = str(artifact_type or "").strip().lower()
@@ -2003,10 +2100,14 @@ class WorkspaceToolRuntimeOrchestrator:
 
     def _emit_artifact_events(self, artifact_payload: Dict[str, Any]) -> List[str]:
         if self._is_widget_artifact_type(str(artifact_payload.get("type") or "")):
-            return [self._sse({"type": "widget_block", "artifact": artifact_payload})]
+            return [
+                self._sse({"type": "phase", "phase": "creating_artifact"}),
+                self._sse({"type": "widget_block", "artifact": artifact_payload}),
+            ]
 
         base = [{k: v for k, v in artifact_payload.items() if k != "content"}]
         return [
+            self._sse({"type": "phase", "phase": "creating_artifact"}),
             self._sse({"type": "artifact_start", "artifact": base[0]}),
             self._sse({"type": "artifact_complete", "artifact": artifact_payload}),
         ]
@@ -3121,6 +3222,13 @@ class WorkspaceToolRuntimeOrchestrator:
             }
             return
 
+        # Thread the turn-scoped reasoning effort into metadata so the inference
+        # router can map it to per-model thinking-mode controls.
+        effective_metadata: Dict[str, Any] = dict(metadata or {})
+        turn_state = _REASONING_TURN_STATE.get()
+        if "reasoning_effort" not in effective_metadata and turn_state:
+            effective_metadata["reasoning_effort"] = turn_state.get("effort")
+
         reasoning_started = False
         text_stream_accumulated = ""
 
@@ -3131,7 +3239,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 temperature=0.2,
                 max_tokens=32_000,
                 model=model,
-                metadata=metadata,
+                metadata=effective_metadata,
             ):
                 chunk_type = str((chunk or {}).get("type") or "").strip().lower()
                 if chunk_type == "content":
@@ -3142,10 +3250,35 @@ class WorkspaceToolRuntimeOrchestrator:
                         reasoning_delta = redact_reasoning_text(raw_content)
                         if not reasoning_delta:
                             continue
-                        if not reasoning_started:
-                            reasoning_started = True
-                            yield {"type": "reasoning_start", "data": {}}
-                        yield {"type": "reasoning_delta", "data": {"reasoning": reasoning_delta}}
+                        # Single shared cap: the same _gate_reasoning_delta /
+                        # _should_cancel_upstream_for_budget the other paths
+                        # use. State lives in _REASONING_TURN_STATE.
+                        gated_frames = self._gate_reasoning_delta(reasoning_delta)
+                        budget_just_exceeded = False
+                        for frame in gated_frames:
+                            if not reasoning_started:
+                                reasoning_started = True
+                                yield {"type": "reasoning_start", "data": {}}
+                            if '"reasoning_done"' in frame:
+                                yield {"type": "reasoning_done", "data": {"reason": "client_budget_exceeded"}}
+                                budget_just_exceeded = True
+                            elif '"reasoning_delta"' in frame:
+                                yield {"type": "reasoning_delta", "data": {"reasoning": reasoning_delta}}
+                        if budget_just_exceeded and self._should_cancel_upstream_for_budget(
+                            content_started=bool(text_stream_accumulated),
+                        ):
+                            yield {
+                                "type": "error",
+                                "data": {
+                                    "message": (
+                                        "Reasoning budget exceeded with no content emitted — "
+                                        "stream aborted. Pick a higher effort level for tasks "
+                                        "that need deeper reasoning."
+                                    ),
+                                    "reason": "reasoning_budget_exceeded",
+                                },
+                            }
+                            break  # cancels upstream via gc/close
                         continue
 
                     text_stream_accumulated, emit_delta = self._merge_stream_chunk(
@@ -3432,11 +3565,24 @@ class WorkspaceToolRuntimeOrchestrator:
                 "clonePath": repo_context.clone_path,
             }
         active_skill_meta = (context or {}).get("_active_skill")
-        active_skill_contract = (
-            build_engineering_advisory_skill_runtime_contract(active_skill_meta)
-            if isinstance(active_skill_meta, dict)
-            else ""
-        )
+        _domain_for_contract = str(domain or "").strip().lower()
+        if isinstance(active_skill_meta, dict):
+            if _domain_for_contract == "engineering":
+                active_skill_contract = build_engineering_advisory_skill_runtime_contract(
+                    active_skill_meta
+                )
+            elif _domain_for_contract in {"finance", "growth", "legal"}:
+                # Pi needs an artifact-emission contract or it falls back to
+                # writing files / running shell tools, which breaks grid +
+                # workbook editing for these workspaces.
+                active_skill_contract = build_artifact_emitting_skill_runtime_contract(
+                    active_skill_meta,
+                    domain=_domain_for_contract,
+                )
+            else:
+                active_skill_contract = ""
+        else:
+            active_skill_contract = ""
         if active_skill_contract:
             runtime_context_metadata["activeSkill"] = {
                 "id": str(active_skill_meta.get("skill_id") or active_skill_meta.get("id") or ""),
@@ -3641,11 +3787,68 @@ class WorkspaceToolRuntimeOrchestrator:
                 return ""
 
             event_offset = int(session_metadata.get("eventCount") or 0)
-            max_attempts = 2 if active_skill_contract else 1
+            # Per-turn retry budget. Only fire the verifier-diagnosis
+            # retry loop when the active skill ACTUALLY contracts to emit
+            # an ``<antartifact>`` block — widget-based skills (Finance
+            # Task Status, Growth Overview, etc.) finish through tool
+            # call results / ext-app cards and would otherwise trigger
+            # false-positive retries that corrupt the chat surface.
+            _norm_domain = str(domain or "").strip().lower()
+            _active_skill_meta = (
+                (context or {}).get("_active_skill") if isinstance(context, dict) else None
+            )
+            _skill_output_format = str(
+                (_active_skill_meta or {}).get("output_format")
+                if isinstance(_active_skill_meta, dict)
+                else ""
+            ).strip().lower()
+            _ctx_artifact_required = bool(
+                (context or {}).get("artifact_required")
+                or (context or {}).get("artifactRequired")
+                or (context or {}).get("require_artifact")
+                or (context or {}).get("requireArtifact")
+            )
+            _skill_expects_artifact = _skill_output_format in {
+                "artifact",
+                "antartifact",
+                "json",
+                "workbook",
+                "grid",
+            }
+            _diagnose_artifacts = (
+                _norm_domain in {"finance", "growth", "legal"}
+                and bool(active_skill_contract)
+                and (_ctx_artifact_required or _skill_expects_artifact)
+            )
+            max_attempts = 3 if _diagnose_artifacts else (2 if active_skill_contract else 1)
             attempt = 0
+            # Verifier→worker retry hint produced by the diagnosis pass
+            # at turn.ended. Consumed by the next attempt's send_message
+            # so Pi's inner LLM sees the rejection + remediation directly.
+            pending_retry_hint: RetryHint | None = None
             while attempt < max_attempts:
                 request_for_attempt = message_request
-                if attempt:
+                if attempt and pending_retry_hint is not None:
+                    request_for_attempt = CodingRuntimeMessageRequest(
+                        message=(
+                            "<choreo_retry_hint>\n"
+                            "Your previous attempt was rejected by the Choreo verifier.\n"
+                            f"Failure mode: {pending_retry_hint.failure_mode}\n"
+                            f"Authoritative feedback: {pending_retry_hint.hint}\n"
+                            "Read the failure mode and the feedback above, address exactly the "
+                            "failure named, and re-emit your full reply. Do not repeat the same "
+                            "mistake. Honor the artifact-emission contract from the system prompt."
+                            "\n</choreo_retry_hint>"
+                        ),
+                        system_prompt=effective_system_prompt,
+                        metadata={
+                            **message_request.metadata,
+                            "retryAttempt": attempt + 1,
+                            "retryReason": f"verifier_diagnosis:{pending_retry_hint.failure_mode}",
+                        },
+                    )
+                    pending_retry_hint = None  # consumed by this attempt
+                elif attempt:
                     request_for_attempt = CodingRuntimeMessageRequest(
                         message=(
                             f"{prompt}\n\n"
@@ -3665,7 +3868,22 @@ class WorkspaceToolRuntimeOrchestrator:
                 await self.coding_runtime.send_message(session_id, request_for_attempt)
                 visible_text_seen = False
                 retry_reason = ""
+                # Accumulate the live turn's evidence so the verifier
+                # diagnosis at turn.ended can inspect it without
+                # touching the orchestrator's outer stream state.
+                turn_assistant_text = ""
+                turn_tool_calls: list[dict[str, Any]] = []
                 async for event in self.coding_runtime.stream_events(session_id, offset=event_offset):
+                    _evt_type = str((event or {}).get("type") or "").strip()
+                    _evt_data = event.get("data") if isinstance(event.get("data"), dict) else {}
+
+                    if _evt_type == "item.delta":
+                        _delta = str(_evt_data.get("delta") or event.get("delta") or "")
+                        if _delta:
+                            turn_assistant_text += _delta
+                    elif _evt_type in {"tool_call_result", "tool_call_completed"}:
+                        turn_tool_calls.append(dict(_evt_data or {}))
+
                     if _event_visible_text(event).strip():
                         visible_text_seen = True
                     if not visible_text_seen:
@@ -3680,9 +3898,94 @@ class WorkspaceToolRuntimeOrchestrator:
                                 },
                             }
                             break
-                    yield event
-                    if str((event or {}).get("type") or "").strip() == "turn.ended":
+                    # Suppress the verbose Pi/Agent OS runtime metadata row
+                    # ("code-runtime — Running Pi through Agent OS via HybrIE…")
+                    # so it doesn't leak into the chat surface. The supervisor
+                    # card already conveys what's running.
+                    if _evt_type == "status_update":
+                        if str((_evt_data or {}).get("label") or "").strip().lower() == "code-runtime":
+                            continue
+
+                    if _evt_type == "turn.ended":
+                        # Verifier diagnosis on the just-finished turn.
+                        # For artifact-emitting workspaces, run the same
+                        # detectors used by the Choreo plan runner: if
+                        # the turn produced no artifact / malformed JSON
+                        # / ext-app failure / truncated text, prepare a
+                        # retry hint and skip yielding turn.ended so the
+                        # orchestrator's outer loop doesn't end the chat.
+                        if _diagnose_artifacts and attempt + 1 < max_attempts:
+                            worker_evidence = {
+                                "assistantText": turn_assistant_text,
+                                "evidence": {"toolCalls": turn_tool_calls},
+                            }
+                            hint = diagnose_worker_failure(worker_evidence)
+                            if hint is not None:
+                                # Status row so the user sees self-correction
+                                yield {
+                                    "type": "status_update",
+                                    "data": {
+                                        "label": "Choreo Supervisor",
+                                        "detail": (
+                                            f"Retrying with verifier diagnosis: "
+                                            f"{hint.failure_mode}"
+                                        ),
+                                        "status_family": "warning",
+                                        "choreo_retry": hint.to_dict(),
+                                    },
+                                }
+                                # Internal signal for the outer
+                                # ``stream_chat_turn`` to persist a
+                                # FAILURE verifier handoff against the
+                                # supervisor plan's ``verify-work``
+                                # task AND emit a durable runtime
+                                # checkpoint + visible "Checkpointing
+                                # retry attempt N" status row. The
+                                # outer loop owns those because it has
+                                # access to ``engineering_foreground_choreo``
+                                # (plan id) — this generator only knows
+                                # the Pi session id.
+                                yield {
+                                    "type": "verifier_diagnosis",
+                                    "data": {
+                                        # ``attempt``: the 1-indexed
+                                        # attempt the verifier just
+                                        # rejected. Persisted on the
+                                        # ``verify-work`` handoff so
+                                        # the audit trail matches the
+                                        # plan's task attempt counter.
+                                        "attempt": attempt + 1,
+                                        # ``next_attempt``: the
+                                        # upcoming retry's 1-indexed
+                                        # number. Used for the visible
+                                        # "Checkpointing retry attempt
+                                        # N" supervisor row and the
+                                        # runtime_checkpoint payload.
+                                        "next_attempt": attempt + 2,
+                                        "hint": hint.to_dict(),
+                                        "runtime_session_id": session_id,
+                                    },
+                                }
+                                pending_retry_hint = hint
+                                # Bump event_offset so the next stream
+                                # picks up only NEW events from Pi.
+                                event_offset = int(
+                                    (await self.coding_runtime.get_session(session_id)).get(
+                                        "eventCount"
+                                    ) or event_offset
+                                )
+                                break  # to outer while; attempt += 1
+                        yield event
                         return
+
+                    yield event
+                # Inner async-for ended. Decide whether to loop:
+                #   - pending verifier-driven retry hint? → loop
+                #   - legacy advisory retry triggered? → loop
+                #   - neither? → done.
+                if pending_retry_hint is not None:
+                    attempt += 1
+                    continue
                 if not retry_reason or attempt + 1 >= max_attempts:
                     return
                 attempt += 1
@@ -4385,6 +4688,27 @@ class WorkspaceToolRuntimeOrchestrator:
         current_user: Dict[str, Any],
         http_request: Optional[Request] = None,
     ) -> AsyncGenerator[str, None]:
+        # Product-narrative phase: fires before any other work so the chat
+        # immediately shows "Planning" instead of sitting silent until the
+        # first LLM token arrives.
+        yield self._sse({"type": "phase", "phase": "planning"})
+
+        # Capture the caller's reasoning effort + cap into a single per-task
+        # ContextVar so every LLM call site in this turn shares the same
+        # state. The frontend's long-press send picker drives this.
+        from app.services.inference.router import normalize_reasoning_effort
+
+        _effort_raw = (context or {}).get("reasoning_effort") if isinstance(context, dict) else None
+        _effort_normalized = normalize_reasoning_effort(_effort_raw)
+        _REASONING_TURN_STATE.set({
+            "effort": _effort_normalized,
+            "chars": 0,
+            "cap": _reasoning_char_budget_for(_effort_normalized),
+            "capped": False,
+            "done_emitted": False,
+            "cancel_on_exceed": True,
+        })
+
         decision = self.resolve_lane(domain=domain, context=context)
         chat_mode = self._resolve_chat_mode(context)
         use_workspace_coding_runtime = chat_mode == "workspace"
@@ -4533,6 +4857,12 @@ class WorkspaceToolRuntimeOrchestrator:
 
         def _display_runtime_selection(lane: str, label: str) -> tuple[str, str]:
             if lane == "direct" and _active_skill_id:
+                return "skill", (_active_skill_name or _active_skill_id or "Skill")
+            # Finance, growth, and legal ride the same Choreo supervisor flow
+            # as engineering but flip the runtime chip from the green
+            # code-runtime tag to the active skill name — engineering keeps
+            # code-runtime since Pi is its native runtime contract.
+            if lane == "code-runtime" and str(domain or "").strip().lower() in {"finance", "growth", "legal"}:
                 return "skill", (_active_skill_name or _active_skill_id or "Skill")
             return lane, label
 
@@ -4817,7 +5147,7 @@ class WorkspaceToolRuntimeOrchestrator:
                 return
             engineering_foreground_choreo: dict[str, str] | None = None
             engineering_foreground_tool_call_id = ""
-            if use_workspace_coding_runtime and str(domain or "").strip().lower() == "engineering":
+            if use_workspace_coding_runtime and str(domain or "").strip().lower() in {"engineering", "finance", "growth", "legal"}:
                 business_profile_id = self._resolve_business_profile_id(context)
                 if business_profile_id is not None:
                     try:
@@ -4873,7 +5203,12 @@ class WorkspaceToolRuntimeOrchestrator:
                         })
                     except Exception as exc:
                         engineering_foreground_choreo = None
-                        logger.warning("Engineering foreground Choreo supervisor could not start: %s", exc, exc_info=True)
+                        logger.warning(
+                            "Foreground Choreo supervisor could not start (domain=%s): %s",
+                            str(domain or "").strip().lower(),
+                            exc,
+                            exc_info=True,
+                        )
                         with contextlib.suppress(Exception):
                             await db.rollback()
                         yield self._sse({
@@ -4896,6 +5231,14 @@ class WorkspaceToolRuntimeOrchestrator:
             code_runtime_recovery_reason = ""
             engineering_prepare_handoff_written = False
             engineering_completion_handoffs_written = False
+            # Count of verifier-driven retries that fired during this
+            # chat turn. Used to write the completion verify-work handoff
+            # at attempt = (count + 1) so the final SUCCESS lands at a
+            # higher attempt slot than the FAILURE handoffs from each
+            # diagnosis — otherwise the (plan_id, task, attempt=1)
+            # unique key clobbers state-update order and leaves
+            # ``state_json["verify-work"]`` flipping back to error.
+            verifier_diagnosis_count = 0
             direct_system_prompt = system_prompt
             writing_phase_emitted = False
             reasoning_phase_emitted = False
@@ -5030,6 +5373,14 @@ class WorkspaceToolRuntimeOrchestrator:
                         summary="implementation evidence collected from foreground stream",
                         evidence=implementation_evidence,
                     )
+                    # Verify-work SUCCESS must land at a higher attempt
+                    # slot than any FAILURE handoffs the diagnosis loop
+                    # already wrote. Otherwise the unique constraint
+                    # (plan_id, task_name, attempt) leaves stale failure
+                    # rows that keep ``state_json["verify-work"]`` flipping
+                    # to ``error`` on each handoff write and the
+                    # supervisor card never transitions to green.
+                    final_verify_attempt = verifier_diagnosis_count + 1
                     await self._persist_engineering_foreground_handoff(
                         db=db,
                         plan_id=engineering_foreground_choreo["planId"],
@@ -5039,6 +5390,7 @@ class WorkspaceToolRuntimeOrchestrator:
                         summary="Verified foreground code-runtime turn completed",
                         evidence=implementation_evidence,
                         verdict="live-ui-verified",
+                        attempt=final_verify_attempt,
                     )
                     await self._persist_engineering_foreground_handoff(
                         db=db,
@@ -5050,8 +5402,12 @@ class WorkspaceToolRuntimeOrchestrator:
                         evidence={"delivery": {"status": "synced", "target": "stimulir_engineering_workspace"}},
                     )
                 else:
+                    # On failure, stamp verify-work at the next attempt
+                    # past any diagnosis-driven FAILURE rows so the
+                    # state_json ends on a deterministic final value.
+                    final_verify_attempt = verifier_diagnosis_count + 1
                     for target in ("collect-implementation", "verify-work", "sync-back"):
-                        await self._persist_engineering_foreground_handoff(
+                        kwargs: dict[str, Any] = dict(
                             db=db,
                             plan_id=engineering_foreground_choreo["planId"],
                             session_id=engineering_foreground_choreo["sessionId"],
@@ -5061,6 +5417,9 @@ class WorkspaceToolRuntimeOrchestrator:
                             evidence=implementation_evidence,
                             error_text=error_text,
                         )
+                        if target == "verify-work":
+                            kwargs["attempt"] = final_verify_attempt
+                        await self._persist_engineering_foreground_handoff(**kwargs)
                 engineering_completion_handoffs_written = True
 
             def _engineering_exact_readback_completion_from_tools() -> str:
@@ -5195,10 +5554,85 @@ class WorkspaceToolRuntimeOrchestrator:
                     blocks.append(f"Command: {heading}\n\nOutput:\n```text\n{output_text}\n```")
                 return "\n\n".join(blocks)
 
+            def _engineering_latest_successful_write_from_tools() -> tuple[str, str]:
+                starts_by_id: dict[str, dict[str, str]] = {}
+                completed_ids: list[str] = []
+                failed_ids: set[str] = set()
+                for call in engineering_tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    call_type = str(call.get("type") or "").strip()
+                    tool = str(call.get("tool") or "").strip().lower()
+                    call_id = str(call.get("toolCallId") or "").strip()
+                    if not call_id:
+                        continue
+                    if call_type == "tool_call_error":
+                        failed_ids.add(call_id)
+                        continue
+                    if call_type == "tool_call_start" and tool in {"write", "write_file", "filesystem.write"}:
+                        args = call.get("arguments")
+                        if isinstance(args, dict):
+                            content = args.get("content")
+                            path = args.get("path") or args.get("file_path") or args.get("filepath")
+                            if isinstance(content, str) and content:
+                                starts_by_id[call_id] = {
+                                    "content": content,
+                                    "path": str(path or "").strip(),
+                                }
+                        continue
+                    if call_type == "tool_call_result" and call_id in starts_by_id:
+                        completed_ids.append(call_id)
+
+                for call_id in reversed(completed_ids):
+                    if call_id in failed_ids:
+                        continue
+                    payload = starts_by_id.get(call_id) or {}
+                    content = payload.get("content") or ""
+                    if content:
+                        return payload.get("path") or "", content
+                return "", ""
+
+            def _engineering_markdown_artifact_completion_from_tools() -> str:
+                if active_runtime_kind != "coding_runtime" or not engineering_foreground_choreo:
+                    return ""
+                sample = f"{self._latest_user_message(messages)}\n{prompt}".lower()
+                if not any(
+                    phrase in sample
+                    for phrase in (
+                        "artifact",
+                        "export",
+                        "markdown",
+                        "make it a markdown",
+                        "downloadable",
+                    )
+                ):
+                    return ""
+
+                path, content = _engineering_latest_successful_write_from_tools()
+                if not content:
+                    return ""
+
+                filename = (path.rstrip("/").rsplit("/", 1)[-1] if path else "").strip()
+                basename = filename.rsplit(".", 1)[0] if filename else "code-runtime-markdown-artifact"
+                identifier = re.sub(r"[^a-z0-9_-]+", "-", basename.lower()).strip("-") or "code-runtime-markdown-artifact"
+                title = re.sub(r"[-_]+", " ", basename).strip().title() or "Markdown Artifact"
+                artifact_block = serialize_artifact_block(
+                    {
+                        "identifier": identifier,
+                        "type": "text/markdown",
+                        "title": title,
+                        "content": content.strip(),
+                    }
+                )
+                if path:
+                    return f"Created a Markdown artifact for export from `{path}`.\n\n{artifact_block}"
+                return f"Created a Markdown artifact for export.\n\n{artifact_block}"
+
             def _engineering_verified_completion_from_tools() -> str:
                 return (
                     _engineering_exact_readback_completion_from_tools()
                     or _engineering_command_output_completion_from_tools()
+                    or _engineering_markdown_artifact_completion_from_tools()
                 )
 
             def _engineering_content_looks_incomplete(text: str) -> bool:
@@ -5316,7 +5750,8 @@ class WorkspaceToolRuntimeOrchestrator:
                                             reasoning_text_accumulated,
                                             delta,
                                         )
-                                        yield self._sse({"type": "reasoning_delta", "reasoning": delta})
+                                        for _gated_frame in self._gate_reasoning_delta(delta):
+                                            yield _gated_frame
                                         continue
                                     streamed_text_accumulated, _ = self._merge_stream_chunk(
                                         streamed_text_accumulated, delta,
@@ -5338,7 +5773,8 @@ class WorkspaceToolRuntimeOrchestrator:
                                                 reasoning_text_accumulated,
                                                 reasoning_text,
                                             )
-                                            yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
+                                            for _gated_frame in self._gate_reasoning_delta(reasoning_text):
+                                                yield _gated_frame
                                     elif "</think>" in delta:
                                         inside_think_tag = False
                                         parts = delta.split("</think>", 1)
@@ -5349,14 +5785,16 @@ class WorkspaceToolRuntimeOrchestrator:
                                                 reasoning_text_accumulated,
                                                 reasoning_text,
                                             )
-                                            yield self._sse({"type": "reasoning_delta", "reasoning": reasoning_text})
+                                            for _gated_frame in self._gate_reasoning_delta(reasoning_text):
+                                                yield _gated_frame
                                     elif inside_think_tag:
                                         # All content inside think tags goes to reasoning
                                         reasoning_text_accumulated, _ = self._merge_stream_chunk(
                                             reasoning_text_accumulated,
                                             delta,
                                         )
-                                        yield self._sse({"type": "reasoning_delta", "reasoning": delta})
+                                        for _gated_frame in self._gate_reasoning_delta(delta):
+                                            yield _gated_frame
                                         visible_delta = ""
 
                                     if visible_delta.strip():
@@ -5430,7 +5868,6 @@ class WorkspaceToolRuntimeOrchestrator:
                                     if not reasoning_phase_emitted:
                                         reasoning_phase_emitted = True
                                         yield self._sse({"type": "phase", "phase": "reasoning"})
-                                payload: Dict[str, Any] = {"type": event_type}
                                 if event_type == "reasoning_delta":
                                     reasoning_delta = str(data.get("reasoning") or event.get("reasoning") or "")
                                     if reasoning_delta:
@@ -5438,8 +5875,13 @@ class WorkspaceToolRuntimeOrchestrator:
                                             reasoning_text_accumulated,
                                             reasoning_delta,
                                         )
-                                    payload["reasoning"] = reasoning_delta
-                                yield self._sse(payload)
+                                    # Gate through the client-side cap so this path stops
+                                    # streaming reasoning to the UI past the configured budget.
+                                    for _gated_frame in self._gate_reasoning_delta(reasoning_delta):
+                                        yield _gated_frame
+                                else:
+                                    payload: Dict[str, Any] = {"type": event_type}
+                                    yield self._sse(payload)
                                 if _direct_tool_intent_no_visible_timed_out():
                                     logger.warning(
                                         "Direct LLM stream only produced hidden reasoning for %ss; cutting over to tool-intent continuation.",
@@ -5455,6 +5897,121 @@ class WorkspaceToolRuntimeOrchestrator:
                                 if engineering_foreground_choreo:
                                     engineering_status_updates.append(dict(data))
                                 yield self._sse(payload)
+                                continue
+
+                            if event_type == "verifier_diagnosis":
+                                # Internal event from
+                                # ``_iter_coding_runtime_events`` when
+                                # the per-turn diagnosis pass diagnoses
+                                # a worker failure and stages a retry.
+                                # Three things happen here:
+                                #  1. Persist a FAILURE handoff against
+                                #     the supervisor plan's
+                                #     ``verify-work`` task so the
+                                #     durable run reflects the
+                                #     rejection + remediation.
+                                #  2. Emit a structured
+                                #     ``runtime_checkpoint`` event so a
+                                #     mid-retry refresh can resume the
+                                #     loop (the frontend writes the
+                                #     payload into chat session
+                                #     metadata).
+                                #  3. Emit a visible
+                                #     "Checkpointing retry attempt N"
+                                #     status row paired with the
+                                #     checkpoint, mirroring the
+                                #     supervisor-armed row from turn
+                                #     start.
+                                hint_payload = data.get("hint") if isinstance(data, dict) else None
+                                # The verifier-attempt that JUST FAILED — used for the
+                                # ``verify-work`` handoff so it matches the plan's
+                                # task attempt counter.
+                                failed_attempt = int(data.get("attempt") or 1)
+                                # The upcoming retry's number — used for the visible
+                                # "Checkpointing retry attempt N" row + checkpoint.
+                                next_attempt = int(data.get("next_attempt") or (failed_attempt + 1))
+                                runtime_session_id_for_retry = str(data.get("runtime_session_id") or "").strip()
+                                failure_mode_label = (
+                                    str((hint_payload or {}).get("failure_mode") or "unknown")
+                                    if isinstance(hint_payload, dict)
+                                    else "unknown"
+                                )
+                                if engineering_foreground_choreo and isinstance(hint_payload, dict):
+                                    with contextlib.suppress(Exception):
+                                        await self._persist_engineering_foreground_handoff(
+                                            db=db,
+                                            plan_id=engineering_foreground_choreo["planId"],
+                                            session_id=engineering_foreground_choreo["sessionId"],
+                                            target="verify-work",
+                                            status="error",
+                                            summary=(
+                                                f"Verifier rejected attempt "
+                                                f"{failed_attempt}: "
+                                                f"{failure_mode_label}"
+                                            ),
+                                            evidence={
+                                                "choreo_retry": hint_payload,
+                                                "attempt": failed_attempt,
+                                            },
+                                            error_text=str(hint_payload.get("hint") or ""),
+                                            verdict="verifier-failed",
+                                            attempt=failed_attempt,
+                                        )
+                                if engineering_foreground_choreo and isinstance(hint_payload, dict):
+                                    retry_checkpoint = {
+                                        "status": "verifier_retry",
+                                        "plan_id": engineering_foreground_choreo.get("planId"),
+                                        "chat_session_id": engineering_foreground_choreo.get("sessionId"),
+                                        "session_id": runtime_session_id_for_retry,
+                                        "ops_domain": str(domain or "").strip().lower(),
+                                        "attempt": next_attempt,
+                                        "rejected_attempt": failed_attempt,
+                                        "failure_mode": failure_mode_label,
+                                        "hint": hint_payload,
+                                    }
+                                    engineering_runtime_checkpoint = dict(retry_checkpoint)
+                                    yield self._sse({
+                                        "type": "runtime_checkpoint",
+                                        "checkpoint": retry_checkpoint,
+                                    })
+                                    yield self._sse({
+                                        "type": "status_update",
+                                        "label": "Choreo Supervisor",
+                                        "detail": (
+                                            f"Checkpointing retry attempt "
+                                            f"{next_attempt} ({failure_mode_label})"
+                                        ),
+                                    })
+                                    # Drop the failed attempt's content +
+                                    # parsed artifacts from the chat
+                                    # surface so the retry doesn't
+                                    # concatenate onto the corrupted
+                                    # prior reply. Status rows, tool
+                                    # calls, and ext-app cards stay —
+                                    # only the assistant text + parsed
+                                    # artifact list are reset.
+                                    yield self._sse({
+                                        "type": "stream_reset",
+                                        "reason": "verifier_retry",
+                                        "rejected_attempt": failed_attempt,
+                                        "next_attempt": next_attempt,
+                                        "failure_mode": failure_mode_label,
+                                    })
+                                    # Local outer-loop state mirrors
+                                    # the frontend reset so accumulated
+                                    # text from the failed attempt
+                                    # doesn't bleed into completion
+                                    # handoff evidence. The chunker's
+                                    # internal buffer is cleared too so
+                                    # half-emitted prose from attempt 1
+                                    # doesn't get glued onto attempt 2.
+                                    streamed_text_accumulated = ""
+                                    content_emitted = False
+                                    writing_phase_emitted = False
+                                    artifact_phase_emitted = False
+                                    artifact_marker_window = ""
+                                    chunker.clear_pending_buffer()
+                                verifier_diagnosis_count += 1
                                 continue
 
                             if event_type == "runtime_checkpoint":
@@ -5511,6 +6068,32 @@ class WorkspaceToolRuntimeOrchestrator:
                                             }
                                         )
                                         break
+                                # Non-engineering workspaces (finance / growth / legal)
+                                # let Choreo recover: when Pi emits no visible output,
+                                # fall back to direct HybrIE under the supervisor instead
+                                # of failing the chat. Engineering stays strict because
+                                # silent Pi there usually means a real tooling problem.
+                                _domain_norm_for_fallback = str(domain or "").strip().lower()
+                                if (
+                                    active_runtime_kind == "coding_runtime"
+                                    and not content_emitted
+                                    and _domain_norm_for_fallback in {"finance", "growth", "legal"}
+                                ):
+                                    if engineering_foreground_choreo:
+                                        engineering_errors.append(dict(data) or {"message": message})
+                                    logger.warning(
+                                        "Pi produced no visible output for domain=%s; falling back to direct HybrIE under the Choreo supervisor: %s",
+                                        _domain_norm_for_fallback,
+                                        message,
+                                    )
+                                    yield self._sse({
+                                        "type": "status_update",
+                                        "label": "Choreo Supervisor",
+                                        "detail": "Falling back to direct LLM after no visible runtime output",
+                                        "status_family": "warning",
+                                    })
+                                    fallback_to_direct = True
+                                    break
                                 if engineering_foreground_choreo:
                                     engineering_errors.append(dict(data) or {"message": message})
                                     with contextlib.suppress(Exception):
@@ -5574,7 +6157,28 @@ class WorkspaceToolRuntimeOrchestrator:
                                         }
                                     )
                                     break
-                        if active_runtime_kind == "coding_runtime" and not content_emitted:
+                        # Non-engineering workspaces let Choreo recover via direct
+                        # HybrIE when the coding runtime stream raises before
+                        # emitting any content.
+                        _domain_norm_for_fallback = str(domain or "").strip().lower()
+                        if (
+                            active_runtime_kind == "coding_runtime"
+                            and not content_emitted
+                            and _domain_norm_for_fallback in {"finance", "growth", "legal"}
+                        ):
+                            logger.warning(
+                                "code-runtime stream raised for domain=%s with no content emitted; falling back to direct HybrIE under the Choreo supervisor: %s",
+                                _domain_norm_for_fallback,
+                                exc,
+                            )
+                            yield self._sse({
+                                "type": "status_update",
+                                "label": "Choreo Supervisor",
+                                "detail": "Falling back to direct LLM after runtime stream error",
+                                "status_family": "warning",
+                            })
+                            fallback_to_direct = True
+                        elif active_runtime_kind == "coding_runtime" and not content_emitted:
                             if engineering_foreground_choreo:
                                 with contextlib.suppress(Exception):
                                     await _persist_engineering_completion_handoffs(
@@ -5851,12 +6455,15 @@ class WorkspaceToolRuntimeOrchestrator:
                             and not verified_tool_completion
                             and not continuation_tool_intents
                         )
+                        engineering_completion_summary = strip_artifact_markup_for_stream(
+                            final_content or streamed_text_accumulated or ""
+                        ).strip() or "code-runtime turn completed"
                         await _persist_engineering_completion_handoffs(
                             success=not incomplete_engineering_turn,
                             summary=(
                                 "code-runtime stopped before producing requested verification output"
                                 if incomplete_engineering_turn
-                                else (final_content or streamed_text_accumulated or "code-runtime turn completed")[:500]
+                                else engineering_completion_summary[:500]
                             ),
                             error_text=(
                                 "code-runtime stopped before producing requested verification output"
@@ -6677,7 +7284,6 @@ class WorkspaceToolRuntimeOrchestrator:
                                 if not reasoning_phase_emitted:
                                     reasoning_phase_emitted = True
                                     yield self._sse({"type": "phase", "phase": "reasoning"})
-                            payload = {"type": event_type}
                             if event_type == "reasoning_delta":
                                 if not reasoning_phase_emitted:
                                     reasoning_phase_emitted = True
@@ -6688,8 +7294,12 @@ class WorkspaceToolRuntimeOrchestrator:
                                         reasoning_text_accumulated,
                                         reasoning_delta,
                                     )
-                                payload["reasoning"] = reasoning_delta
-                            yield self._sse(payload)
+                                # Gate through the client-side budget cap.
+                                for _gated_frame in self._gate_reasoning_delta(reasoning_delta):
+                                    yield _gated_frame
+                            else:
+                                payload = {"type": event_type}
+                                yield self._sse(payload)
                             if _direct_tool_intent_no_visible_timed_out():
                                 logger.warning(
                                     "Direct LLM stream only produced hidden reasoning for %ss; cutting over to tool-intent continuation.",
@@ -6725,6 +7335,7 @@ class WorkspaceToolRuntimeOrchestrator:
                         if event_type == "agent_input_request":
                             awaiting_agent_input = True
                             non_text_output_emitted = True
+                            yield self._sse({"type": "phase", "phase": "waiting_for_input"})
                             payload = {"type": "agent_input_request"}
                             payload.update(data)
                             yield self._sse(payload)

@@ -232,8 +232,12 @@ async def test_extract_retries_with_hybrie_supported_execution_mode():
 
     assert out == {"currency": "GBP", "timelineMonths": 24}
     assert calls == [
-        {"choreo_role": "financial_model_extraction"},
-        {"choreo_role": "financial_model_extraction", "execution_mode": "local"},
+        {"choreo_role": "financial_model_extraction", "reasoning_effort": "minimal"},
+        {
+            "choreo_role": "financial_model_extraction",
+            "reasoning_effort": "minimal",
+            "execution_mode": "local",
+        },
     ]
 
 

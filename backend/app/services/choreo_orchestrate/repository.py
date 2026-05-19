@@ -102,16 +102,23 @@ class ChoreoOrchestrateRepository:
     async def create_plan(self, db: AsyncSession, plan: Plan) -> UUID:
         """Insert a new Plan row. Returns the generated UUID.
 
-        plan.business_profile_id (when set) is mirrored onto the row so
-        downstream queries can scope efficiently via the indexed column
-        without re-parsing plan_json.
+        plan.business_profile_id and plan.user_id (when set) are mirrored
+        onto the row so downstream queries can scope efficiently via the
+        indexed columns without re-parsing plan_json.
         """
         bp_id: UUID | None = None
         if plan.business_profile_id:
             bp_id = UUID(plan.business_profile_id)
+        user_id: UUID | None = None
+        if plan.user_id:
+            try:
+                user_id = UUID(plan.user_id)
+            except (TypeError, ValueError):
+                user_id = None
         row = ChoreoPlanRow(
             session_id=plan.session_id,
             business_profile_id=bp_id,
+            user_id=user_id,
             root_slug=plan.root_slug,
             goal=plan.goal,
             summary=plan.summary,
@@ -136,6 +143,22 @@ class ChoreoOrchestrateRepository:
         """
         result = await db.execute(
             select(ChoreoPlanRow.business_profile_id).where(ChoreoPlanRow.id == plan_id)
+        )
+        return result.scalar_one()
+
+    async def get_plan_user_id(
+        self,
+        db: AsyncSession,
+        plan_id: UUID,
+    ) -> UUID | None:
+        """Return the user_id stored on a plan row.
+
+        Used to enforce per-tenant-user scoping (e.g. "my runs" surfaces,
+        per-user audit, optional row-level access checks). Raises if the
+        plan doesn't exist (caller maps to 404).
+        """
+        result = await db.execute(
+            select(ChoreoPlanRow.user_id).where(ChoreoPlanRow.id == plan_id)
         )
         return result.scalar_one()
 

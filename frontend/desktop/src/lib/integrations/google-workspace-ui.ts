@@ -125,6 +125,15 @@ function stripHtml(value: string): string {
     .trim();
 }
 
+function readDetailString(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    return String(record.detail || record.message || record.code || '').trim();
+  }
+  return '';
+}
+
 export function extractApiErrorDetail(input: unknown, fallback = 'Request failed'): string {
   const candidate = input as {
     response?: { data?: unknown; status?: number; statusText?: string };
@@ -153,13 +162,16 @@ export function extractApiErrorDetail(input: unknown, fallback = 'Request failed
     typeof (responseData as Record<string, unknown>).error === 'string'
       ? String((responseData as Record<string, unknown>).error || '').trim()
       : '';
+  // `detail` may be a string OR a dict (FastAPI lets handlers attach structured
+  // payloads via HTTPException(detail={...})). Handle both shapes.
+  const detailValue =
+    typeof responseData === 'object' && responseData && !Array.isArray(responseData)
+      ? (responseData as Record<string, unknown>).detail
+      : undefined;
   const directDetail =
+    readDetailString(detailValue) ||
     (typeof responseData === 'object' && responseData && !Array.isArray(responseData)
-      ? String(
-          (responseData as Record<string, unknown>).detail ||
-          (responseData as Record<string, unknown>).message ||
-          ''
-        ).trim()
+      ? String((responseData as Record<string, unknown>).message || '').trim()
       : '') ||
     topLevelError ||
     nestedErrorDetail ||
@@ -177,4 +189,37 @@ export function extractApiErrorDetail(input: unknown, fallback = 'Request failed
   const statusText = String(candidate?.response?.statusText || '').trim();
   if (status) return `${fallback} (HTTP ${status}${statusText ? ` ${statusText}` : ''})`;
   return fallback;
+}
+
+/**
+ * If a Google Workspace publish call (publish-doc/publish-sheet) failed with
+ * 409 + structured `needs_reconnect: true`, return the reconnect descriptor
+ * so the UI can route the user to the reconnect flow instead of just toasting
+ * a generic error.
+ */
+export function extractGoogleWorkspaceReconnectFromError(
+  input: unknown,
+): { needsReconnect: true; missingScopes: string[]; detail: string } | null {
+  const candidate = input as { response?: { data?: unknown } } | null;
+  const responseData = candidate?.response?.data;
+  if (!responseData || typeof responseData !== 'object' || Array.isArray(responseData)) {
+    return null;
+  }
+  const detailField = (responseData as Record<string, unknown>).detail;
+  if (!detailField || typeof detailField !== 'object' || Array.isArray(detailField)) {
+    return null;
+  }
+  const detailRecord = detailField as Record<string, unknown>;
+  if (detailRecord.needs_reconnect !== true && detailRecord.status !== 'needs_reconnect') {
+    return null;
+  }
+  const rawScopes = Array.isArray(detailRecord.missing_scopes) ? detailRecord.missing_scopes : [];
+  const missingScopes = rawScopes
+    .map((scope) => String(scope || '').trim())
+    .filter(Boolean);
+  return {
+    needsReconnect: true,
+    missingScopes,
+    detail: String(detailRecord.detail || detailRecord.message || 'Google Workspace needs to be reconnected.').trim(),
+  };
 }

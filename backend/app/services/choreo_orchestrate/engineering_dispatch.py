@@ -46,10 +46,15 @@ def build_engineering_task_plan(
     summary = _summary(clean_args)
     timeout_seconds = int(clean_args.get("timeoutSeconds") or clean_args.get("timeout_seconds") or 900)
     timeout_seconds = max(60, min(timeout_seconds, 1800))
+    # Per-tenant-user attribution: orchestrator threads the initiating
+    # user's id through args as ``userId``; promote it to a top-level
+    # Plan field so the row gets an indexed user_id column.
+    user_id = str(clean_args.get("userId") or clean_args.get("user_id") or "").strip() or None
 
     return Plan(
         session_id=session_id,
         business_profile_id=str(business_profile_id),
+        user_id=user_id,
         root_slug=f"engineering-{_slug(summary)}",
         goal=f"Run Agent OS + Pi for Engineering task: {summary}",
         summary=f"Engineering code-runtime task for {summary}",

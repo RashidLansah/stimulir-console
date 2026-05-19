@@ -116,6 +116,40 @@ def _build_app(agent_ping_module, fake_db: _FakeDb | None = None) -> FastAPI:
     return app
 
 
+def test_whatsapp_status_serves_fallback_when_runtime_unavailable(monkeypatch):
+    from app.api.v1 import agent_ping
+
+    class FakeAgentPingClient:
+        async def get_whatsapp_status(self):
+            request = httpx.Request("GET", "http://agent-ping/v1/channels/whatsapp/status")
+            response = httpx.Response(502, request=request)
+            raise httpx.HTTPStatusError("bad gateway", request=request, response=response)
+
+    monkeypatch.setattr(agent_ping, "AgentPingClient", FakeAgentPingClient)
+    monkeypatch.delenv("WHATSAPP_PROVIDER_MODE", raising=False)
+    monkeypatch.delenv("WHATSAPP_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("WHATSAPP_APP_SECRET", raising=False)
+    monkeypatch.delenv("WHATSAPP_PHONE_NUMBER_ID", raising=False)
+    monkeypatch.delenv("WHATSAPP_VERIFY_TOKEN", raising=False)
+
+    app = _build_app(agent_ping)
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/v1/agent-ping/channels/whatsapp/status",
+            headers={"Authorization": "Bearer test"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "provider": "whatsapp",
+        "configured": False,
+        "connected": False,
+        "ready": False,
+        "status": "not_configured",
+        "error": "agent_ping_status_502",
+    }
+
+
 def test_start_slack_install_returns_oauth_url_and_persists_state(monkeypatch):
     from app.api.v1 import agent_ping
 

@@ -17,8 +17,8 @@ function makeStatus(overrides: Partial<HybrieRuntimeStatus> = {}): HybrieRuntime
     irohConnected: true,
     endpointId: 'peer-123',
     hostname: 'Tosin',
-    version: '0.1.26',
-    requiredVersion: '0.1.26',
+    version: '0.1.51',
+    requiredVersion: '0.1.51',
     needsUpdate: false,
     businessProfileId: null,
     readiness: {

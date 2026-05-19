@@ -108,4 +108,48 @@ describe('simpleChatApi routing', () => {
     expect(done).toHaveBeenCalled();
     expect(error).not.toHaveBeenCalled();
   });
+
+  it('routes content_type reasoning item.delta payloads away from assistant chunks', async () => {
+    const encoder = new TextEncoder();
+    const frames = [
+      'data: {"type":"item.delta","data":{"item_id":"assistant","content_type":"reasoning","delta":"Private plan should stay hidden."}}\n\n',
+      'data: {"type":"item.delta","data":{"item_id":"assistant","delta":"Visible answer."}}\n\n',
+      'data: {"type":"done"}\n\n',
+    ];
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ done: false, value: encoder.encode(frames[0]) })
+      .mockResolvedValueOnce({ done: false, value: encoder.encode(frames[1]) })
+      .mockResolvedValueOnce({ done: false, value: encoder.encode(frames[2]) })
+      .mockResolvedValueOnce({ done: true, value: undefined });
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      body: {
+        getReader: () => ({ read }),
+      },
+    }));
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+
+    const chunks: string[] = [];
+    const events: Array<Record<string, any>> = [];
+    const done = vi.fn();
+    const error = vi.fn();
+
+    await simpleChatApi.chatStream(
+      {
+        messages: [{ role: 'user', content: 'Inspect the repo' }],
+        mode: 'chat',
+        context: { domain: 'engineering_ops' },
+      },
+      (content) => chunks.push(content),
+      done,
+      error,
+      (event) => events.push(event),
+    );
+
+    expect(chunks).toEqual(['Visible answer.']);
+    expect(events).toContainEqual({ type: 'reasoning_delta', reasoning: 'Private plan should stay hidden.' });
+    expect(done).toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+  });
 });

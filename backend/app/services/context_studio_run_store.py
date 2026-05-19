@@ -245,7 +245,33 @@ class ContextStudioTranscriptAccumulator:
                 name=str(payload.get("tool_name") or payload.get("toolName") or "tool").strip() or "tool",
             )
             tool_call.result = payload.get("result")
-            tool_call.status = "completed" if payload.get("success", True) else "error"
+            # `success: false` is NOT the same as "errored". Capabilities that
+            # require user approval (calendar invite, disconnect integration,
+            # destructive actions, etc.) return success=false with a
+            # `requiresConfirmation` payload or a pending_confirmation card —
+            # the tool's job for now is to surface that card, and it succeeded.
+            # Only flag the tool as errored when there is no pending card and
+            # no requiresConfirmation envelope.
+            success = bool(payload.get("success", True))
+            result_obj = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+            requires_confirmation = bool(
+                result_obj.get("requiresConfirmation")
+                or result_obj.get("requires_confirmation")
+            )
+            has_pending_card = False
+            for card in (result_obj.get("cards") or result_obj.get("_extAppCards") or []):
+                if not isinstance(card, dict):
+                    continue
+                if str(card.get("type") or "").strip() == "pending_confirmation":
+                    has_pending_card = True
+                    break
+                if card.get("requiresConfirmation") or card.get("requires_confirmation"):
+                    has_pending_card = True
+                    break
+            if success or requires_confirmation or has_pending_card:
+                tool_call.status = "completed"
+            else:
+                tool_call.status = "error"
             duration = payload.get("duration_ms") or payload.get("durationMs")
             tool_call.duration_ms = int(duration) if isinstance(duration, (int, float)) else tool_call.duration_ms
             if isinstance(tool_call.result, dict):

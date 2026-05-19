@@ -22,6 +22,7 @@ import type { DesktopHeaderDensity } from '@/lib/hooks/useDesktopHeaderLayout';
 type ViewMode = 'overview' | 'researched' | 'failed' | 'task-detail';
 const VISIBILITY_RESUME_REFRESH_MS = 60_000;
 const GROWTH_STATUS_POLL_MS = 15_000;
+const CHOREO_STATUS_POLL_MS = 5_000;
 const WORKER_FETCH_TIMEOUT_MS = 12_000;
 
 // Extended research task with more details
@@ -749,7 +750,7 @@ export function WorkerStatusPopover({
     enabled: isOpen,
     activeOnly: true,
     limit: 3,
-    pollMs: 1_000,
+    pollMs: CHOREO_STATUS_POLL_MS,
   });
   const growthTabs = useMemo(
     () =>
@@ -3183,7 +3184,7 @@ export function LiveButton({
     enabled: Boolean(session?.access_token && activeProfile?.id),
     activeOnly: true,
     limit: 1,
-    pollMs: 1_000,
+    pollMs: CHOREO_STATUS_POLL_MS,
   });
   const hasActivity = hasWorkerActivity || hasActiveChoreoPlans;
 

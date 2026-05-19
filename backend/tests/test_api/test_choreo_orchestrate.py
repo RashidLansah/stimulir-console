@@ -360,7 +360,7 @@ async def test_publish_plan_returns_201_when_event_emission_fails(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_list_plans_active_only_overfetches_and_parses_json_string_state(monkeypatch):
+async def test_list_plans_active_only_uses_database_active_filter(monkeypatch):
     monkeypatch.setattr(
         choreo_orchestrate_api,
         "_assert_user_in_profile",
@@ -368,16 +368,6 @@ async def test_list_plans_active_only_overfetches_and_parses_json_string_state(m
     )
 
     now = datetime.now(timezone.utc)
-    terminal_row = MagicMock()
-    terminal_row.id = uuid4()
-    terminal_row.session_id = "finance:terminal"
-    terminal_row.root_slug = "terminal"
-    terminal_row.summary = "newer terminal plan"
-    terminal_row.state_json = {"build": "error", "verify": "blocked"}
-    terminal_row.andon = False
-    terminal_row.created_at = now
-    terminal_row.updated_at = now
-
     active_row = MagicMock()
     active_row.id = uuid4()
     active_row.session_id = "finance:active"
@@ -388,12 +378,15 @@ async def test_list_plans_active_only_overfetches_and_parses_json_string_state(m
     active_row.created_at = now
     active_row.updated_at = now
 
+    count_result = MagicMock()
+    count_result.scalar_one = MagicMock(return_value=1)
+
     scalars = MagicMock()
-    scalars.all = MagicMock(return_value=[terminal_row, active_row])
+    scalars.all = MagicMock(return_value=[active_row])
     result = MagicMock()
     result.scalars = MagicMock(return_value=scalars)
     fake_db = AsyncMock()
-    fake_db.execute = AsyncMock(return_value=result)
+    fake_db.execute = AsyncMock(side_effect=[count_result, result])
 
     out = await choreo_orchestrate_api.list_plans_endpoint(
         business_profile_id=UUID(_FIXED_BP_ID),
@@ -403,6 +396,7 @@ async def test_list_plans_active_only_overfetches_and_parses_json_string_state(m
         current_user={"id": _FIXED_USER_ID},
     )
 
+    assert fake_db.execute.await_count == 2
     assert out.active_count == 1
     assert [item.plan_id for item in out.plans] == [str(active_row.id)]
     assert out.plans[0].is_active is True
@@ -436,13 +430,7 @@ async def test_list_plans_returns_pagination_metadata(monkeypatch):
     count_result.scalar_one = MagicMock(return_value=3)
 
     active_result = MagicMock()
-    active_result.all = MagicMock(
-        return_value=[
-            ({"build": "success"}, False),
-            ({"build": "running"}, False),
-            ({"build": "pending"}, True),
-        ]
-    )
+    active_result.scalar_one = MagicMock(return_value=1)
 
     scalars = MagicMock()
     scalars.all = MagicMock(return_value=[page_row])
@@ -521,6 +509,7 @@ async def test_get_plan_returns_plan_and_handoffs(monkeypatch):
 
     fake_repo = MagicMock()
     fake_repo.get_plan_business_profile_id = AsyncMock(return_value=UUID(_FIXED_BP_ID))
+    fake_repo.get_plan_user_id = AsyncMock(return_value=UUID(_FIXED_USER_ID))
     fake_repo.load_plan = AsyncMock(return_value=(plan, handoffs))
     monkeypatch.setattr(
         choreo_orchestrate_api,
@@ -591,6 +580,7 @@ async def test_get_plan_returns_404_for_cross_tenant_access(monkeypatch):
 
     fake_repo = MagicMock()
     fake_repo.get_plan_business_profile_id = AsyncMock(return_value=other_bp_id)
+    fake_repo.get_plan_user_id = AsyncMock(return_value=UUID(_FIXED_USER_ID))
     monkeypatch.setattr(
         choreo_orchestrate_api,
         "ChoreoOrchestrateRepository",
@@ -616,11 +606,79 @@ async def test_get_plan_returns_404_for_cross_tenant_access(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_get_plan_returns_404_when_plan_belongs_to_teammate(monkeypatch):
+    """Strict per-tenant-user isolation: even when the caller is in the
+    same business profile as the plan, a plan initiated by a different
+    user must return 404. Never leak teammates' runs."""
+    plan_id = uuid4()
+    teammate_user_id = UUID("99999999-9999-9999-9999-999999999999")
+
+    fake_repo = MagicMock()
+    fake_repo.get_plan_business_profile_id = AsyncMock(return_value=UUID(_FIXED_BP_ID))
+    fake_repo.get_plan_user_id = AsyncMock(return_value=teammate_user_id)
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "ChoreoOrchestrateRepository",
+        lambda: fake_repo,
+    )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "_assert_user_in_profile",
+        _noop_member_assert,
+    )
+
+    fake_db = AsyncMock()
+
+    async def db_override():
+        return fake_db
+
+    app = _build_test_app(db_override=db_override)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.get(f"/choreo-orchestrate/plans/{plan_id}")
+
+    assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_get_plan_returns_404_for_legacy_plan_with_no_user_id(monkeypatch):
+    """Pre-user-attribution plan (user_id IS NULL) has no proven owner;
+    fail closed and 404 instead of leaking to whoever happens to be in
+    the profile."""
+    fake_repo = MagicMock()
+    fake_repo.get_plan_business_profile_id = AsyncMock(return_value=UUID(_FIXED_BP_ID))
+    fake_repo.get_plan_user_id = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "ChoreoOrchestrateRepository",
+        lambda: fake_repo,
+    )
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "_assert_user_in_profile",
+        _noop_member_assert,
+    )
+
+    fake_db = AsyncMock()
+
+    async def db_override():
+        return fake_db
+
+    app = _build_test_app(db_override=db_override)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.get(f"/choreo-orchestrate/plans/{uuid4()}")
+
+    assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_get_plan_returns_404_for_legacy_plan_with_no_business_profile(monkeypatch):
     """Pre-multi-tenancy plan (business_profile_id IS NULL) is hidden
     rather than surfaced — fail closed when scoping evidence is absent."""
     fake_repo = MagicMock()
     fake_repo.get_plan_business_profile_id = AsyncMock(return_value=None)
+    fake_repo.get_plan_user_id = AsyncMock(return_value=UUID(_FIXED_USER_ID))
     monkeypatch.setattr(
         choreo_orchestrate_api,
         "ChoreoOrchestrateRepository",
@@ -647,6 +705,7 @@ async def test_get_plan_returns_404_for_legacy_plan_with_no_business_profile(mon
 async def test_toggle_andon_returns_new_value(monkeypatch):
     fake_repo = MagicMock()
     fake_repo.get_plan_business_profile_id = AsyncMock(return_value=UUID(_FIXED_BP_ID))
+    fake_repo.get_plan_user_id = AsyncMock(return_value=UUID(_FIXED_USER_ID))
     fake_repo.set_andon = AsyncMock()
     monkeypatch.setattr(
         choreo_orchestrate_api,
@@ -689,6 +748,7 @@ async def test_toggle_andon_returns_404_for_cross_tenant(monkeypatch):
     fake_repo.get_plan_business_profile_id = AsyncMock(
         return_value=UUID("99999999-9999-9999-9999-999999999999"),
     )
+    fake_repo.get_plan_user_id = AsyncMock(return_value=UUID(_FIXED_USER_ID))
     monkeypatch.setattr(
         choreo_orchestrate_api,
         "ChoreoOrchestrateRepository",
@@ -721,6 +781,7 @@ async def test_toggle_andon_returns_404_for_cross_tenant(monkeypatch):
 async def test_purge_plan_stops_then_deletes(monkeypatch):
     fake_repo = MagicMock()
     fake_repo.get_plan_business_profile_id = AsyncMock(return_value=UUID(_FIXED_BP_ID))
+    fake_repo.get_plan_user_id = AsyncMock(return_value=UUID(_FIXED_USER_ID))
     fake_repo.set_andon = AsyncMock()
     fake_repo.purge_plan = AsyncMock()
     monkeypatch.setattr(
@@ -761,6 +822,7 @@ async def test_purge_plan_returns_404_for_cross_tenant(monkeypatch):
     fake_repo.get_plan_business_profile_id = AsyncMock(
         return_value=UUID("99999999-9999-9999-9999-999999999999"),
     )
+    fake_repo.get_plan_user_id = AsyncMock(return_value=UUID(_FIXED_USER_ID))
     fake_repo.set_andon = AsyncMock()
     fake_repo.purge_plan = AsyncMock()
     monkeypatch.setattr(
@@ -943,6 +1005,7 @@ async def test_sse_endpoint_returns_404_for_cross_tenant(monkeypatch):
     fake_repo.get_plan_business_profile_id = AsyncMock(
         return_value=UUID("99999999-9999-9999-9999-999999999999"),
     )
+    fake_repo.get_plan_user_id = AsyncMock(return_value=UUID(_FIXED_USER_ID))
     monkeypatch.setattr(
         choreo_orchestrate_api,
         "ChoreoOrchestrateRepository",

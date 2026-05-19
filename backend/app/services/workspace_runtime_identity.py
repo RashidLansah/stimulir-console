@@ -322,6 +322,56 @@ def is_engineering_advisory_skill(skill_meta: Dict[str, Any] | None) -> bool:
     return skill_id in _ENGINEERING_ADVISORY_SKILL_IDS and output_format == "prose"
 
 
+def build_artifact_emitting_skill_runtime_contract(
+    skill_meta: Dict[str, Any] | None,
+    *,
+    domain: str,
+) -> str:
+    """Skill contract for finance/growth/legal turns running through code-runtime.
+
+    Engineering's contract tells Pi to behave as an advisory responder for
+    coding tasks. Finance/growth/legal skills need a different shape — they
+    emit grid/workbook/lead/contract artifacts as inline ``<antartifact>``
+    markup that the frontend parser turns into editable surfaces. Without
+    this contract Pi defaults to its coding-agent persona and writes files
+    or runs shell tools instead of emitting artifact JSON, which is why
+    grid + workbook edits stopped working through Pi.
+    """
+    if not isinstance(skill_meta, dict):
+        return ""
+    skill_id = str(skill_meta.get("skill_id") or skill_meta.get("id") or "").strip()
+    skill_name = str(
+        skill_meta.get("skill_name") or skill_meta.get("name") or skill_id or f"{domain.title()} skill"
+    ).strip()
+    output_format = str(skill_meta.get("output_format") or "").strip().lower()
+    primary_capability = str(
+        skill_meta.get("primary_capability") or skill_meta.get("primaryCapability") or ""
+    ).strip()
+    capability_line = (
+        f"- The skill declares `primary_capability = {primary_capability}`. If live data is required, emit the matching capability tool intent; otherwise answer directly with the artifact.\n"
+        if primary_capability
+        else "- If a Stimulir capability is required for live data, emit the capability tool intent; otherwise answer directly with the artifact and prose.\n"
+    )
+    output_format_line = (
+        f"- Skill output format hint: `{output_format}`.\n" if output_format else ""
+    )
+    return (
+        "<workspace_skill_contract>\n"
+        f"Active {domain.title()} skill: `{skill_name}` (`{skill_id}`).\n"
+        "- This is a skill-response task running through code-runtime, not a repository implementation task.\n"
+        "- Use the active SKILL.md instructions injected in the system prompt as the source of truth for structure and content.\n"
+        "- Do NOT run bash/shell commands, list/read/write workspace files, inspect git, or probe `/workspace` unless the user explicitly asks for repo/file/command evidence.\n"
+        "- For structured artifacts (workbooks, sheet grids, tables, financial models, leads, contracts, signals, plans), emit `<antartifact identifier='...' type='application/json' title='...'>...</antartifact>` markup containing the artifact JSON directly in your assistant reply. Do NOT save artifact JSON as a file in /workspace.\n"
+        "- For grid/workbook JSON artifacts, set `capabilities.editable = true`, `capabilities.sortable = true`, and `capabilities.filterable = true` so the user can edit cells in the UI.\n"
+        "- Include computed preview `value` fields for every formula cell so workbooks render before export and recalculate after edits.\n"
+        f"{output_format_line}"
+        f"{capability_line}"
+        "- End with visible assistant prose that summarizes the artifact (one or two short paragraphs). Do not finish with only hidden reasoning, tool calls, or an empty Agent OS turn.\n"
+        "- If the next user message contains a `<choreo_retry_hint>` block, treat it as authoritative feedback from the Choreo verifier on your previous attempt. Read the `failure_mode` and `Authoritative feedback`, fix exactly the failure named (e.g. emit the missing `<antartifact>`, correct the JSON, complete the truncated sentence), and re-emit your full reply. Do not repeat the same failure.\n"
+        "</workspace_skill_contract>"
+    )
+
+
 def build_engineering_advisory_skill_runtime_contract(skill_meta: Dict[str, Any] | None) -> str:
     if not is_engineering_advisory_skill(skill_meta):
         return ""

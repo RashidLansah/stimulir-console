@@ -7506,6 +7506,27 @@ async def _handle_await_growth_worker_task(
         if str(task.status or "").strip().lower() != GrowthTaskStatus.COMPLETED.value
     ]
     if failed_tasks:
+        from app.services.choreo_orchestrate import diagnose_for_evidence
+
+        # Surface the failed tasks' evidence to the verifier diagnosis
+        # so the runner's retry-hint loop sees a structured
+        # ``extapp_failed`` reason instead of a free-form error string.
+        worker_evidence = {
+            "evidence": {
+                "toolCalls": [
+                    {
+                        "name": "run_growth_worker",
+                        "type": "tool_call_result",
+                        "result": {
+                            "success": False,
+                            "error": str(task.last_error or f"Growth worker task {task.id} failed").strip(),
+                        },
+                    }
+                    for task in failed_tasks
+                ],
+            },
+        }
+        diagnosis = diagnose_for_evidence(worker_evidence)
         return {
             "success": False,
             "error": "; ".join(
@@ -7514,6 +7535,7 @@ async def _handle_await_growth_worker_task(
             ),
             "errorCode": "growth_worker_failed",
             "cards": cards,
+            **diagnosis,
         }
 
     return {
@@ -10312,9 +10334,19 @@ async def _handle_generate_financial_model_workbook(
     **_: Any,
 ) -> dict[str, Any]:
     """Compile a workbook artifact from Financial Modeling skill arguments."""
+    from app.services.choreo_orchestrate import (
+        consume_retry_hint,
+        format_retry_hint_block,
+    )
     from app.services.financial_model_workbook import FinancialModelInputError, build_financial_model_workbook_artifact
 
     resolved_args = dict(args or {})
+    # Choreo's verifier→worker retry-hint loop: when a prior attempt was
+    # rejected (e.g. malformed JSON in the assumptions extraction), the
+    # runner stages a structured hint on the next attempt's args. Pop
+    # it here, append it to the user-facing source prompt, and the
+    # inner LLM extractor sees the rejection + remediation directly.
+    _retry_hint = consume_retry_hint(resolved_args)
     source_prompt = str(
         resolved_args.get("sourcePrompt")
         or resolved_args.get("source_prompt")
@@ -10339,6 +10371,14 @@ async def _handle_generate_financial_model_workbook(
             "Financial model workbook generation requires sourcePrompt or sourcePromptRef=latest_user_message.",
             status_code=422,
         )
+    # Append the structured retry hint (if any) to the source prompt so
+    # the inner LLM extraction call sees the rejection + remediation
+    # alongside the user's original ask. format_retry_hint_block returns
+    # the empty string when no hint is staged, so this is a no-op on
+    # first attempts.
+    retry_hint_block = format_retry_hint_block(_retry_hint)
+    if retry_hint_block:
+        source_prompt = f"{source_prompt}\n\n{retry_hint_block}"
     resolved_args["sourcePrompt"] = source_prompt
 
     profile = getattr(authorized_scope, "profile", None) if authorized_scope else None
@@ -10919,19 +10959,31 @@ async def _handle_verify_engineering_code_runtime_result(
     authorized_scope: BusinessScope | None,
     **_: Any,
 ) -> dict[str, Any]:
+    from app.services.choreo_orchestrate import diagnose_for_evidence
+
     _require_authorized_scope(authorized_scope, "run_choreo_engineering_task")
     evidence = _engineering_handoff_evidence(args)
     terminal = evidence.get("terminal") if isinstance(evidence.get("terminal"), dict) else {}
     stop_reason = str(terminal.get("stopReason") or terminal.get("stop_reason") or "").strip()
     developer_session_id = str(evidence.get("developerSessionId") or "").strip()
     if not developer_session_id:
-        return {"success": False, "error": "Verifier could not find developer session evidence."}
+        # Run diagnosis on the worker evidence — the assistant text + tool
+        # calls collected from Pi may surface a specific failure mode the
+        # runner can replay back as a retry hint.
+        diagnosis = diagnose_for_evidence({"evidence": evidence})
+        return {
+            "success": False,
+            "error": "Verifier could not find developer session evidence.",
+            **diagnosis,
+        }
     if stop_reason and stop_reason not in {"end_turn", "completed", "success"}:
+        diagnosis = diagnose_for_evidence({"evidence": evidence})
         return {
             "success": False,
             "error": f"code-runtime ended with stopReason={stop_reason}",
             "developerSessionId": developer_session_id,
             "terminal": terminal,
+            **diagnosis,
         }
     return {
         "success": True,

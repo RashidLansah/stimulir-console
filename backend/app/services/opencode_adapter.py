@@ -16,7 +16,7 @@ Execution Modes:
 
 Usage:
     # Cloud backend (default)
-    adapter = OpenCodeAdapter(model="hybrie-token-factory/MiniMaxAI/MiniMax-M2.5")
+    adapter = OpenCodeAdapter(model="hybrie-token-factory/zai-org/GLM-5.1")
     result = await adapter.run("Analyze this signal: ...")
 
     # With Docker isolation

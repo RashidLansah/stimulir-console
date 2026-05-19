@@ -95,17 +95,18 @@ describe('ThinkingBlock', () => {
   });
 
   describe('expanded state', () => {
-    it('shows thinking content when expanded', () => {
+    it('does not expose thinking content when clicked', () => {
       render(<ThinkingBlock thinking="Deep analysis here" />);
       fireEvent.click(screen.getByText('Reasoning'));
-      expect(screen.getByText('Deep analysis here')).toBeTruthy();
+      expect(screen.getByText(/Reasoning stream captured/)).toBeTruthy();
+      expect(screen.queryByText('Deep analysis here')).toBeNull();
     });
 
-    it('shows Reasoning label without uppercase', () => {
-      render(<ThinkingBlock thinking="Test" />);
+    it('does not render a second Reasoning section for hidden content', () => {
+      render(<ThinkingBlock thinking="Test" traceId="trace-abc" />);
       fireEvent.click(screen.getByText('Reasoning'));
-      const label = screen.getAllByText('Reasoning')[1];
-      expect(label.className).not.toContain('uppercase');
+      expect(screen.getAllByText('Reasoning')).toHaveLength(1);
+      expect(screen.queryByText('Test')).toBeNull();
     });
 
     it('shows Steps label without uppercase', () => {
@@ -154,6 +155,7 @@ describe('ThinkingBlock', () => {
     it('shows trace link when traceId is provided', () => {
       render(<ThinkingBlock thinking="test" traceId="trace-abc" />);
       fireEvent.click(screen.getByText('Reasoning'));
+      expect(screen.getByText(/Reasoning stream captured/)).toBeTruthy();
       const link = screen.getByText('View full trace');
       expect(link.closest('a')?.getAttribute('href')).toBe('/admin/traces?id=trace-abc');
     });
@@ -167,8 +169,12 @@ describe('ThinkingBlock', () => {
     });
 
     it('uses accent border on expanded content', () => {
-      const { container } = render(<ThinkingBlock thinking="test" />);
-      fireEvent.click(screen.getByText('Reasoning'));
+      const { container } = render(
+        <ThinkingBlock
+          steps={[{ action: 'navigate', description: 'Go', success: true }]}
+        />
+      );
+      fireEvent.click(screen.getByText(/Navigated/));
       const expandedContent = container.querySelector('[class*="border-l-2"]');
       expect(expandedContent?.className).toContain('chat-accent');
     });
@@ -182,8 +188,12 @@ describe('ThinkingBlock', () => {
 
   describe('toggle behavior', () => {
     it('toggles expansion on click', () => {
-      render(<ThinkingBlock thinking="Toggle me" />);
-      const button = screen.getByText('Reasoning');
+      render(
+        <ThinkingBlock
+          steps={[{ action: 'navigate', description: 'Toggle me', success: true }]}
+        />
+      );
+      const button = screen.getByText(/Navigated/);
 
       fireEvent.click(button);
       expect(screen.getByText('Toggle me')).toBeTruthy();

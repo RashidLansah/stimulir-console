@@ -175,6 +175,39 @@ export interface WidgetPart {
   widgetId?: string;
 }
 
+export type ChatStreamEventKind =
+  | 'skill'
+  | 'phase'
+  | 'runtime'
+  | 'tool'
+  | 'artifact'
+  | 'status'
+  | 'input';
+
+export type ChatStreamEventStatus =
+  | 'pending'
+  | 'active'
+  | 'running'
+  | 'complete'
+  | 'error'
+  | 'blocked';
+
+/**
+ * Structured live stream event used by the UI to render status lanes without
+ * collapsing skill, phase, tool, and artifact state into one mutable string.
+ */
+export interface ChatStreamEvent {
+  id: string;
+  kind: ChatStreamEventKind;
+  label: string;
+  detail?: string;
+  status?: ChatStreamEventStatus;
+  startedAt?: string;
+  updatedAt?: string;
+  completedAt?: string;
+  seq?: number;
+}
+
 export type ContentPart =
   | TextPart
   | ReasoningPart
@@ -211,6 +244,7 @@ export interface ChatMessage {
   traceId?: string;
   activity?: string;
   activityStartedAt?: string;
+  streamEvents?: ChatStreamEvent[];
   skillName?: string;
   runtimeLane?: 'code-runtime' | 'direct' | 'sandbox' | string;
   runtimeLabel?: string;
@@ -357,7 +391,8 @@ export type StreamEventType =
   | 'session_update'
   | 'browser_screenshot'
   | 'file_change'
-  | 'status_update';
+  | 'status_update'
+  | 'stream_reset';
 
 export interface StreamEvent {
   type: StreamEventType;
@@ -508,7 +543,11 @@ export interface UseAgentChatReturn {
   sendMessage: (
     content: string,
     attachments?: ChatAttachment[],
-    opts?: { attachmentsMode?: 'per_message' | 'pinned'; systemPreamble?: string }
+    opts?: {
+      attachmentsMode?: 'per_message' | 'pinned';
+      systemPreamble?: string;
+      reasoningEffort?: 'minimal' | 'low' | 'high' | 'xhigh';
+    }
   ) => Promise<void>;
   createSession: (mode: AgentMode, context?: SendMessageRequest['context']) => Promise<ChatSession>;
   switchMode: (mode: AgentMode) => Promise<void>;

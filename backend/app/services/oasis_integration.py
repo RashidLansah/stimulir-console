@@ -101,7 +101,7 @@ except ImportError as e:
 
 # HybrIE endpoint configuration for OASIS simulation
 HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
-HYBRIE_PRIMARY_MODEL = "MiniMaxAI/MiniMax-M2.5"
+HYBRIE_PRIMARY_MODEL = "zai-org/GLM-5.1"
 
 
 # =============================================================================

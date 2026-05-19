@@ -9067,8 +9067,11 @@ class ChatResponse(BaseModel):
 
 
 CHAT_PROVIDER = "hybrie"
-# Match current HybrIE catalog for MiniMaxAI/MiniMax-M2.1.
-MAX_CONTEXT_WINDOW_TOKENS = 256_000
+# GLM-5.1 (default model) supports a 200K-token context with 128K max output.
+# We budget the prompt window at 192K to leave headroom for output, system
+# preamble, and provider-side overhead. Bump when swapping to a model with a
+# larger context (e.g. DeepSeek-V4-Pro at 1M).
+MAX_CONTEXT_WINDOW_TOKENS = 192_000
 MAX_CONTEXT_PROMPT_CHARS = MAX_CONTEXT_WINDOW_TOKENS * 4  # rough char->token budget
 MAX_OUTPUT_TOKENS = 32_000
 STREAM_KEEPALIVE_SECONDS = 10
@@ -11445,29 +11448,44 @@ async def toggle_auto_execute(
 # =============================================================================
 
 CODE_MODEL_OPTIONS = {
+    "zai-org/GLM-5.1": {
+        "id": "zai-org/GLM-5.1",
+        "name": "GLM 5.1",
+        "description": "Default (200K context, strong agentic tool-calling, MIT-licensed)",
+    },
+    "deepseek-ai/DeepSeek-V4-Pro": {
+        "id": "deepseek-ai/DeepSeek-V4-Pro",
+        "name": "DeepSeek V4 Pro",
+        "description": "Reasoning lane (1M context — requires thinking-mode tuning)",
+    },
+    "deepseek-ai/DeepSeek-V4-Flash": {
+        "id": "deepseek-ai/DeepSeek-V4-Flash",
+        "name": "DeepSeek V4 Flash",
+        "description": "Fast lane (lower-latency variant of V4)",
+    },
     "MiniMaxAI/MiniMax-M2.5": {
         "id": "MiniMaxAI/MiniMax-M2.5",
         "name": "MiniMax M2.5",
-        "description": "Default",
+        "description": "Legacy fallback",
     },
     "minimax-m2.1": {
         "id": "MiniMaxAI/MiniMax-M2.1",
         "name": "MiniMax M2.1",
-        "description": "Fallback (fast)",
+        "description": "Legacy fallback (fast)",
     },
     "glm-4.7": {
         "id": "zai-org/GLM-4.7-FP8",
         "name": "GLM 4.7",
-        "description": "Alternative reasoning",
+        "description": "Previous-generation GLM (fallback)",
     },
     "kimi-k2.5": {
-        "id": "MiniMaxAI/MiniMax-M2.5",
-        "name": "MiniMax M2.5",
+        "id": "zai-org/GLM-5.1",
+        "name": "GLM 5.1",
         "description": "Legacy alias for the default model",
     },
     "kimi-k2": {
-        "id": "MiniMaxAI/MiniMax-M2.5",
-        "name": "MiniMax M2.5",
+        "id": "zai-org/GLM-5.1",
+        "name": "GLM 5.1",
         "description": "Legacy alias for the default model",
     },
 }

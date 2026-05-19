@@ -243,8 +243,13 @@ locals {
       port                              = 8000
       container_port                    = 8000
       desired_count                     = var.api_desired_count
+      enable_execute_command            = true
       health_check_grace_period_seconds = 180
       target_group_arn                  = module.alb.api_target_group_arn
+      deployment_circuit_breaker = {
+        enable   = true
+        rollback = true
+      }
       # Redis sidecar shares localhost network with the API container.
       # REDIS_URL=redis://localhost:6379 in the backend connects to this sidecar.
       containers = [
@@ -252,11 +257,12 @@ locals {
           name  = "stimulir-api"
           image = "${try(module.ecr.repository_urls["stimulir-api"], "")}:${var.image_tag}"
           environment = merge(local.runtime_env_base, {
-            APP_ROLE        = "all"
-            DB_POOL_SIZE    = "30"
-            DB_MAX_OVERFLOW = "30"
-            DB_POOL_TIMEOUT = "30"
-            REDIS_URL       = "redis://localhost:6379"
+            APP_ROLE         = "all"
+            DB_POOL_SIZE     = "10"
+            DB_MAX_OVERFLOW  = "10"
+            DB_POOL_TIMEOUT  = "30"
+            DB_POOL_PRE_PING = "true"
+            REDIS_URL        = "redis://localhost:6379"
           })
           secrets = {
             EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
@@ -302,9 +308,8 @@ locals {
         }
       ]
       autoscaling = {
-        min_capacity = 1
-        # Keep one API task when APP_ROLE=all to avoid duplicate background loops.
-        max_capacity       = 1
+        min_capacity       = 2
+        max_capacity       = 3
         cpu_target         = 55
         memory_target      = 70
         scale_in_cooldown  = 120
@@ -476,7 +481,7 @@ locals {
       }
     }
     "stimulir-hybrie" = {
-      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.26"
+      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.51"
       cpu           = 1024
       memory        = 2048
       port          = 8080
@@ -614,11 +619,17 @@ module "acm_cloudfront" {
 module "alb" {
   source = "../../modules/alb"
 
-  name              = local.name_prefix
-  vpc_id            = module.vpc.vpc_id
-  public_subnet_ids = module.vpc.public_subnet_ids
-  certificate_arn   = local.api_listener_certificate_arn
-  tags              = local.tags
+  name                                  = local.name_prefix
+  vpc_id                                = module.vpc.vpc_id
+  public_subnet_ids                     = module.vpc.public_subnet_ids
+  certificate_arn                       = local.api_listener_certificate_arn
+  api_health_check_path                 = "/ready"
+  api_health_check_interval             = 15
+  api_health_check_timeout              = 5
+  api_health_check_healthy_threshold    = 2
+  api_health_check_unhealthy_threshold  = 2
+  api_target_group_deregistration_delay = 60
+  tags                                  = local.tags
 }
 
 resource "aws_lb_target_group" "agent_auth_ui" {

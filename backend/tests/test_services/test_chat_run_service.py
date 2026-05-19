@@ -11,6 +11,9 @@ from app.services.chat_run_service import (
     _claim_next_run,
     _iter_streaming_response,
 )
+from datetime import datetime, timedelta, timezone
+
+from app.services.chat_run_service import ChatRunStreamIdleTimeout, _iter_streaming_response, _reap_stale_chat_runs
 
 
 class _SlowResponse:
@@ -32,6 +35,7 @@ async def test_iter_streaming_response_raises_when_stream_stalls() -> None:
 
 
 @pytest.mark.asyncio
+
 async def test_concurrent_claim_next_run_skip_locked(monkeypatch) -> None:
     """Test that concurrent claim attempts respect skip_locked=True behavior.
 
@@ -110,3 +114,34 @@ async def test_concurrent_claim_next_run_skip_locked(monkeypatch) -> None:
     # Assertions
     assert result1 is not None  # First claimant successfully claimed the run
     assert result2 is None      # Second claimant skipped the locked run and returned None
+
+async def test_reap_stale_chat_runs_cancels_queued_and_fails_running() -> None:
+    stale_at = datetime.now(timezone.utc) - timedelta(minutes=30)
+    queued = MagicMock()
+    queued.id = uuid4()
+    queued.status = "queued"
+    queued.updated_at = stale_at
+    running = MagicMock()
+    running.id = uuid4()
+    running.status = "running"
+    running.updated_at = stale_at
+
+    scalars = MagicMock()
+    scalars.all = MagicMock(return_value=[queued, running])
+    result = MagicMock()
+    result.scalars = MagicMock(return_value=scalars)
+
+    fake_db = AsyncMock()
+    fake_db.execute = AsyncMock(return_value=result)
+    fake_db.scalar = AsyncMock(return_value=0)
+    fake_db.add = MagicMock()
+    fake_db.flush = AsyncMock()
+
+    reaped = await _reap_stale_chat_runs(fake_db, internal_session_key="user:chat-stale")
+
+    assert reaped == 2
+    assert queued.status == "cancelled"
+    assert queued.error_message == "Queued chat run expired before execution."
+    assert running.status == "failed"
+    assert running.error_message == "Chat run stalled without stream activity."
+

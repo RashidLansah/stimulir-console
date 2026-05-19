@@ -47,6 +47,16 @@ Return a concise implementation plan with:
 - Manual license request: business/customer id, requested modes, allowed providers, limits, modalities, and operator notes for manual issuance.
 - Verification: local smoke tests, provider fallback tests, usage-meter tests, and failure-mode tests.
 
+## Formatting rules
+Code-runtime streams Markdown incrementally, so output must be renderer-safe:
+
+- Put every heading on its own line, followed by a blank line. Correct: `## Runtime Topology`, blank line, then the paragraph. Never write `## Runtime TopologyThe...`.
+- Prefer short bullet sections over wide Markdown tables. If a table is necessary, keep it to 4 columns or fewer with short cell values.
+- Do not use ASCII-art topology or fenced `text` diagrams in chat responses. Use bullets or a short numbered flow instead.
+- Put a blank line before and after every list and table.
+- Put each list item on its own line. Never chain items as `Verification- Smoke Test...- Tool Call Test...`.
+- Avoid raw pipe-character layout unless it is a valid GitHub-flavored Markdown table with a separator row.
+
 ## Behavioral notes
 - Do not tell the user to self-issue a Hybrie license from a wizard.
 - If economics, token usage, or cloud-vs-local cost is central, include the usage assumptions and recommend running the Hybrie Usage Economics Calculator skill.

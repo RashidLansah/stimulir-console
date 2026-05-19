@@ -455,6 +455,10 @@ function ensureMarkdownBlockSpacing(lines: string[]): string[] {
 
     spaced.push(current);
 
+    if (isHeading && nextTrimmed && !/^#{1,6}\s/.test(nextTrimmed)) {
+      spaced.push('');
+    }
+
     // Add blank line after the last table row before non-table content.
     if (isTable && nextTrimmed && !isMarkdownTableLine(nextTrimmed)) {
       spaced.push('');
@@ -484,20 +488,48 @@ function normalizeInlineMetricLine(value: string): string {
   return trimmed;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const STRUCTURED_MARKDOWN_HEADINGS = [
+  'Executive Summary',
+  'Task Stack',
+  'Summary Metrics',
+  'Confidence Signals',
+  'Next Actions',
+  'Situation',
+  'Stance',
+  'Business Stake',
+  'Confidence',
+  'Confidence Reason',
+  'Decision',
+  'Bottom Line',
+  'Next Action',
+  'Next Move',
+  'Integration Surface',
+  'Runtime Topology',
+  'Deployment Posture',
+  'Modality Coverage',
+  'Tenant Boundary',
+  'IP Protection',
+  'Control Plane',
+  'Manual License Request Framework',
+  'Verification',
+  'Recommendation',
+  'Assumptions',
+  'Scenario',
+  'Metering Events',
+  'Next Data Needed',
+];
+
+const STRUCTURED_MARKDOWN_HEADING_PATTERN = `(?:${[...STRUCTURED_MARKDOWN_HEADINGS]
+  .sort((left, right) => right.length - left.length)
+  .map(escapeRegExp)
+  .join('|')})`;
+
 function splitFusedMarkdownSections(lines: string[]): string[] {
-  const knownHeadings = [
-    'Executive Summary',
-    'Task Stack',
-    'Summary Metrics',
-    'Confidence Signals',
-    'Next Actions',
-    'Situation',
-    'Business Stake',
-    'Confidence',
-    'Next Action',
-    'Next Move',
-  ];
-  const sortedHeadings = [...knownHeadings].sort((left, right) => right.length - left.length);
+  const sortedHeadings = [...STRUCTURED_MARKDOWN_HEADINGS].sort((left, right) => right.length - left.length);
   const output: string[] = [];
 
   for (const line of lines) {
@@ -532,6 +564,41 @@ function splitFusedMarkdownSections(lines: string[]): string[] {
   }
 
   return output;
+}
+
+function repairFusedHeadingParagraphs(value: string): string {
+  const paragraphStarters =
+    "(?:Given|Assuming|This|The|For|Here|Use|Build|Plan|When|Because|If|I['\u2019]m)";
+
+  return String(value || '').replace(
+    new RegExp(`(^|\\n)(#{1,6}\\s+[^\\n#]{8,160}?)([A-Za-z0-9).])(${paragraphStarters})(?=[\\s,])`, 'g'),
+    (_match, prefix: string, headingPrefix: string, lastChar: string, starter: string) =>
+      `${prefix}${headingPrefix}${lastChar}\n\n${starter}`,
+  );
+}
+
+function repairInlineListMarkers(value: string): string {
+  const text = String(value || '');
+  const headingDashPattern = new RegExp(
+    `(^|\\n)(#{1,6}\\s+${STRUCTURED_MARKDOWN_HEADING_PATTERN})\\s*[-\u2013\u2014]\\s*(?=[A-Z0-9])`,
+    'gi',
+  );
+  const bareHeadingDashPattern = new RegExp(
+    `(^|\\n)(${STRUCTURED_MARKDOWN_HEADING_PATTERN})\\s*[-\u2013\u2014]\\s*(?=[A-Z0-9])`,
+    'gi',
+  );
+
+  return text
+    .replace(headingDashPattern, '$1$2\n\n- ')
+    .replace(bareHeadingDashPattern, '$1### $2\n\n- ')
+    .replace(
+      /([^\n])\s*[-\u2013\u2014]\s+(?=[A-Z][A-Za-z0-9 /&()'’.-]{1,56}:\s)/g,
+      '$1\n- ',
+    )
+    .replace(
+      /([^\n])\s*[-\u2013\u2014]\s+(?=(?:Smoke|Tool Call|Fallback|Usage Meter|P2P)\s+Test:\s)/g,
+      '$1\n- ',
+    );
 }
 
 function stripThinkBlocks(content: string): string {
@@ -594,8 +661,33 @@ function wrapBareDiffBlocks(lines: string[]): string[] {
 
 function repairFusedProseTokens(value: string): string {
   return String(value || '')
-    .replace(/\b(The|the|From|from|On|on|For|for|Of|of|With|with|And|and|Or|or|In|in|To|to)(\d{1,4})(?=\b)/g, '$1 $2')
-    .replace(/\b(GBP|USD|EUR)(\d+(?:[.,]\d+)?)/g, '$1 $2');
+    // Common words fused to a following number ("those6", "pull6", "approve3")
+    .replace(
+      /\b(The|the|From|from|On|on|For|for|Of|of|With|with|And|and|Or|or|In|in|To|to|those|Those|these|These|all|All|some|Some|both|Both|pull|Pull|push|Push|approve|Approve|need|Need|needs|Needs|want|Want|wants|Wants|view|View|edit|Edit|run|Run|read|Read|write|Write|see|See|show|Show|got|Got|have|Have|has|Has|are|Are|is|Is|was|Was|were|Were|will|Will|across|Across)(\d{1,4})(?=\b)/g,
+      '$1 $2',
+    )
+    // Month-name fused to year ("April2026" -> "April 2026")
+    .replace(
+      /\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)(\d{4})\b/g,
+      '$1 $2',
+    )
+    // Currency-code fused to amount ("GBP100" -> "GBP 100")
+    .replace(/\b(GBP|USD|EUR)(\d+(?:[.,]\d+)?)/g, '$1 $2')
+    // Trim whitespace inside bold runs: `**1 approved **` (trailing) or `** 9 foo**` (leading)
+    // breaks CommonMark and the parser renders the literal `**`. Normalize both sides.
+    .replace(/\*\*[ \t]+([^*\n]+?)[ \t]*\*\*/g, '**$1**')
+    .replace(/\*\*([^*\n]+?)[ \t]+\*\*/g, '**$1**')
+    // Same for single-asterisk italics
+    .replace(/(^|[\s,.;:!?])\*[ \t]+([^*\n]+?)[ \t]*\*(?=$|[\s,.;:!?])/g, '$1*$2*')
+    .replace(/(^|[\s,.;:!?])\*([^*\n]+?)[ \t]+\*(?=$|[\s,.;:!?])/g, '$1*$2*')
+    // Bold-close immediately followed by alphanumeric: `**close:**Approve` -> `**close:** Approve`
+    .replace(/(\*\*[^\s*][^*\n]*?\*\*)(?=[A-Za-z0-9])/g, '$1 ')
+    // Alphanumeric immediately followed by bold-open: `light**Fastest` -> `light **Fastest`
+    .replace(/([A-Za-z0-9])(\*\*[^\s*][^*\n]*?\*\*)/g, '$1 $2')
+    // Single-asterisk italic-close followed by alphanumeric: `*close*Approve` -> `*close* Approve`
+    .replace(/(\*[^\s*][^*\n]*?\*)(?=[A-Za-z0-9])/g, '$1 ')
+    // Alphanumeric immediately followed by italic-open: `light*Fastest*` -> `light *Fastest*`
+    .replace(/([A-Za-z0-9])(\*[^\s*][^*\n]*?\*)/g, '$1 $2');
 }
 
 // Render-only markdown normalization.
@@ -615,20 +707,22 @@ export function normalizeMarkdownForDisplay(content: string): string {
     .replace(/["',\s]*"(?:template_id|sender_identity|attach_xlsx|artifact_title|artifact_type|artifact_content|to_email|cc|bcc|subject|body)"\s*:\s*[\s\S]*?\}\s*\]\s*\}\s*$/gi, '')
     .replace(/\b(?:formal_report|internal_update|client_deliverable|brief_summary)\b\s+\b(?:gmail|stimulir)\b\s+\b(?:true|false)\b[\s\S]*?(?:text\/html|text\/markdown|application\/vnd\.stimulir\.[^\s]+)\s*$/gi, '');
   if (!normalized.trim()) return '';
-  const repairedSpacing = repairFusedProseTokens(normalized);
-  const financeHeading =
-    '(?:Situation|Stance|Business Stake|Confidence(?: Reason)?|Next (?:Action|Move)|Decision|Bottom Line)';
-  const repairedHeadings = repairedSpacing
-    .replace(/(^|\n)(#{1,6})(?=[A-Za-z£$€(])/g, '$1$2 ')
-    .replace(/(Report)\s*(Generated:)/g, '$1\n\n$2')
-    .replace(/(Generated:[^\n]*?)\s*(Status:)/g, '$1\n\n$2')
-    .replace(/(Status:[^\n]*?)\s*(Executive Summary|Task Stack|Reconciliation Summary|Confidence Signals|Next Action|Next Move)/g, '$1\n\n$2')
-    .replace(/([a-z)])(\d+\.\s)/g, '$1\n\n$2')
-    .replace(new RegExp(`([.!?])\\s*(#{2,6}\\s+${financeHeading})(?=[A-Z£$€(]|\\b)`, 'g'), '$1\n\n$2')
-    .replace(new RegExp(`(^|\\n)(#{1,6}\\s+${financeHeading})\\s*:\\s*(?=[A-Z£$€(])`, 'g'), '$1$2\n')
-    .replace(new RegExp(`(#{1,6}\\s+${financeHeading})(?=[A-Z£$€(])`, 'g'), '$1\n')
-    .replace(new RegExp(`(^|\\n)(${financeHeading})\\s*:\\s*(?=[A-Z£$€(])`, 'g'), '$1### $2\n')
-    .replace(new RegExp(`(^|\\n)(${financeHeading})(?=[A-Z£$€(])`, 'g'), '$1### $2\n');
+  const repairedSpacing = repairInlineListMarkers(
+    repairFusedHeadingParagraphs(repairFusedProseTokens(normalized))
+  );
+  const repairedHeadings = repairInlineListMarkers(
+    repairedSpacing
+      .replace(/(^|\n)(#{1,6})(?=[A-Za-z£$€(])/g, '$1$2 ')
+      .replace(/(Report)\s*(Generated:)/g, '$1\n\n$2')
+      .replace(/(Generated:[^\n]*?)\s*(Status:)/g, '$1\n\n$2')
+      .replace(/(Status:[^\n]*?)\s*(Executive Summary|Task Stack|Reconciliation Summary|Confidence Signals|Next Action|Next Move)/g, '$1\n\n$2')
+      .replace(/([a-z)])(\d+\.\s)/g, '$1\n\n$2')
+      .replace(new RegExp(`([.!?])\\s*(#{2,6}\\s+${STRUCTURED_MARKDOWN_HEADING_PATTERN})(?=[A-Z£$€(]|\\b)`, 'g'), '$1\n\n$2')
+      .replace(new RegExp(`(^|\\n)(#{1,6}\\s+${STRUCTURED_MARKDOWN_HEADING_PATTERN})\\s*:\\s*(?=[A-Z£$€(])`, 'g'), '$1$2\n')
+      .replace(new RegExp(`(#{1,6}\\s+${STRUCTURED_MARKDOWN_HEADING_PATTERN})(?=[A-Z£$€(])`, 'g'), '$1\n')
+      .replace(new RegExp(`(^|\\n)(${STRUCTURED_MARKDOWN_HEADING_PATTERN})\\s*:\\s*(?=[A-Z£$€(])`, 'g'), '$1### $2\n')
+      .replace(new RegExp(`(^|\\n)(${STRUCTURED_MARKDOWN_HEADING_PATTERN})(?=[A-Z£$€(])`, 'g'), '$1### $2\n')
+  );
   const lines = repairedHeadings.split('\n');
   const repaired: string[] = [];
   for (const line of lines) {

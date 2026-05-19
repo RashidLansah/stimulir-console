@@ -27,12 +27,11 @@ from datetime import date, datetime, timedelta
 from typing import Any, Optional
 from uuid import UUID
 
-from sqlalchemy import String, cast, desc, func, select
+from sqlalchemy import String, cast, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
-from app.core.database import engine, get_async_session
+from app.core.database import get_async_session
 from app.models.business_settings import BusinessSettings
 from app.models.integration import (
     ConnectionSource,
@@ -49,6 +48,7 @@ from app.models.open_banking import OpenBankingConnection
 from app.models.task import SourceStatus, Task, TaskStatus, TaskType
 from app.services.integration_crypto import decrypt_secret, has_configured_key
 from app.services.plaid_service import PlaidError, plaid_service
+from app.services.singleton_leader import run_with_pg_advisory_lock
 
 logger = logging.getLogger(__name__)
 
@@ -745,18 +745,13 @@ async def run_loop() -> None:
 
     poll_interval = max(60, int(getattr(settings, "PLAID_SYNC_POLL_INTERVAL_SECONDS", 900) or 900))
     lock_id = int(getattr(settings, "PLAID_SYNC_LEADER_LOCK_ID", 438725) or 438725)
+    retry_interval = max(
+        1.0,
+        float(getattr(settings, "RUNTIME_SINGLETON_LEADER_RETRY_SECONDS", 15.0) or 15.0),
+    )
     logger.info("Plaid sync scheduler starting (poll=%ss lock_id=%s)", poll_interval, lock_id)
 
-    async_session_factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    lock_session = async_session_factory()
-    try:
-        result = await lock_session.execute(select(func.pg_try_advisory_lock(lock_id)))
-        acquired = bool(result.scalar())
-        if not acquired:
-            logger.info("Plaid sync scheduler not elected leader; exiting")
-            return
-
-        logger.info("Plaid sync scheduler acquired leader lock")
+    async def _leader_loop() -> None:
         while True:
             try:
                 summary = await run_once()
@@ -768,6 +763,10 @@ async def run_loop() -> None:
             except Exception:
                 logger.exception("Plaid sync scheduler loop failed")
             await asyncio.sleep(poll_interval)
-    finally:
-        logger.info("Plaid sync scheduler releasing leader lock")
-        await lock_session.close()
+
+    await run_with_pg_advisory_lock(
+        name="Plaid sync scheduler",
+        lock_id=lock_id,
+        runner=_leader_loop,
+        retry_interval_seconds=retry_interval,
+    )

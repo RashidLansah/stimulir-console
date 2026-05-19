@@ -46,6 +46,37 @@ describe('transcript-parts', () => {
     ]);
   });
 
+  it('restores a status-only reasoning part from completed reasoning timing metadata', () => {
+    const parts = normalizeMessageContentParts(
+      makeMessage({
+        content: 'Completed response.',
+        thinkingDurationMs: 7000,
+        contentParts: [{ type: 'text', text: 'Completed response.', streaming: false }],
+      }),
+    );
+
+    expect(parts[0]).toEqual({ type: 'reasoning', text: '', streaming: false });
+    expect(parts[1]).toEqual({ type: 'text', text: 'Completed response.', streaming: false });
+  });
+
+  it('does not add a duplicate reasoning part when an analysis lane already exists', () => {
+    const parts = normalizeMessageContentParts(
+      makeMessage({
+        content: 'Visible answer.',
+        reasoning: 'Legacy reasoning payload.',
+        contentParts: [
+          { type: 'analysis', text: 'Planning lane payload.', streaming: false },
+          { type: 'text', text: 'Visible answer.', streaming: false },
+        ],
+      }),
+    );
+
+    expect(parts).toEqual([
+      { type: 'analysis', text: 'Planning lane payload.', streaming: false },
+      { type: 'text', text: 'Visible answer.', streaming: false },
+    ]);
+  });
+
   it('appends legacy tool calls as transcript parts when no interleaved tool parts exist', () => {
     const parts = normalizeMessageContentParts(
       makeMessage({

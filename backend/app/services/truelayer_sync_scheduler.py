@@ -5,9 +5,8 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import sessionmaker
 
 from app.api.v1.integrations import (
     _business_ledger_enabled,
@@ -21,7 +20,7 @@ from app.api.v1.integrations import (
     _sync_truelayer_connection_metadata,
 )
 from app.core.config import settings
-from app.core.database import engine, get_async_session
+from app.core.database import get_async_session
 from app.models.business_settings import BusinessSettings
 from app.models.integration import (
     ConnectionStatus,
@@ -35,6 +34,7 @@ from app.models.integration import (
     SyncTrigger,
 )
 from app.services.integration_crypto import has_configured_key
+from app.services.singleton_leader import run_with_pg_advisory_lock
 from app.services.truelayer import TrueLayerError, truelayer_service
 
 logger = logging.getLogger(__name__)
@@ -332,18 +332,13 @@ async def run_loop() -> None:
 
     poll_interval = max(60, int(getattr(settings, "TRUELAYER_SYNC_POLL_INTERVAL_SECONDS", 900) or 900))
     lock_id = int(getattr(settings, "TRUELAYER_SYNC_LEADER_LOCK_ID", 438723) or 438723)
+    retry_interval = max(
+        1.0,
+        float(getattr(settings, "RUNTIME_SINGLETON_LEADER_RETRY_SECONDS", 15.0) or 15.0),
+    )
     logger.info("TrueLayer sync scheduler starting (poll=%ss lock_id=%s)", poll_interval, lock_id)
 
-    async_session_factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    lock_session = async_session_factory()
-    try:
-        result = await lock_session.execute(select(func.pg_try_advisory_lock(lock_id)))
-        acquired = bool(result.scalar())
-        if not acquired:
-            logger.info("TrueLayer sync scheduler not elected leader; exiting")
-            return
-
-        logger.info("TrueLayer sync scheduler acquired leader lock")
+    async def _leader_loop() -> None:
         while True:
             try:
                 summary = await run_once()
@@ -355,6 +350,10 @@ async def run_loop() -> None:
             except Exception:
                 logger.exception("TrueLayer sync scheduler loop failed")
             await asyncio.sleep(poll_interval)
-    finally:
-        logger.info("TrueLayer sync scheduler releasing leader lock")
-        await lock_session.close()
+
+    await run_with_pg_advisory_lock(
+        name="TrueLayer sync scheduler",
+        lock_id=lock_id,
+        runner=_leader_loop,
+        retry_interval_seconds=retry_interval,
+    )

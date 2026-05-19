@@ -39,20 +39,21 @@ resource "aws_lb" "this" {
 }
 
 resource "aws_lb_target_group" "api" {
-  name        = "${var.name}-api"
-  port        = 8000
-  protocol    = "HTTP"
-  target_type = "ip"
-  vpc_id      = var.vpc_id
+  name                 = "${var.name}-api"
+  port                 = 8000
+  protocol             = "HTTP"
+  target_type          = "ip"
+  vpc_id               = var.vpc_id
+  deregistration_delay = var.api_target_group_deregistration_delay
 
   health_check {
     enabled             = true
-    path                = "/health"
-    matcher             = "200"
-    interval            = 30
-    timeout             = 5
-    healthy_threshold   = 2
-    unhealthy_threshold = 3
+    path                = var.api_health_check_path
+    matcher             = var.api_health_check_matcher
+    interval            = var.api_health_check_interval
+    timeout             = var.api_health_check_timeout
+    healthy_threshold   = var.api_health_check_healthy_threshold
+    unhealthy_threshold = var.api_health_check_unhealthy_threshold
   }
 
   tags = merge(var.tags, { Name = "${var.name}-api-tg" })

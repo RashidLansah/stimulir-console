@@ -142,9 +142,16 @@ def test_emit_artifact_events_keeps_real_artifact_lifecycle():
         )
     ]
 
-    assert [payload.get("type") for payload in payloads] == ["artifact_start", "artifact_complete"]
-    assert payloads[0]["artifact"] == {"id": "artifact-1", "title": "Summary", "type": "text/markdown"}
-    assert payloads[1]["artifact"]["content"] == "Body"
+    # Artifact emissions are now prefixed with a product-narrative `phase: creating_artifact`
+    # event so the chat reflects what's happening at the moment artifact data starts.
+    assert [payload.get("type") for payload in payloads] == [
+        "phase",
+        "artifact_start",
+        "artifact_complete",
+    ]
+    assert payloads[0] == {"type": "phase", "phase": "creating_artifact"}
+    assert payloads[1]["artifact"] == {"id": "artifact-1", "title": "Summary", "type": "text/markdown"}
+    assert payloads[2]["artifact"]["content"] == "Body"
 
 
 def test_emit_artifact_events_avoids_false_artifact_start_for_widgets():
@@ -162,8 +169,10 @@ def test_emit_artifact_events_avoids_false_artifact_start_for_widgets():
         )
     ]
 
-    assert [payload.get("type") for payload in payloads] == ["widget_block"]
-    assert payloads[0]["artifact"]["content"] == "<div>widget</div>"
+    # Widget artifacts also get the `creating_artifact` phase prefix.
+    assert [payload.get("type") for payload in payloads] == ["phase", "widget_block"]
+    assert payloads[0] == {"type": "phase", "phase": "creating_artifact"}
+    assert payloads[1]["artifact"]["content"] == "<div>widget</div>"
 
 
 def test_emit_capability_artifact_events_surfaces_tool_generated_workbook():
@@ -203,9 +212,16 @@ def test_emit_capability_artifact_events_surfaces_tool_generated_workbook():
         )
     ]
 
-    assert [payload.get("type") for payload in payloads] == ["artifact_start", "artifact_complete"]
-    assert payloads[0]["artifact"]["type"] == WORKBOOK_ARTIFACT_TYPE
-    assert payloads[1]["artifact"]["content"] == content
+    # Capability-emitted artifacts route through `_emit_artifact_events`, which
+    # now prefixes a `phase: creating_artifact` narrative event.
+    assert [payload.get("type") for payload in payloads] == [
+        "phase",
+        "artifact_start",
+        "artifact_complete",
+    ]
+    assert payloads[0] == {"type": "phase", "phase": "creating_artifact"}
+    assert payloads[1]["artifact"]["type"] == WORKBOOK_ARTIFACT_TYPE
+    assert payloads[2]["artifact"]["content"] == content
 
 
 def test_stream_chunker_suppresses_fenced_tool_intents_from_visible_content():
@@ -1319,6 +1335,116 @@ async def test_engineering_workspace_completes_from_bash_output_when_pi_ends_wit
 
 
 @pytest.mark.asyncio
+async def test_engineering_workspace_choreo_recovers_markdown_artifact_from_write_tool(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+    business_profile_id = uuid4()
+    user_id = uuid4()
+    get_session_calls = 0
+    markdown_body = "# Hybrie Integration Plan\n\n- Text, tools, vision, audio, embeddings, files, and video."
+    create_foreground_plan = AsyncMock(
+        return_value={
+            "planId": "66666666-6666-6666-6666-666666666666",
+            "summary": "Engineering code-runtime task for markdown artifact",
+            "sessionId": "chat-engineering-markdown-artifact",
+        }
+    )
+    persist_handoff = AsyncMock(return_value=None)
+
+    async def fake_get_session(_session_id: str):
+        nonlocal get_session_calls
+        get_session_calls += 1
+        if get_session_calls == 1:
+            raise _runtime_not_found()
+        return {"eventCount": 3}
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        yield {
+            "type": "tool_call_start",
+            "data": {
+                "tool_call_id": "write:artifact",
+                "tool_name": "write",
+                "arguments": {
+                    "path": "/workspace/bp123/hybrie-integration-plan.md",
+                    "content": markdown_body,
+                },
+            },
+        }
+        yield {
+            "type": "tool_call_result",
+            "data": {
+                "tool_call_id": "write:artifact",
+                "tool_name": "write",
+                "output": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Successfully wrote markdown to /workspace/bp123/hybrie-integration-plan.md",
+                        }
+                    ]
+                },
+            },
+        }
+        yield {
+            "type": "error",
+            "data": {
+                "message": "Pi completed the Agent OS turn without visible output. Direct HybrIE fallback is disabled.",
+                "code": "agent_os_pi_no_visible_output",
+            },
+        }
+        yield {"type": "turn.ended", "data": {"stopReason": "error"}}
+
+    monkeypatch.setattr(orchestrator, "_create_engineering_foreground_choreo_plan", create_foreground_plan)
+    monkeypatch.setattr(orchestrator, "_persist_engineering_foreground_handoff", persist_handoff)
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": "engineering:workspace"}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", fake_get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", AsyncMock(return_value={"accepted": True}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_resolve_workspace_repo_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.code_runtime_service.ensure_workspace_exists",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr("app.services.mcp_bootstrap.bootstrap_engineering_ops_mcp_files", AsyncMock(return_value=None))
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="engineering",
+        context={
+            "business_profile_id": str(business_profile_id),
+            "chat_mode": "workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+            "chat_session_id": "chat-engineering-markdown-artifact",
+        },
+        messages=[
+            {
+                "role": "user",
+                "content": "can we create an artifact too so I can export that, make it a markdown",
+            }
+        ],
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(user_id)},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    artifact_completes = [p for p in payloads if p.get("type") == "artifact_complete"]
+    final_text = _collect_final_text(payloads)
+    assert not any(p.get("type") == "error" for p in payloads)
+    assert artifact_completes
+    assert artifact_completes[-1]["artifact"]["type"] == "text/markdown"
+    assert artifact_completes[-1]["artifact"]["content"] == markdown_body
+    assert "Created a Markdown artifact for export" in final_text
+    assert "hybrie-integration-plan" in final_text
+    assert any(
+        call.kwargs.get("target") == "implement-with-pi"
+        and call.kwargs.get("status") == "success"
+        for call in persist_handoff.await_args_list
+    )
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
 async def test_engineering_workspace_choreo_recovers_provider_status_when_pi_has_no_visible_output(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
     business_profile_id = uuid4()
@@ -1431,7 +1557,7 @@ async def test_engineering_workspace_choreo_recovers_provider_status_when_pi_has
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("domain", ["finance", "growth"])
+@pytest.mark.parametrize("domain", ["finance", "growth", "legal"])
 async def test_stream_chat_turn_uses_coding_runtime_for_non_engineering_workspace_mode(monkeypatch, domain: str):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
     call_order: list[tuple] = []
@@ -1461,6 +1587,19 @@ async def test_stream_chat_turn_uses_coding_runtime_for_non_engineering_workspac
     monkeypatch.setattr(orchestrator.coding_runtime, "send_message", fake_send_message)
     monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
 
+    # Finance now rides the same Choreo foreground supervisor as engineering;
+    # stub the plan creator + handoff persistence so the test can focus on the
+    # runtime tag + Pi dispatch behavior. Growth never opens the supervisor
+    # branch, so the stubs are harmless for that parametrize.
+    async def create_foreground_plan(*args, **kwargs):
+        return {"planId": str(uuid4()), "summary": "Finance foreground supervisor", "sessionId": kwargs.get("session_id", "session")}
+
+    async def persist_handoff(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(orchestrator, "_create_engineering_foreground_choreo_plan", create_foreground_plan)
+    monkeypatch.setattr(orchestrator, "_persist_engineering_foreground_handoff", persist_handoff)
+
     payloads: list[dict] = []
     async for line in orchestrator.stream_chat_turn(
         domain=domain,
@@ -1477,10 +1616,14 @@ async def test_stream_chat_turn_uses_coding_runtime_for_non_engineering_workspac
     ):
         payloads.append(_parse_sse_line(line))
 
+    # Finance, growth, and legal share the engineering Pi/coding-runtime
+    # dispatch but flip the runtime chip to the active skill name (or
+    # "Skill" when no skill is active). Engineering keeps the green
+    # code-runtime tag.
     assert any(
         p.get("type") == "runtime_selected"
-        and p.get("runtime_lane") == "code-runtime"
-        and p.get("runtime_label") == "code-runtime"
+        and p.get("runtime_lane") == "skill"
+        and p.get("runtime_label") == "Skill"
         for p in payloads
     )
     create_session_mock = orchestrator.coding_runtime.create_session
@@ -1498,6 +1641,316 @@ async def test_stream_chat_turn_uses_coding_runtime_for_non_engineering_workspac
     assert call_order.index(("get_session", request.session_id)) < call_order.index(send_message_call)
     assert ("stream_events", request.session_id, 3) in call_order
     assert "Runtime completed the analysis." in _collect_final_text(payloads)
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["finance", "growth", "legal"])
+async def test_stream_chat_turn_falls_back_to_direct_llm_when_pi_emits_no_visible_output(monkeypatch, domain: str):
+    """When Pi completes the Agent OS turn without visible output for a
+    non-engineering workspace, the Choreo supervisor should recover via direct
+    HybrIE instead of surfacing the raw 'Workspace coding runtime unavailable'
+    error. Engineering stays strict (covered by other tests)."""
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    async def fake_get_session(_session_id: str):
+        return {"eventCount": 0}
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        # Pi runs, emits its bookkeeping status, then surfaces the no-visible-output error.
+        yield {"type": "status_update", "data": {"label": "code-runtime", "detail": "Running Pi"}}
+        yield {
+            "type": "error",
+            "data": {
+                "code": "agent_os_pi_no_visible_output",
+                "message": "Pi completed the Agent OS turn without visible output. Direct HybrIE fallback is disabled.",
+            },
+        }
+        yield {"type": "turn.ended", "data": {"stopReason": "error"}}
+
+    async def fake_iter_direct_llm_events(*, prompt: str, system_prompt: str | None):
+        yield {"type": "item.delta", "data": {"delta": "Falling-back direct LLM response."}}
+        yield {"type": "turn.ended", "data": {}}
+
+    async def create_foreground_plan(*args, **kwargs):
+        return {"planId": str(uuid4()), "summary": "Supervisor", "sessionId": kwargs.get("session_id", "session")}
+
+    async def persist_handoff(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": f"{domain}:workspace"}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", fake_get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", AsyncMock(return_value={"accepted": True}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_iter_direct_llm_events", fake_iter_direct_llm_events)
+    monkeypatch.setattr(orchestrator, "_create_engineering_foreground_choreo_plan", create_foreground_plan)
+    monkeypatch.setattr(orchestrator, "_persist_engineering_foreground_handoff", persist_handoff)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain=domain,
+        context={
+            "business_profile_id": str(uuid4()),
+            "chat_mode": "workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+        },
+        messages=[{"role": "user", "content": "Add a meeting invite."}],
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    # The supervisor announced the fallback.
+    assert any(
+        p.get("type") == "status_update"
+        and p.get("label") == "Choreo Supervisor"
+        and "Falling back to direct LLM" in str(p.get("detail") or "")
+        for p in payloads
+    )
+    # The user got the direct-LLM answer instead of a raw runtime error.
+    final_text = _collect_final_text(payloads)
+    assert "Falling-back direct LLM response." in final_text
+    assert not any(
+        p.get("type") == "error" and p.get("error_code") == "coding_runtime_unavailable"
+        for p in payloads
+    )
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["finance", "growth", "legal"])
+async def test_stream_chat_turn_retries_pi_with_choreo_retry_hint_on_missing_artifact(monkeypatch, domain: str):
+    """Verifier→worker feedback loop running inline through code-runtime:
+    Pi's first turn emits prose but no <antartifact>; the orchestrator
+    diagnoses 'missing_artifact', emits a supervisor retry status row,
+    sends a follow-up message to the same Pi session wrapping the hint
+    in a <choreo_retry_hint> block, and resumes streaming. The second
+    Pi turn emits the artifact and the chat completes cleanly."""
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    sent_messages: list = []
+    stream_call_count = {"n": 0}
+
+    async def fake_get_session(_session_id: str):
+        # Bump event count so the second stream_events offset advances.
+        return {"eventCount": stream_call_count["n"] * 10}
+
+    async def fake_send_message(_session_id: str, request):
+        sent_messages.append(request)
+        return {"accepted": True}
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        stream_call_count["n"] += 1
+        if stream_call_count["n"] == 1:
+            # First Pi turn: prose only, no <antartifact>.
+            yield {"type": "item.delta", "data": {"delta": "Here's the rough plan for the workbook."}}
+            yield {"type": "turn.ended", "data": {"stopReason": "end_turn"}}
+        else:
+            # Retry turn: emit a proper artifact.
+            yield {
+                "type": "item.delta",
+                "data": {
+                    "delta": (
+                        "<antartifact identifier='wb-1' type='application/json' title='Workbook'>"
+                        "{\"rows\": [], \"capabilities\": {\"editable\": true}}"
+                        "</antartifact>\n\n"
+                        "Built the workbook with the corrected schema."
+                    )
+                },
+            }
+            yield {"type": "turn.ended", "data": {"stopReason": "end_turn"}}
+
+    async def create_foreground_plan(*args, **kwargs):
+        return {"planId": str(uuid4()), "summary": "Supervisor", "sessionId": kwargs.get("session_id", "session")}
+
+    persisted_handoffs: list[dict] = []
+
+    async def persist_handoff(*args, **kwargs):
+        persisted_handoffs.append(kwargs)
+        return None
+
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": f"{domain}:workspace"}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", fake_get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", fake_send_message)
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_create_engineering_foreground_choreo_plan", create_foreground_plan)
+    monkeypatch.setattr(orchestrator, "_persist_engineering_foreground_handoff", persist_handoff)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain=domain,
+        context={
+            "business_profile_id": str(uuid4()),
+            "chat_mode": "workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+            "_active_skill": {
+                # Generic artifact skill — avoid the financial_modeling
+                # raw-artifact-blocked path that routes to a Choreo
+                # dispatch instead of inline <antartifact> emission.
+                # This test exercises the retry-hint loop, not the
+                # workbook dispatch.
+                "skill_id": f"{domain}_artifact_skill",
+                "skill_name": "Workbook",
+                "output_format": "artifact",
+            },
+        },
+        messages=[{"role": "user", "content": "Build the workbook."}],
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    # Pi was prompted twice (first + retry).
+    assert stream_call_count["n"] == 2
+    assert len(sent_messages) == 2
+
+    # Retry message carries the Choreo retry hint envelope.
+    retry_message = sent_messages[1]
+    retry_message_text = getattr(retry_message, "message", "") or ""
+    assert "<choreo_retry_hint>" in retry_message_text
+    assert "missing_artifact" in retry_message_text
+    assert "Authoritative feedback" in retry_message_text
+
+    # Supervisor announced the self-correction with the diagnosis label.
+    assert any(
+        p.get("type") == "status_update"
+        and p.get("label") == "Choreo Supervisor"
+        and "verifier diagnosis" in str(p.get("detail") or "").lower()
+        and "missing_artifact" in str(p.get("detail") or "")
+        for p in payloads
+    )
+
+    # Verifier handoff persisted against verify-work with the diagnosis.
+    verifier_failure_handoffs = [
+        h for h in persisted_handoffs
+        if h.get("target") == "verify-work" and h.get("status") == "error"
+    ]
+    assert verifier_failure_handoffs, "expected a FAILURE handoff for verify-work after diagnosis"
+    failure_h = verifier_failure_handoffs[0]
+    assert failure_h.get("verdict") == "verifier-failed"
+    assert isinstance(failure_h.get("evidence"), dict)
+    assert failure_h["evidence"].get("choreo_retry", {}).get("failure_mode") == "missing_artifact"
+
+    # Durable runtime_checkpoint emitted at the retry boundary so a
+    # mid-retry refresh can resume the loop. Structured payload, not
+    # just prose.
+    retry_checkpoints = [
+        p for p in payloads
+        if p.get("type") == "runtime_checkpoint"
+        and isinstance(p.get("checkpoint"), dict)
+        and p["checkpoint"].get("status") == "verifier_retry"
+    ]
+    assert retry_checkpoints, "expected a runtime_checkpoint(status=verifier_retry) at retry boundary"
+    rc = retry_checkpoints[0]["checkpoint"]
+    assert rc.get("failure_mode") == "missing_artifact"
+    assert rc.get("attempt") == 2
+    assert rc.get("plan_id")  # plan id surfaced from engineering_foreground_choreo
+
+    # Paired visible "Checkpointing retry attempt N" supervisor row,
+    # mirroring the supervisor-armed row from turn start.
+    assert any(
+        p.get("type") == "status_update"
+        and p.get("label") == "Choreo Supervisor"
+        and "Checkpointing retry attempt" in str(p.get("detail") or "")
+        and "missing_artifact" in str(p.get("detail") or "")
+        for p in payloads
+    )
+
+    # Final assistant content contains the retry's artifact.
+    final_text = _collect_final_text(payloads)
+    assert "<antartifact" in final_text or "Built the workbook" in final_text
+    assert not any(
+        p.get("type") == "error" and p.get("error_code") == "coding_runtime_unavailable"
+        for p in payloads
+    )
+    assert payloads[-1].get("type") == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["finance", "growth", "legal"])
+async def test_stream_chat_turn_does_not_retry_widget_skill_without_antartifact(monkeypatch, domain: str):
+    """Widget-based skills (Finance Task Status, Growth Overview, etc.)
+    finish through tool call results and ext-app cards rather than
+    <antartifact> markup. The verifier diagnosis MUST NOT flag those
+    turns as missing_artifact — otherwise we get a spurious Pi retry
+    that concatenates onto the (valid) first response and corrupts the
+    chat surface."""
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    sent_messages: list = []
+    stream_call_count = {"n": 0}
+
+    async def fake_get_session(_session_id: str):
+        return {"eventCount": 0}
+
+    async def fake_send_message(_session_id: str, request):
+        sent_messages.append(request)
+        return {"accepted": True}
+
+    async def fake_stream_events(_session_id: str, *, offset: int = 0):
+        stream_call_count["n"] += 1
+        # Widget skill turn: tool call result with a card, then prose
+        # summary, no <antartifact>.
+        yield {
+            "type": "tool_call_result",
+            "data": {
+                "tool_name": "run_finance_task_status",
+                "tool_call_id": "tc-1",
+                "result": {"success": True, "_extAppCards": [{"cardId": "card-1"}]},
+            },
+        }
+        yield {"type": "item.delta", "data": {"delta": "Your April close is at 2% complete. Want me to pull more detail?"}}
+        yield {"type": "turn.ended", "data": {"stopReason": "end_turn"}}
+
+    async def create_foreground_plan(*args, **kwargs):
+        return {"planId": str(uuid4()), "summary": "Supervisor", "sessionId": kwargs.get("session_id", "session")}
+
+    async def persist_handoff(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(orchestrator.coding_runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(orchestrator.coding_runtime, "create_session", AsyncMock(return_value={"sessionId": f"{domain}:workspace"}))
+    monkeypatch.setattr(orchestrator.coding_runtime, "get_session", fake_get_session)
+    monkeypatch.setattr(orchestrator.coding_runtime, "send_message", fake_send_message)
+    monkeypatch.setattr(orchestrator.coding_runtime, "stream_events", fake_stream_events)
+    monkeypatch.setattr(orchestrator, "_create_engineering_foreground_choreo_plan", create_foreground_plan)
+    monkeypatch.setattr(orchestrator, "_persist_engineering_foreground_handoff", persist_handoff)
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain=domain,
+        context={
+            "business_profile_id": str(uuid4()),
+            "chat_mode": "workspace",
+            "sandbox_workspace_path": "/workspace/bp123",
+            "_active_skill": {
+                "skill_id": "finance_task_status" if domain == "finance" else f"{domain}_overview",
+                "skill_name": "Status",
+                "output_format": "widget",
+            },
+        },
+        messages=[{"role": "user", "content": "Show me the current status."}],
+        system_prompt="workspace prompt",
+        db=AsyncMock(),
+        current_user={"id": str(uuid4())},
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    # Pi was prompted exactly once — no retry triggered.
+    assert stream_call_count["n"] == 1
+    assert len(sent_messages) == 1
+
+    # No "Retrying with verifier diagnosis" status row.
+    assert not any(
+        p.get("type") == "status_update"
+        and p.get("label") == "Choreo Supervisor"
+        and "verifier diagnosis" in str(p.get("detail") or "").lower()
+        for p in payloads
+    )
     assert payloads[-1].get("type") == "done"
 
 

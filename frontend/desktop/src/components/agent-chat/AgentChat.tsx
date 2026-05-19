@@ -718,7 +718,9 @@ export function AgentChat({
       {error && (
         <div className="max-w-3xl mx-auto px-4 mb-4">
           <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 rounded-lg text-sm">
-            {error}
+            {/* Defensive: if a callsite ever puts a non-string into setError,
+              render its JSON form rather than React's default `[object Object]`. */}
+            {typeof error === 'string' ? error : (() => { try { return JSON.stringify(error); } catch { return String(error); } })()}
           </div>
         </div>
       )}

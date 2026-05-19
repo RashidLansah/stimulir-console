@@ -39,7 +39,7 @@ enable_vpc_endpoints   = true
 ecs_log_retention_days = 14
 
 # Service scale
-api_desired_count               = 1
+api_desired_count               = 2
 code_runtime_desired_count      = 0
 choreo_desired_count            = 1
 agent_auth_desired_count        = 1

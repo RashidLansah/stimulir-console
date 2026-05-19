@@ -123,12 +123,26 @@ export const agentPingChatApi = {
     const res = await apiClient.post('/api/v1/agent-ping/channels/whatsapp/logout');
     return res.data as WhatsAppChannelStatus;
   },
-  listCommunicationSessions: async (businessProfileId: string, domain?: string) => {
+  listCommunicationSessions: async (
+    businessProfileId: string,
+    options?: { domain?: string; limit?: number; offset?: number }
+  ) => {
+    const params: Record<string, string | number> = {};
+    if (options?.domain) params.domain = options.domain;
+    if (typeof options?.limit === 'number') params.limit = options.limit;
+    if (typeof options?.offset === 'number') params.offset = options.offset;
     const res = await apiClient.get('/api/v1/agent-ping/sessions/communication-history', {
       headers: { 'X-Business-Profile-Id': businessProfileId },
-      params: domain ? { domain } : undefined,
+      params: Object.keys(params).length ? params : undefined,
     });
     return res.data as CommunicationSessionHistory;
+  },
+  deleteCommunicationSession: async (chatId: string, businessProfileId: string) => {
+    const res = await apiClient.delete(
+      `/api/v1/agent-ping/sessions/communication-history/${encodeURIComponent(chatId)}`,
+      { headers: { 'X-Business-Profile-Id': businessProfileId } },
+    );
+    return res.data as { success: boolean; id: string };
   },
 };
 
@@ -151,4 +165,7 @@ export interface CommunicationSessionSummary {
 export interface CommunicationSessionHistory {
   sessions: CommunicationSessionSummary[];
   count: number;
+  limit?: number;
+  offset?: number;
+  has_more?: boolean;
 }

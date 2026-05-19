@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from app.core.database import get_db
+from app.core.database import get_async_session, get_db
 from app.services.chat_run_service import (
     ACTIVE_STATUSES,
     TERMINAL_STATUSES,
@@ -182,26 +182,38 @@ async def get_run_events(
 async def stream_run_events(
     run_id: UUID,
     after_seq: int = Query(default=0, ge=0),
-    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    run = await get_chat_run_for_user(db, run_id=run_id, user_id=_current_user_uuid(current_user))
-    if run is None:
-        raise HTTPException(status_code=404, detail="Chat run not found")
+    user_id = _current_user_uuid(current_user)
+    async with get_async_session() as session:
+        run = await get_chat_run_for_user(session, run_id=run_id, user_id=user_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Chat run not found")
 
     async def event_stream():
         cursor = after_seq
         terminal = False
+        idle_polls = 0
         while not terminal:
-            rows = await list_chat_run_events(db, run_id=run_id, after_seq=cursor, limit=100)
-            for row in rows:
-                cursor = int(row.seq)
-                payload = _serialize_event(row)
-                terminal = row.event_type in TERMINAL_STATUSES
-                yield f"id: {row.seq}\ndata: {json.dumps(payload)}\n\n"
+            events: list[tuple[int, str, dict[str, Any]]] = []
+            async with get_async_session() as session:
+                rows = await list_chat_run_events(session, run_id=run_id, after_seq=cursor, limit=100)
+                for row in rows:
+                    events.append((int(row.seq), row.event_type, _serialize_event(row)))
+            for seq, event_type, payload in events:
+                cursor = seq
+                terminal = event_type in TERMINAL_STATUSES
+                yield f"id: {seq}\ndata: {json.dumps(payload)}\n\n"
             if terminal:
                 break
-            await asyncio.sleep(1.0)
+            if not events:
+                idle_polls += 1
+                if idle_polls >= 40:
+                    idle_polls = 0
+                    yield ": keep-alive\n\n"
+            else:
+                idle_polls = 0
+            await asyncio.sleep(0.25)
 
     return StreamingResponse(
         event_stream(),

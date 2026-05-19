@@ -9,10 +9,18 @@ from app.services import google_workspace
 
 
 def test_google_workspace_status_payload_surfaces_missing_scopes(monkeypatch):
+    # Stale env/secret scopes must not expand consent by default. Only the
+    # required core should drive reconnect readiness unless opt-in is enabled.
     monkeypatch.setattr(
         google_workspace.settings,
         "GOOGLE_OAUTH_SCOPES",
         "https://example.com/gmail.readonly https://example.com/calendar.events",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        google_workspace.settings,
+        "GOOGLE_OAUTH_ALLOW_EXTRA_SCOPES",
+        False,
         raising=False,
     )
 
@@ -36,7 +44,12 @@ def test_google_workspace_status_payload_surfaces_missing_scopes(monkeypatch):
     assert payload["connection_scope"] == "user"
     assert payload["connected_email"] == "hello@example.com"
     assert payload["scopes"] == ["https://example.com/gmail.readonly"]
-    assert payload["missing_scopes"] == ["https://example.com/calendar.events"]
+    assert payload["missing_scopes"] == [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.send",
+        "https://www.googleapis.com/auth/calendar.events",
+        "https://www.googleapis.com/auth/drive.file",
+    ]
     assert payload["docs_export_ready"] is False
     assert payload["docs_export_missing_scopes"] == []
 
@@ -79,22 +92,56 @@ def test_google_workspace_oauth_legacy_env_fallback_does_not_require_settings_at
     assert google_workspace.google_oauth_ready() is True
 
 
-def test_google_oauth_scopes_matches_capability_scopes_when_env_override_set(monkeypatch):
+def test_google_oauth_scopes_ignore_stale_env_scopes_by_default(monkeypatch):
+    # Production secrets can lag code defaults. Do not let a stale secret
+    # silently re-expand consent to old broad Docs/Sheets scopes.
     monkeypatch.setattr(
         google_workspace.settings,
         "GOOGLE_OAUTH_SCOPES",
         "https://example.com/gmail.readonly https://example.com/calendar.events",
         raising=False,
     )
+    monkeypatch.setattr(
+        google_workspace.settings,
+        "GOOGLE_OAUTH_ALLOW_EXTRA_SCOPES",
+        False,
+        raising=False,
+    )
 
-    assert google_workspace.google_capability_scopes() == [
+    expected = [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.send",
+        "https://www.googleapis.com/auth/calendar.events",
+        "https://www.googleapis.com/auth/drive.file",
+    ]
+    assert google_workspace.google_capability_scopes() == expected
+    assert google_workspace.google_oauth_scopes() == expected
+
+
+def test_google_oauth_scopes_can_opt_in_to_extra_env_scopes(monkeypatch):
+    monkeypatch.setattr(
+        google_workspace.settings,
+        "GOOGLE_OAUTH_SCOPES",
+        "https://example.com/gmail.readonly https://example.com/calendar.events",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        google_workspace.settings,
+        "GOOGLE_OAUTH_ALLOW_EXTRA_SCOPES",
+        True,
+        raising=False,
+    )
+
+    expected = [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.send",
+        "https://www.googleapis.com/auth/calendar.events",
+        "https://www.googleapis.com/auth/drive.file",
         "https://example.com/gmail.readonly",
         "https://example.com/calendar.events",
     ]
-    assert google_workspace.google_oauth_scopes() == [
-        "https://example.com/gmail.readonly",
-        "https://example.com/calendar.events",
-    ]
+    assert google_workspace.google_capability_scopes() == expected
+    assert google_workspace.google_oauth_scopes() == expected
 
 
 def test_google_workspace_status_payload_treats_broader_drive_scope_as_docs_export_ready():

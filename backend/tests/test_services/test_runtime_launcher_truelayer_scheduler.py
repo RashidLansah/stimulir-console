@@ -17,6 +17,13 @@ def _disable_unrelated_scheduler_tasks(
     pending_skill_execution_dispatcher=None,
     degraded_skill_rechecker_dispatcher=None,
 ) -> None:
+    async def _passthrough_singleton_runner(*, name, lock_id, runner, retry_interval_seconds=15.0):
+        await runner()
+
+    monkeypatch.setattr(
+        "app.services.runtime_launcher.run_with_pg_advisory_lock",
+        _passthrough_singleton_runner,
+    )
     monkeypatch.setattr("app.services.runtime_launcher.settings.TRUELAYER_SYNC_SCHEDULER_ENABLED", False, raising=False)
     monkeypatch.setattr("app.services.runtime_launcher.settings.PLAID_SYNC_SCHEDULER_ENABLED", False, raising=False)
     monkeypatch.setattr("app.services.runtime_launcher.settings.TRUELAYER_CONSENT_REMINDER_ENABLED", False, raising=False)
@@ -197,6 +204,101 @@ async def test_start_runtime_tasks_starts_truelayer_scheduler(monkeypatch):
     tasks = await start_runtime_tasks("scheduler")
     try:
         assert tasks.truelayer_sync_task is not None
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        await stop_runtime_tasks(tasks)
+
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_start_runtime_tasks_starts_experiment_scheduler(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class _FakeExperimentScheduler:
+        async def run_loop(self):
+            started.set()
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    _disable_unrelated_scheduler_tasks(monkeypatch)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.EXPERIMENT_SCHEDULER_ENABLED", True, raising=False)
+
+    fake_module = types.ModuleType("app.services.experiment_scheduler")
+    fake_module.ExperimentScheduler = _FakeExperimentScheduler
+    monkeypatch.setitem(sys.modules, "app.services.experiment_scheduler", fake_module)
+
+    tasks = await start_runtime_tasks("scheduler")
+    try:
+        assert tasks.experiment_scheduler_task is not None
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        await stop_runtime_tasks(tasks)
+
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_start_runtime_tasks_starts_notification_dispatcher(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _fake_notification_dispatcher():
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    _disable_unrelated_scheduler_tasks(monkeypatch)
+    monkeypatch.setattr("app.services.runtime_launcher.settings.NOTIFICATION_DISPATCHER_ENABLED", True, raising=False)
+
+    fake_module = types.ModuleType("app.services.notification_dispatcher")
+    fake_module.start_notification_dispatcher = _fake_notification_dispatcher
+    monkeypatch.setitem(sys.modules, "app.services.notification_dispatcher", fake_module)
+
+    tasks = await start_runtime_tasks("scheduler")
+    try:
+        assert tasks.notification_dispatcher_task is not None
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        await stop_runtime_tasks(tasks)
+
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_start_runtime_tasks_starts_skill_feedback_dispatcher(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _fake_skill_feedback_dispatcher():
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    _disable_unrelated_scheduler_tasks(monkeypatch)
+    monkeypatch.setattr(
+        "app.services.runtime_launcher.settings.SKILL_FEEDBACK_DISPATCHER_ENABLED",
+        True,
+        raising=False,
+    )
+
+    fake_module = types.ModuleType("app.services.skill_reflection_worker")
+    fake_module.start_skill_feedback_dispatcher = _fake_skill_feedback_dispatcher
+    monkeypatch.setitem(sys.modules, "app.services.skill_reflection_worker", fake_module)
+
+    tasks = await start_runtime_tasks("scheduler")
+    try:
+        assert tasks.skill_feedback_dispatcher_task is not None
         await asyncio.wait_for(started.wait(), timeout=1)
     finally:
         await stop_runtime_tasks(tasks)
