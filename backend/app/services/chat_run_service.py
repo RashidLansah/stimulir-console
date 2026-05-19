@@ -732,6 +732,9 @@ async def _claim_next_run(internal_session_key: str) -> UUID | None:
         reaped = await _reap_stale_chat_runs(db, internal_session_key=internal_session_key)
         if reaped:
             await db.commit()
+        # Phase 1: Fast-path running status check (Non-locking)
+        # We query first without locking to quickly exit if a run is already active
+        # in the database, avoiding database lock overhead on the hot path.
         running = await db.scalar(
             select(ChatRun.id)
             .where(
@@ -742,6 +745,13 @@ async def _claim_next_run(internal_session_key: str) -> UUID | None:
         )
         if running:
             return None
+
+        # Phase 2: Locked queued claim (SELECT FOR UPDATE SKIP LOCKED)
+        # Under concurrent multi-worker environments, a TOCTOU race can occur where
+        # two processes pass the running check before either commits. To prevent
+        # them from claiming the same queued run, we use with_for_update(skip_locked=True)
+        # to ensure that one worker locks and claims the top run, and the other worker
+        # safely skips it (returning None if no other queued items are available).
         result = await db.execute(
             select(ChatRun)
             .where(
