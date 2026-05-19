@@ -39,8 +39,8 @@ def _build_test_app(
 ) -> FastAPI:
     app = FastAPI()
     app.include_router(choreo_orchestrate_api.router, prefix="/choreo-orchestrate")
-    app.dependency_overrides[get_db] = db_override
-    app.dependency_overrides[deps.get_current_user] = user_override or _fake_user
+    app.dependency_overrides[choreo_orchestrate_api.get_db] = db_override
+    app.dependency_overrides[choreo_orchestrate_api.deps.get_current_user] = user_override or _fake_user
     return app
 
 
@@ -983,7 +983,7 @@ async def test_publish_plan_requires_authentication():
     async def db_override():
         return fake_db
 
-    app.dependency_overrides[get_db] = db_override
+    app.dependency_overrides[choreo_orchestrate_api.get_db] = db_override
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
