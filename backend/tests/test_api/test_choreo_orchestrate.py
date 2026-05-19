@@ -1017,6 +1017,22 @@ async def test_sse_endpoint_returns_404_for_cross_tenant(monkeypatch):
     fake_db = MagicMock()
     fake_db.execute = AsyncMock(return_value=fake_result)
 
+    class _BuildSession:
+        async def __aenter__(self):
+            return fake_db
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def fake_get_async_session():
+        return _BuildSession()
+
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "get_async_session",
+        fake_get_async_session,
+    )
+
     async def db_override():
         return fake_db
 
