@@ -750,6 +750,7 @@ async def _claim_next_run(internal_session_key: str) -> UUID | None:
             )
             .order_by(ChatRun.queue_position.asc(), ChatRun.created_at.asc())
             .limit(1)
+            .with_for_update(skip_locked=True)
         )
         run = result.scalar_one_or_none()
         if run is None:
