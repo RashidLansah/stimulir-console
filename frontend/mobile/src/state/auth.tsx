@@ -6,6 +6,7 @@ import { supabase } from '../lib/supabase';
 import { fetchMe, login, logout, signUpWithPassword, syncUser } from '../lib/api';
 import { usePushRegistration } from '../hooks/usePushRegistration';
 import { handleAuthCallbackUrl } from '../lib/auth/native-oauth';
+import type { SignupLegalConsentMetadata } from '../lib/legal';
 
 export type AuthUser = {
   id: string;
@@ -28,6 +29,7 @@ type AuthContextValue = {
     signupBusinessName: string;
     signupIndustry: string;
     signupJobRole: string;
+    signupLegalConsent: SignupLegalConsentMetadata;
   }) => Promise<void>;
   signOut: () => Promise<void>;
   refreshUser: () => Promise<void>;
@@ -129,6 +131,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     signupBusinessName: string;
     signupIndustry: string;
     signupJobRole: string;
+    signupLegalConsent: SignupLegalConsentMetadata;
   }) => {
     await signUpWithPassword(params);
     // A session may not be returned until email verification completes.

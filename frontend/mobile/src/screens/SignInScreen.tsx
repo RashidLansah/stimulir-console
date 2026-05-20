@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Image,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   SafeAreaView,
   ScrollView,
@@ -18,6 +19,13 @@ import { useAuth } from '../state/auth';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from '../lib/config';
 import { openMagicLinkInboxHint, sendMagicLink, signInWithGoogleNative } from '../lib/auth/native-oauth';
 import { authColors, radii } from '../lib/theme';
+import {
+  LEGAL_PRIVACY_URL,
+  LEGAL_TERMS_URL,
+  createSignupLegalConsentMetadata,
+} from '../lib/legal';
+
+const SIGNUP_CONSENT_ERROR = 'Please accept the Terms of Service and acknowledge the Privacy Policy to create an account.';
 
 export function SignInScreen() {
   const { signIn, signUp } = useAuth();
@@ -32,6 +40,7 @@ export function SignInScreen() {
   const [signupBusinessName, setSignupBusinessName] = useState('');
   const [signupIndustry, setSignupIndustry] = useState('');
   const [signupJobRole, setSignupJobRole] = useState('');
+  const [acceptedLegal, setAcceptedLegal] = useState(false);
   const [signupSuccess, setSignupSuccess] = useState<string | null>(null);
 
   const canSubmit = useMemo(() => {
@@ -40,8 +49,8 @@ export function SignInScreen() {
     if (mode === 'magic') return true;
     if (!password) return false;
     if (!isSignUp) return true;
-    return Boolean(signupBusinessName.trim()) && Boolean(signupIndustry.trim()) && Boolean(signupJobRole.trim());
-  }, [email, isSignUp, mode, password, signupBusinessName, signupIndustry, signupJobRole]);
+    return Boolean(signupBusinessName.trim()) && Boolean(signupIndustry.trim()) && Boolean(signupJobRole.trim()) && acceptedLegal;
+  }, [acceptedLegal, email, isSignUp, mode, password, signupBusinessName, signupIndustry, signupJobRole]);
   const missingConfig = !SUPABASE_URL || !SUPABASE_ANON_KEY;
 
   return (
@@ -85,6 +94,10 @@ export function SignInScreen() {
                 setMagicSent(false);
                 setSignupSuccess(null);
                 try {
+                  if (isSignUp && !acceptedLegal) {
+                    setError(SIGNUP_CONSENT_ERROR);
+                    return;
+                  }
                   await signInWithGoogleNative();
                 } catch (err: any) {
                   const msg = String(err?.message || 'Google sign-in failed');
@@ -185,6 +198,28 @@ export function SignInScreen() {
                       value={signupJobRole}
                       onChangeText={setSignupJobRole}
                     />
+
+                    <TouchableOpacity
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: acceptedLegal }}
+                      style={styles.consentRow}
+                      onPress={() => setAcceptedLegal((value) => !value)}
+                    >
+                      <View style={[styles.checkbox, acceptedLegal && styles.checkboxChecked]}>
+                        {acceptedLegal ? <Text style={styles.checkboxMark}>✓</Text> : null}
+                      </View>
+                      <Text style={styles.consentText}>
+                        I agree to the{' '}
+                        <Text style={styles.legalLink} onPress={() => Linking.openURL(LEGAL_TERMS_URL)}>
+                          Terms of Service
+                        </Text>{' '}
+                        and acknowledge the{' '}
+                        <Text style={styles.legalLink} onPress={() => Linking.openURL(LEGAL_PRIVACY_URL)}>
+                          Privacy Policy
+                        </Text>
+                        .
+                      </Text>
+                    </TouchableOpacity>
                   </>
                 ) : null}
               </>
@@ -192,8 +227,8 @@ export function SignInScreen() {
 
             <TouchableOpacity
               accessibilityRole="button"
-              style={[styles.button, loading && styles.buttonDisabled]}
-              disabled={missingConfig || loading}
+              style={[styles.button, (loading || !canSubmit) && styles.buttonDisabled]}
+              disabled={missingConfig || loading || !canSubmit}
               onPress={async () => {
                 setLoading(true);
                 setError(null);
@@ -218,6 +253,10 @@ export function SignInScreen() {
                       return;
                     }
                     if (isSignUp) {
+                      if (!acceptedLegal) {
+                        setError(SIGNUP_CONSENT_ERROR);
+                        return;
+                      }
                       if (!signupBusinessName.trim() || !signupIndustry.trim() || !signupJobRole.trim()) {
                         setError('Please fill in all fields');
                         return;
@@ -228,6 +267,7 @@ export function SignInScreen() {
                         signupBusinessName,
                         signupIndustry,
                         signupJobRole,
+                        signupLegalConsent: createSignupLegalConsentMetadata(),
                       });
                       setSignupSuccess('We sent a verification link. After you verify, come back and sign in.');
                     } else {
@@ -282,6 +322,7 @@ export function SignInScreen() {
                   setSignupSuccess(null);
                   setMode('password');
                   setPassword('');
+                  setAcceptedLegal(false);
                 }}
               >
                 <Text style={styles.secondaryLinkText}>
@@ -358,6 +399,34 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
     backgroundColor: authColors.inputBg,
   },
+  consentRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    marginTop: 14,
+    padding: 12,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: authColors.border,
+    backgroundColor: authColors.inputBg,
+  },
+  checkbox: {
+    width: 18,
+    height: 18,
+    borderRadius: 5,
+    borderWidth: 1,
+    borderColor: authColors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 1,
+  },
+  checkboxChecked: {
+    backgroundColor: authColors.primary,
+    borderColor: authColors.primary,
+  },
+  checkboxMark: { color: authColors.primaryText, fontWeight: '900', fontSize: 12, lineHeight: 14 },
+  consentText: { flex: 1, color: authColors.muted, fontWeight: '600', fontSize: 12, lineHeight: 18 },
+  legalLink: { color: authColors.text, fontWeight: '800', textDecorationLine: 'underline' },
   button: {
     marginTop: 16,
     backgroundColor: authColors.primary,

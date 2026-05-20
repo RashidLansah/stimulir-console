@@ -1,5 +1,6 @@
 import { API_URL } from './config';
 import { supabase } from './supabase';
+import type { SignupLegalConsentMetadata } from './legal';
 import { readSelectedBusinessProfileId } from './profile-storage';
 import type {
   AuditMode,
@@ -494,6 +495,7 @@ export async function signUpWithPassword(params: {
   signupBusinessName: string;
   signupIndustry: string;
   signupJobRole: string;
+  signupLegalConsent: SignupLegalConsentMetadata;
 }) {
   const redirectTo = 'stimulir://auth/callback';
   const { error } = await supabase.auth.signUp({
@@ -505,6 +507,7 @@ export async function signUpWithPassword(params: {
         signup_business_name: params.signupBusinessName.trim(),
         signup_industry: params.signupIndustry.trim(),
         signup_job_role: params.signupJobRole.trim(),
+        ...params.signupLegalConsent,
       },
     },
   });
