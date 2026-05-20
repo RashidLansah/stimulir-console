@@ -23,9 +23,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from app.api import deps
 from app.api.v1 import choreo_orchestrate as choreo_orchestrate_api
-from app.core.database import get_db
 
 
 _FIXED_USER_ID = "11111111-1111-1111-1111-111111111111"
@@ -39,8 +37,8 @@ def _build_test_app(
 ) -> FastAPI:
     app = FastAPI()
     app.include_router(choreo_orchestrate_api.router, prefix="/choreo-orchestrate")
-    app.dependency_overrides[get_db] = db_override
-    app.dependency_overrides[deps.get_current_user] = user_override or _fake_user
+    app.dependency_overrides[choreo_orchestrate_api.get_db] = db_override
+    app.dependency_overrides[choreo_orchestrate_api.deps.get_current_user] = user_override or _fake_user
     return app
 
 
@@ -1019,6 +1017,22 @@ async def test_sse_endpoint_returns_404_for_cross_tenant(monkeypatch):
     fake_db = MagicMock()
     fake_db.execute = AsyncMock(return_value=fake_result)
 
+    class _BuildSession:
+        async def __aenter__(self):
+            return fake_db
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def fake_get_async_session():
+        return _BuildSession()
+
+    monkeypatch.setattr(
+        choreo_orchestrate_api,
+        "get_async_session",
+        fake_get_async_session,
+    )
+
     async def db_override():
         return fake_db
 
@@ -1046,7 +1060,7 @@ async def test_publish_plan_requires_authentication():
     async def db_override():
         return fake_db
 
-    app.dependency_overrides[get_db] = db_override
+    app.dependency_overrides[choreo_orchestrate_api.get_db] = db_override
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
