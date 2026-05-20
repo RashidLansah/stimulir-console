@@ -1,0 +1,67 @@
+// Engineering compute platform — P0 ext-app card components.
+//
+// Card types registered here (consumed by `ExtAppCardHost`):
+//   api_keys_table     -> AccessKeysTable
+//   api_key_created    -> AccessKeyRevealOnce
+//   byok_grid          -> BYOKGrid
+//   usage_chart        -> UsageChart
+//   usage_table        -> UsageTable
+//
+// See: docs/ENGINEERING_COMPUTE_PLATFORM_PLAN.md §6 (card registry).
+
+export { AccessKeysTable } from './AccessKeysTable';
+export type {
+  AccessKeysTableProps,
+  AccessKeyRow,
+  AccessKeyEnv,
+  AccessKeyStatus,
+} from './AccessKeysTable';
+
+export { AccessKeyRevealOnce } from './AccessKeyRevealOnce';
+export type { AccessKeyRevealOnceProps } from './AccessKeyRevealOnce';
+
+export { BYOKGrid } from './BYOKGrid';
+export type {
+  BYOKGridProps,
+  BYOKProviderTile,
+  BYOKProviderKey,
+  BYOKProviderStatus,
+} from './BYOKGrid';
+
+export { UsageChart } from './UsageChart';
+export type {
+  UsageChartProps,
+  UsageChartPoint,
+  UsageChartKind,
+  UsageWindow,
+  UsageGroupBy,
+} from './UsageChart';
+
+export { UsageTable } from './UsageTable';
+export type {
+  UsageTableProps,
+  UsageRow,
+  UsageMode,
+  UsageStatus,
+} from './UsageTable';
+
+import type { AccessKeysTableProps } from './AccessKeysTable';
+import type { AccessKeyRevealOnceProps } from './AccessKeyRevealOnce';
+import type { BYOKGridProps } from './BYOKGrid';
+import type { UsageChartProps } from './UsageChart';
+import type { UsageTableProps } from './UsageTable';
+
+/**
+ * Discriminated union for engineering-compute ext-app cards. Producers (MCP
+ * tools, backend handlers) construct these and the host dispatches by `type`.
+ *
+ * Each variant's `props` matches the props of the rendering component.
+ */
+export type EngineeringComputeCard =
+  | { type: 'api_keys_table'; props: AccessKeysTableProps }
+  | { type: 'api_key_created'; props: AccessKeyRevealOnceProps }
+  | { type: 'byok_grid'; props: BYOKGridProps }
+  | { type: 'usage_chart'; props: UsageChartProps }
+  | { type: 'usage_table'; props: UsageTableProps };
+
+export type EngineeringComputeCardType = EngineeringComputeCard['type'];

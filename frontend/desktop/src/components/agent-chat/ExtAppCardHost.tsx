@@ -6,17 +6,22 @@ import {
   CheckCircle2,
   CheckSquare,
   Cpu,
+  Eye,
   ExternalLink,
   FileEdit,
   FileText,
+  KeyRound,
+  Layers,
   Link2,
   ChevronDown,
   ChevronRight,
+  LineChart as LineChartIcon,
   Loader2,
   Radar,
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Table2,
   Workflow,
   X,
 } from 'lucide-react';
@@ -48,6 +53,18 @@ import {
   type OAuthEventPayload,
 } from '@/lib/integrations/oauth-events';
 import { CAPABILITY_REFRESH_EVENT } from '@/lib/business-context';
+import {
+  AccessKeysTable,
+  AccessKeyRevealOnce,
+  BYOKGrid,
+  UsageChart,
+  UsageTable,
+  type AccessKeysTableProps,
+  type AccessKeyRevealOnceProps,
+  type BYOKGridProps,
+  type UsageChartProps,
+  type UsageTableProps,
+} from '@/components/ext-apps/engineering-compute';
 
 function runtimeCardKey(card: RuntimeExtAppCard): string {
   return `${card.invocationId}:${card.cardId}`;
@@ -97,6 +114,11 @@ function cardIcon(card: RuntimeExtAppCard) {
   if (card.type === 'growth_experiment_summary') return Sparkles;
   if (card.type === 'growth_analysis_report') return Workflow;
   if (card.type === 'growth_signal_grid') return FileText;
+  if (card.type === 'api_keys_table') return KeyRound;
+  if (card.type === 'api_key_created') return Eye;
+  if (card.type === 'byok_grid') return Layers;
+  if (card.type === 'usage_chart') return LineChartIcon;
+  if (card.type === 'usage_table') return Table2;
   return CheckCircle2;
 }
 
@@ -1488,6 +1510,21 @@ function EmbeddedCardBody({
       {card.type === 'growth_experiment_summary' ? <GrowthExperimentSummaryBody card={card} /> : null}
       {card.type === 'growth_segment_compare' ? <GrowthSegmentCompareBody card={card} /> : null}
       {card.type === 'growth_analysis_report' ? <GrowthAnalysisReportBody card={card} /> : null}
+      {card.type === 'api_keys_table' ? (
+        <AccessKeysTable {...(card.payload as unknown as AccessKeysTableProps)} />
+      ) : null}
+      {card.type === 'api_key_created' ? (
+        <AccessKeyRevealOnce {...(card.payload as unknown as AccessKeyRevealOnceProps)} />
+      ) : null}
+      {card.type === 'byok_grid' ? (
+        <BYOKGrid {...(card.payload as unknown as BYOKGridProps)} />
+      ) : null}
+      {card.type === 'usage_chart' ? (
+        <UsageChart {...(card.payload as unknown as UsageChartProps)} />
+      ) : null}
+      {card.type === 'usage_table' ? (
+        <UsageTable {...(card.payload as unknown as UsageTableProps)} />
+      ) : null}
       {card.type === 'first_task_launcher' ? <FirstTaskLauncherBody card={card} onSendPrompt={onSendPrompt} /> : null}
       {sections.map((section) => (
         <CollapsibleSection key={section.id} section={section}>
