@@ -187,3 +187,10 @@ from app.models.license import (
     LicenseStatus,
     LicenseTier,
 )
+
+# Engineering compute platform (api_keys, byok_credentials, usage_events)
+from app.models.engineering_compute import (
+    ApiKey,
+    ByokCredential,
+    UsageEvent,
+)
