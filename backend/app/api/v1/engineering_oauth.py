@@ -295,21 +295,15 @@ async def _finalize_invocation_from_oauth_callback(
 async def start_oauth(
     business_profile_id: UUID,
     provider: Provider,
-    request: Request,
-    x_business_profile_id: str | None = Header(default=None, alias="X-Business-Profile-Id"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     if not has_configured_key():
         raise HTTPException(status_code=400, detail="INTEGRATION_ENCRYPTION_KEY is not configured")
-    resolved_business_profile_id = await _resolve_required_business_profile_id(
-        request=request,
-        x_business_profile_id=x_business_profile_id,
-        business_profile_id=business_profile_id,
-        db=db,
-        current_user=current_user,
-        context=f"engineering oauth start for {provider}",
-    )
+    # business_profile_id is explicit in the URL path — it is the authoritative source.
+    # Do not read X-Business-Profile-Id here; the Axios interceptor may inject a different
+    # globally-active profile and cause a false 409 conflict.
+    resolved_business_profile_id = business_profile_id
 
     created_by = _current_user_uuid(current_user)
     await _get_or_create_config(
