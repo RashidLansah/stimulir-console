@@ -34,6 +34,8 @@ from app.api.v1 import notifications as notifications_api
 from app.api.v1 import notion_tools as notion_tools_api
 from app.api.v1 import tasks as tasks_api
 from app.api.v1 import tool_mail as tool_mail_api
+from app.api.v1 import usage_events as usage_events_api
+from app.api.v1 import workspace_api_keys as workspace_api_keys_api
 from app.api.business_scope import BusinessScope
 from app.core.auth import AuthService
 from app.core.config import settings
@@ -2389,6 +2391,48 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
             required=("to_email", "subject"),
         ),
         output_schema=_object_schema({"success": {"type": "boolean"}, "provider": {"type": "string"}}),
+    ),
+    # ── Engineering compute platform (P0) ────────────────────────────────
+    "stimulir_console.list_api_keys": CapabilityDefinition(
+        key="stimulir_console.list_api_keys",
+        kind="query",
+        title="List workspace API keys",
+        description="List Stimulir-issued API keys for the active workspace. Emits an api_keys_table card for inline rendering in chat.",
+        domains=("engineering_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "includeRevoked": {"type": "boolean"},
+            }
+        ),
+        output_schema=_object_schema({"apiKeys": {"type": "array"}}),
+    ),
+    "stimulir_console.usage_summary": CapabilityDefinition(
+        key="stimulir_console.usage_summary",
+        kind="query",
+        title="Workspace usage summary",
+        description="Aggregated usage telemetry (token + cost) for the active workspace over a window. Emits a usage_chart card.",
+        domains=("engineering_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "window": {"type": "string", "enum": ["7d", "30d", "month"]},
+                "groupBy": {"type": "string", "enum": ["provider", "model", "day"]},
+            }
+        ),
+        output_schema=_object_schema(
+            {
+                "points": {"type": "array"},
+                "totals": {"type": "object"},
+                "meta": {"type": "object"},
+            }
+        ),
     ),
 }
 
@@ -12005,6 +12049,127 @@ async def _handle_send_via_email(
     }
 
 
+# ---------------------------------------------------------------------------
+# Engineering compute platform (P0) handlers — emit cards directly so the
+# LLM-in-code-runtime can pull workspace API keys and usage telemetry inline.
+# Read-only, no confirmation.
+# ---------------------------------------------------------------------------
+
+
+async def _handle_stimulir_console_list_api_keys(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.list_api_keys")
+    include_revoked = bool(args.get("includeRevoked") or args.get("include_revoked"))
+    response = await workspace_api_keys_api.list_api_keys(
+        request=None,  # type: ignore[arg-type]
+        include_revoked=include_revoked,
+        x_business_profile_id=str(tenant_scope.business_profile_id),
+        db=db,
+        current_user=current_user,
+    )
+    payload = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
+    api_keys = payload.get("api_keys") or []
+    # Shape rows for the AccessKeysTable renderer: see
+    # frontend/desktop/src/components/ext-apps/engineering-compute/AccessKeysTable.tsx
+    # ``card.payload`` is the prop bag the renderer reads.
+    card_rows = [
+        {
+            "id": row.get("id"),
+            "name": row.get("name"),
+            "env": row.get("env"),
+            "prefix": row.get("prefix"),
+            "created_by": "",
+            "last_used_at": row.get("last_used_at"),
+            "status": row.get("status"),
+        }
+        for row in api_keys
+    ]
+    card_payload = {
+        "rows": card_rows,
+        "include_revoked": include_revoked,
+        "business_profile_id": str(tenant_scope.business_profile_id),
+    }
+    return {
+        "success": True,
+        "data": {"api_keys": api_keys, "include_revoked": include_revoked},
+        "cards": [
+            {
+                "type": "api_keys_table",
+                # Renderer reads ``payload``; we also expose ``props`` as an
+                # alias to match the task spec wording.
+                "payload": card_payload,
+                "props": card_payload,
+            }
+        ],
+    }
+
+
+async def _handle_stimulir_console_usage_summary(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.usage_summary")
+    window = str(args.get("window") or "7d").strip().lower()
+    if window not in {"7d", "30d", "month"}:
+        raise CapabilityExecutionError("window must be one of 7d, 30d, month", status_code=422)
+    group_by = str(args.get("groupBy") or args.get("group_by") or "day").strip().lower()
+    if group_by not in {"provider", "model", "day"}:
+        raise CapabilityExecutionError("groupBy must be one of provider, model, day", status_code=422)
+    response = await usage_events_api.usage_summary(
+        request=None,  # type: ignore[arg-type]
+        window=window,  # type: ignore[arg-type]
+        group_by=group_by,  # type: ignore[arg-type]
+        x_business_profile_id=str(tenant_scope.business_profile_id),
+        db=db,
+        current_user=current_user,
+    )
+    summary = response.model_dump(mode="json", by_alias=True) if hasattr(response, "model_dump") else _json_safe(dict(response))
+    points = summary.get("points") or []
+    # Shape rows for UsageChart renderer: ``data`` field with {ts, tokens_in,
+    # tokens_out, cost_gbp}. See
+    # frontend/desktop/src/components/ext-apps/engineering-compute/UsageChart.tsx
+    chart_data = [
+        {
+            "ts": point.get("ts") or point.get("label"),
+            "tokens_in": int(point.get("input_tokens") or 0),
+            "tokens_out": int(point.get("output_tokens") or 0),
+            "cost_gbp": float(point.get("cost_gbp") or 0),
+        }
+        for point in points
+    ]
+    card_payload = {
+        "data": chart_data,
+        "window": window,
+        "group_by": group_by,
+        "points": points,
+        "totals": summary.get("totals") or {},
+        "meta": summary.get("meta") or {},
+        "business_profile_id": str(tenant_scope.business_profile_id),
+    }
+    return {
+        "success": True,
+        "data": summary,
+        "cards": [
+            {
+                "type": "usage_chart",
+                "payload": card_payload,
+                "props": card_payload,
+            }
+        ],
+    }
+
+
+
 CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "list_tasks": _handle_list_tasks,
     "get_task": _handle_get_task,
@@ -12116,6 +12281,8 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "update_schedule": _handle_update_schedule,
     "delete_schedule": _handle_delete_schedule,
     "send_via_email": _handle_send_via_email,
+    "stimulir_console.list_api_keys": _handle_stimulir_console_list_api_keys,
+    "stimulir_console.usage_summary": _handle_stimulir_console_usage_summary,
 }
 
 

@@ -39,9 +39,12 @@ from app.api.v1 import (
     sessions,
     tasks,
     tutor,
+    usage_events,
     users,
     webhooks,
     worker,
+    workspace_api_keys,
+    workspace_byok,
     internal_media,
     ledger,
     tool_accounting,
@@ -103,6 +106,10 @@ api_router.include_router(tutor.router, prefix="/tutor", tags=["tutor"])
 api_router.include_router(voice_sessions.router, tags=["voice-sessions"])
 api_router.include_router(devices.router, prefix="/devices", tags=["devices"])
 api_router.include_router(licenses.router, tags=["licenses"])
+# Engineering compute platform — P0 (api keys + BYOK creds + usage telemetry).
+api_router.include_router(workspace_api_keys.router)
+api_router.include_router(workspace_byok.router)
+api_router.include_router(usage_events.router)
 api_router.include_router(
     choreo_orchestrate_api.router,
     prefix="/choreo-orchestrate",
