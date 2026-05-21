@@ -2,7 +2,7 @@
   "id": "hybrie_compute_admin",
   "name": "HybrIE Compute Admin",
   "domain": "engineering_ops",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "trigger_patterns": [
     "hybrie api key",
     "hybrie api keys",
@@ -57,7 +57,21 @@
     "what's my inference spend",
     "what's my inference spend this month",
     "inference spend this month",
-    "hybrie inference spend"
+    "hybrie inference spend",
+    "show deployment modes",
+    "show me deployment modes",
+    "compare deployment modes",
+    "compare byok byoc mi",
+    "compare byok and byoc",
+    "compare mi and byoc",
+    "what deployment modes are available",
+    "what hybrie deployment modes are available",
+    "show hybrie plans",
+    "show hybrie pricing",
+    "hybrie deployment options",
+    "bring your own cloud",
+    "byoc waitlist",
+    "byoc"
   ],
   "trigger_regexes": [
     "(?i)\\b(issue|create|mint|generate|add)\\b.{0,40}\\bapi key\\b",
@@ -69,11 +83,16 @@
     "(?i)\\b(list|show|view)\\b.{0,30}\\bbyok\\b",
     "(?i)\\b(disable|deactivate|turn off)\\b.{0,30}\\bbyok\\b",
     "(?i)\\b(this month'?s?|current|monthly)\\b.{0,15}\\bhybrie\\b.{0,15}\\b(usage|spend|cost|inference)\\b",
-    "(?i)\\binference (spend|usage|cost)\\b"
+    "(?i)\\binference (spend|usage|cost)\\b",
+    "(?i)\\b(show|compare|view|list)\\b.{0,20}\\bdeployment\\s+modes?\\b",
+    "(?i)\\bcompare\\b.{0,40}\\b(byok|mi|byoc)\\b.{0,40}\\b(byok|mi|byoc)\\b",
+    "(?i)\\b(hybrie|stimulir)\\b.{0,20}\\b(plans?|pricing|tiers?)\\b",
+    "(?i)\\b(bring\\s+your\\s+own\\s+cloud|byoc)\\b"
   ],
   "trigger_hints": {
     "providers": ["openai", "anthropic", "google_gemini", "gemini", "mistral", "aws_bedrock", "azure_openai", "together_ai", "nebius"],
-    "envs": ["prod", "production", "staging", "dev", "development"]
+    "envs": ["prod", "production", "staging", "dev", "development"],
+    "deployment_modes": ["byok", "mi", "byoc"]
   },
   "output_format": "tool_intents",
   "render_contract": {
@@ -88,7 +107,8 @@
     "stimulir_console.add_byok_credential",
     "stimulir_console.list_byok_credentials",
     "stimulir_console.disable_byok_credential",
-    "stimulir_console.usage_summary"
+    "stimulir_console.usage_summary",
+    "stimulir_console.show_deployment_modes"
   ],
   "requires_data": ["business_profile"],
   "context_vars": {},

@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { AlertCircle, BarChart3, Cpu, Gauge, Loader2, ReceiptText, Workflow } from 'lucide-react';
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { DeploymentModesOverview } from '@/components/ext-apps/engineering-compute';
 import { cn } from '@/lib/utils';
 import type {
   HybrieInferenceMode,
@@ -252,29 +253,25 @@ export function HybrieUsagePanel({ snapshot, loading, error, className }: Hybrie
 
   if (loading) {
     return (
-      <div
-        className={cn(
-          'flex h-48 items-center justify-center rounded-xl border border-border bg-card',
-          className,
-        )}
-      >
-        <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+      <div className={cn('space-y-4', className)}>
+        <DeploymentModesOverview />
+        <div className="flex h-48 items-center justify-center rounded-xl border border-border bg-card">
+          <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+        </div>
       </div>
     );
   }
 
   if (error) {
     return (
-      <div
-        className={cn(
-          'flex items-start gap-3 rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive',
-          className,
-        )}
-      >
-        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-        <div>
-          <div className="font-medium">Failed to load HybrIE usage snapshot</div>
-          <div className="mt-1 text-xs text-destructive/80">{error}</div>
+      <div className={cn('space-y-4', className)}>
+        <DeploymentModesOverview />
+        <div className="flex items-start gap-3 rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div>
+            <div className="font-medium">Failed to load HybrIE usage snapshot</div>
+            <div className="mt-1 text-xs text-destructive/80">{error}</div>
+          </div>
         </div>
       </div>
     );
@@ -282,13 +279,11 @@ export function HybrieUsagePanel({ snapshot, loading, error, className }: Hybrie
 
   if (!snapshot || !mtd) {
     return (
-      <div
-        className={cn(
-          'rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground',
-          className,
-        )}
-      >
-        No HybrIE inference usage available for this business profile yet.
+      <div className={cn('space-y-4', className)}>
+        <DeploymentModesOverview />
+        <div className="rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground">
+          No HybrIE inference usage available for this business profile yet.
+        </div>
       </div>
     );
   }
@@ -301,6 +296,8 @@ export function HybrieUsagePanel({ snapshot, loading, error, className }: Hybrie
 
   return (
     <div className={cn('space-y-4', className)}>
+      <DeploymentModesOverview />
+
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
           <h3 className="text-sm font-semibold text-foreground">HybrIE inference usage</h3>

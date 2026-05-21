@@ -4,6 +4,7 @@
 - User wants to issue, list, or revoke a Stimulir / HybrIE API key for their workspace
 - User wants to store, list, or disable a BYOK (bring-your-own-key) vendor credential — OpenAI, Anthropic, Google Gemini, Mistral, and the P1 vendors (AWS Bedrock, Azure OpenAI, Together AI, Nebius)
 - User wants to view this month's inference usage / spend through HybrIE
+- User wants to compare HybrIE deployment modes (BYOK, MI, BYOC) or asks about pricing / plan tiers
 - The request is about HybrIE compute administration, not coding, deployment, or third-party SaaS integrations
 
 ## Trigger phrases
@@ -18,12 +19,16 @@
 - "Disable my Mistral BYOK credential"
 - "Show this month's HybrIE usage"
 - "What's my inference spend this month?"
+- "Show deployment modes"
+- "Compare BYOK BYOC MI"
+- "What deployment modes are available"
+- "Show HybrIE plans"
 
 ## What this skill owns
 
 This skill keeps HybrIE compute admin requests on the **LLM-driven capability path**,
 emitting ext-app cards that render inline in chat (`api_keys_table`, `api_key_created`,
-`byok_grid`, `usage_chart`).
+`byok_grid`, `usage_chart`, `deployment_modes_overview`).
 
 The five mutating capabilities require confirmation; the framework emits a
 `pending_confirmation` card on the first call and only mutates on confirmation.
@@ -51,6 +56,11 @@ The five mutating capabilities require confirmation; the framework emits a
 - `stimulir_console.usage_summary`
   - Emits a `usage_chart` card.
   - Args: `{window: '7d'|'30d'|'month', groupBy: 'provider'|'model'|'day'}`
+- `stimulir_console.show_deployment_modes`
+  - Emits a `deployment_modes_overview` card comparing BYOK, MI, and BYOC
+    (BYOC is rendered as "coming soon" — interest is captured via mailto, not
+    a backend endpoint).
+  - Args: `{}`
 
 ## Argument extraction rules
 
@@ -114,6 +124,12 @@ This skill uses **tool_intents**.
 {"tool_intents": [{"tool": "stimulir_console.usage_summary", "args": {"window": "month", "groupBy": "provider"}}]}
 ```
 
+### Show deployment modes
+
+```json
+{"tool_intents": [{"tool": "stimulir_console.show_deployment_modes", "args": {}}]}
+```
+
 ## Response structure
 
 1. One short sentence describing the next action (e.g. "Minting a production key now — confirm on the card.")
@@ -134,3 +150,6 @@ This skill uses **tool_intents**.
   revoke as a follow-up turn with the resolved id
 - For usage questions, default to `window: "month"` and `groupBy: "provider"`
   unless the user names a different window/dimension
+- BYOC is "coming soon" in the deployment-modes card. Do not promise BYOC
+  provisioning. The interest capture goes through the mailto link
+  (`hello@stimulir.com?subject=BYOC waitlist`), not a backend endpoint

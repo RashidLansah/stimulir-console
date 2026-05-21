@@ -12,9 +12,19 @@ SDK. The "your keys your control" promise from pricing doc §3 is preserved
 at the *billing* flow: cost is paid customer-to-vendor on the BYOK cred,
 not through Stimulir.
 
-P0.7 ships OpenAI proxying only. Anthropic / Gemini / Mistral land in P0.8
-and currently return 501 with the BYOK lookup still validated so operators
-can confirm their credential exists end-to-end.
+P0.7 shipped OpenAI proxying. P0.8 (this module) adds Anthropic,
+Google Gemini, and Mistral. All four routes share:
+
+- A dispatch table ``PROVIDER_HANDLERS`` selecting the right
+  per-provider handler from the model prefix.
+- A per-provider rate card in ``MODEL_RATES`` keyed by provider slug,
+  then model slug, normalised by ``_strip_date_suffix``.
+- A shared ``_persist_usage_event`` writing the ``usage_events`` row
+  with ``mode='byok'`` and firing ``hybrie_meter.track_hybrie_batch``.
+
+The OpenAI response shape is the lingua franca on the customer-facing
+side. Anthropic + Gemini are translated bidirectionally; Mistral is
+already OpenAI-compatible and passes through.
 """
 
 from __future__ import annotations
@@ -26,7 +36,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 from uuid import UUID, uuid4
 
 import httpx
@@ -37,7 +47,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.models.engineering_compute import ApiKey, ByokCredential, UsageEvent
-from app.services import api_key_factory, hybrie_meter
+from app.services import api_key_factory, hybrie_meter, quota_guard
 from app.services.autumn import AutumnError
 from app.services.integration_crypto import decrypt_secret
 
@@ -51,47 +61,86 @@ router = APIRouter(prefix="/inference/v1", tags=["inference-proxy"])
 # ---------------------------------------------------------------------------
 
 
-# BYOK provider allowlist — subset that has a configured proxy implementation
-# or a deliberate "coming soon" 501.
+# BYOK provider allowlist — implemented by ``PROVIDER_HANDLERS`` below.
 SUPPORTED_PROVIDERS: frozenset[str] = frozenset(
     {"openai", "anthropic", "google_gemini", "mistral"}
 )
 
-# Only providers in this set have an actual proxy implementation. The others
-# return 501 but still validate the BYOK credential so operators can confirm
-# their key registered.
-IMPLEMENTED_PROVIDERS: frozenset[str] = frozenset({"openai"})
+# Retained for backwards compatibility with operator tooling; every supported
+# provider now has a real proxy implementation in P0.8.
+IMPLEMENTED_PROVIDERS: frozenset[str] = frozenset(SUPPORTED_PROVIDERS)
 
 OPENAI_BASE_URL = "https://api.openai.com/v1/chat/completions"
+ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_VERSION_HEADER = "2023-06-01"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+MISTRAL_BASE_URL = "https://api.mistral.ai/v1/chat/completions"
+
+# Anthropic requires max_tokens; the spec defaults to 4096 if absent.
+ANTHROPIC_DEFAULT_MAX_TOKENS = 4096
 
 # USD-per-1M tokens, kept inline because the rate card is small + the
 # pricing doc commits to a quarterly refresh anyway. When the vendor_rates
 # JSON skill bundle ships server-side this should source from there.
-MODEL_RATES: dict[str, dict[str, float]] = {
-    # openai chat models
-    "gpt-4o": {"input_per_1m_usd": 2.50, "output_per_1m_usd": 10.00},
-    "gpt-4o-mini": {"input_per_1m_usd": 0.15, "output_per_1m_usd": 0.60},
-    "gpt-4o-realtime": {"input_per_1m_usd": 5.00, "output_per_1m_usd": 20.00},
-    "o1": {"input_per_1m_usd": 15.00, "output_per_1m_usd": 60.00},
-    "o1-mini": {"input_per_1m_usd": 3.00, "output_per_1m_usd": 12.00},
-    "o3-mini": {"input_per_1m_usd": 3.00, "output_per_1m_usd": 12.00},
+MODEL_RATES: dict[str, dict[str, dict[str, float]]] = {
+    "openai": {
+        "gpt-4o": {"input_per_1m_usd": 2.50, "output_per_1m_usd": 10.00},
+        "gpt-4o-mini": {"input_per_1m_usd": 0.15, "output_per_1m_usd": 0.60},
+        "gpt-4o-realtime": {"input_per_1m_usd": 5.00, "output_per_1m_usd": 20.00},
+        "o1": {"input_per_1m_usd": 15.00, "output_per_1m_usd": 60.00},
+        "o1-mini": {"input_per_1m_usd": 3.00, "output_per_1m_usd": 12.00},
+        "o3-mini": {"input_per_1m_usd": 3.00, "output_per_1m_usd": 12.00},
+    },
+    "anthropic": {
+        "claude-haiku-4.5": {"input_per_1m_usd": 0.80, "output_per_1m_usd": 4.00},
+        "claude-sonnet-4.5": {"input_per_1m_usd": 3.00, "output_per_1m_usd": 15.00},
+        "claude-sonnet-4.6": {"input_per_1m_usd": 3.00, "output_per_1m_usd": 15.00},
+        "claude-opus-4": {"input_per_1m_usd": 15.00, "output_per_1m_usd": 75.00},
+    },
+    "google_gemini": {
+        "gemini-2.5-flash": {"input_per_1m_usd": 0.075, "output_per_1m_usd": 0.30},
+        "gemini-2.5-flash-lite": {"input_per_1m_usd": 0.05, "output_per_1m_usd": 0.20},
+        "gemini-3.1-flash-live": {"input_per_1m_usd": 0.50, "output_per_1m_usd": 2.00},
+        "gemini-2.5-pro": {"input_per_1m_usd": 1.25, "output_per_1m_usd": 5.00},
+    },
+    "mistral": {
+        "mistral-small-3.2": {"input_per_1m_usd": 0.20, "output_per_1m_usd": 0.60},
+        "mistral-medium-3.1": {"input_per_1m_usd": 0.40, "output_per_1m_usd": 2.00},
+        "mistral-large-2.5": {"input_per_1m_usd": 2.00, "output_per_1m_usd": 6.00},
+        "codestral-2.5": {"input_per_1m_usd": 0.30, "output_per_1m_usd": 0.90},
+        "pixtral-large-2.5": {"input_per_1m_usd": 2.00, "output_per_1m_usd": 6.00},
+    },
 }
 
-# 2x gpt-4o-mini — pessimistic fallback for unknown models to overstate
-# rather than understate. Operators see "fallback rate applied" in the log.
-FALLBACK_RATE: dict[str, float] = {
-    "input_per_1m_usd": 0.30,
-    "output_per_1m_usd": 1.20,
+# Default model used to compute the 2x pessimistic fallback rate for unknown
+# models on each provider. Mirrors the spec.
+_DEFAULT_MODEL_FOR_PROVIDER: dict[str, str] = {
+    "openai": "gpt-4o-mini",
+    "anthropic": "claude-haiku-4.5",
+    "google_gemini": "gemini-2.5-flash",
+    "mistral": "mistral-small-3.2",
 }
+
+# Last-resort safety floor when provider has no rate card at all.
+_FALLBACK_RATE_FLOOR: tuple[float, float] = (5.0, 20.0)
 
 USD_TO_GBP: float = 0.79
 
-# Trailing -YYYY-MM-DD strip pattern so dated model variants like
-# ``gpt-4o-2024-08-06`` fall back to ``gpt-4o`` in the rate card.
-_DATE_SUFFIX_RE = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+# Strip both ``-YYYY-MM-DD`` (OpenAI/Mistral style) and ``-YYYYMMDD``
+# (Anthropic style) trailing date suffixes before rate-card lookup.
+_DATE_SUFFIX_RE = re.compile(r"-\d{4}-?\d{2}-?\d{2}$")
+
+# Backwards-compat shim — the OpenAI fallback rate exposed pre-refactor.
+# Retained so callers that imported ``FALLBACK_RATE`` (and any out-of-tree
+# helper script) keep working; new code should call ``_model_rate``.
+FALLBACK_RATE: dict[str, float] = {
+    "input_per_1m_usd": MODEL_RATES["openai"]["gpt-4o-mini"]["input_per_1m_usd"] * 2,
+    "output_per_1m_usd": MODEL_RATES["openai"]["gpt-4o-mini"]["output_per_1m_usd"] * 2,
+}
 
 # Default upstream timeout. Streams set their own (longer) timeout below.
 _UPSTREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+_STREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0)
 
 
 # ---------------------------------------------------------------------------
@@ -117,35 +166,69 @@ def _derive_provider(model: str) -> Optional[str]:
         return "anthropic"
     if m.startswith("gemini-"):
         return "google_gemini"
-    if m.startswith("mistral-") or m.startswith("codestral-"):
+    if m.startswith("mistral-") or m.startswith("codestral-") or m.startswith("pixtral-"):
         return "mistral"
     return None
 
 
-def _resolve_rate(model: str) -> tuple[dict[str, float], bool]:
-    """Return (rate, is_fallback) for ``model``.
+def _strip_date_suffix(model: str) -> str:
+    """Return the model slug with any trailing date suffix stripped."""
+    return _DATE_SUFFIX_RE.sub("", model)
 
-    Exact match → strip trailing -YYYY-MM-DD → fallback. The second return
-    tells the caller whether to log a warning.
+
+def _default_model_for_provider(provider: str) -> Optional[str]:
+    return _DEFAULT_MODEL_FOR_PROVIDER.get(provider)
+
+
+def _model_rate(provider: str, model: str) -> tuple[float, float]:
+    """Return ``(input_per_1m_usd, output_per_1m_usd)`` for the model.
+
+    Lookup order: exact → date-stripped → 2x provider default → safety floor.
+    Logs a warning when falling through to the 2x-default branch so
+    operators see "fallback rate applied" in dashboards.
     """
-    if model in MODEL_RATES:
-        return MODEL_RATES[model], False
-    stripped = _DATE_SUFFIX_RE.sub("", model)
-    if stripped != model and stripped in MODEL_RATES:
-        return MODEL_RATES[stripped], False
-    return FALLBACK_RATE, True
-
-
-def _compute_cost_gbp(model: str, prompt_tokens: int, completion_tokens: int) -> Decimal:
-    rate, is_fallback = _resolve_rate(model)
-    if is_fallback:
-        logger.warning(
-            "inference_proxy: applied fallback rate for unknown model model=%s",
-            model,
+    table = MODEL_RATES.get(provider, {})
+    if model in table:
+        return (
+            float(table[model]["input_per_1m_usd"]),
+            float(table[model]["output_per_1m_usd"]),
         )
+    stripped = _strip_date_suffix(model)
+    if stripped != model and stripped in table:
+        return (
+            float(table[stripped]["input_per_1m_usd"]),
+            float(table[stripped]["output_per_1m_usd"]),
+        )
+    default_slug = _default_model_for_provider(provider)
+    fallback = table.get(default_slug) if default_slug else None
+    if fallback:
+        logger.warning(
+            "inference_proxy: unknown model %s for %s; using 2x %s fallback",
+            model,
+            provider,
+            default_slug,
+        )
+        return (
+            float(fallback["input_per_1m_usd"]) * 2,
+            float(fallback["output_per_1m_usd"]) * 2,
+        )
+    logger.warning(
+        "inference_proxy: provider %s has no rate card; applying safety floor",
+        provider,
+    )
+    return _FALLBACK_RATE_FLOOR
+
+
+def _compute_cost_gbp(
+    provider: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> Decimal:
+    rate_in_usd, rate_out_usd = _model_rate(provider, model)
     cost_usd = (
-        (max(prompt_tokens, 0) / 1_000_000.0) * float(rate["input_per_1m_usd"])
-        + (max(completion_tokens, 0) / 1_000_000.0) * float(rate["output_per_1m_usd"])
+        (max(prompt_tokens, 0) / 1_000_000.0) * rate_in_usd
+        + (max(completion_tokens, 0) / 1_000_000.0) * rate_out_usd
     )
     cost_gbp = cost_usd * USD_TO_GBP
     # Decimal via str to dodge float repr noise — Numeric(12,6).
@@ -242,6 +325,48 @@ def _build_openai_headers(decrypted_key: str, request: Request) -> dict[str, str
         if value:
             headers[name.title()] = value
     return headers
+
+
+def _build_anthropic_headers(decrypted_key: str) -> dict[str, str]:
+    """Build the outbound Anthropic headers. NEVER logs the secret."""
+    return {
+        "x-api-key": decrypted_key,
+        "anthropic-version": ANTHROPIC_VERSION_HEADER,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+
+def _build_mistral_headers(decrypted_key: str) -> dict[str, str]:
+    """Mistral is OpenAI-compatible — same bearer header shape."""
+    return {
+        "Authorization": f"Bearer {decrypted_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+
+def _build_gemini_headers() -> dict[str, str]:
+    """Gemini's AI Studio endpoint takes auth via ?key=... — no header auth."""
+    return {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+
+def _gemini_url(model: str, *, decrypted_key: str, stream: bool) -> str:
+    """Construct the Gemini upstream URL. CALLERS MUST NEVER LOG THIS VALUE.
+    Use ``_gemini_log_url`` to derive a safe-for-logging variant.
+    """
+    op = "streamGenerateContent" if stream else "generateContent"
+    suffix = f":{op}?alt=sse&key={decrypted_key}" if stream else f":{op}?key={decrypted_key}"
+    return f"{GEMINI_BASE_URL}/{model}{suffix}"
+
+
+def _gemini_log_url(model: str, *, stream: bool) -> str:
+    """Return the safe-for-logging form of the Gemini URL (no query string)."""
+    op = "streamGenerateContent" if stream else "generateContent"
+    return f"{GEMINI_BASE_URL}/{model}:{op}"
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +484,23 @@ def _parse_sse_data_line(line: str) -> Optional[dict[str, Any]]:
         return None
 
 
+def _new_chatcmpl_id() -> str:
+    """Generate an OpenAI-shape chat completion id."""
+    return f"chatcmpl-{uuid4().hex}"
+
+
+def _now_unix() -> int:
+    return int(time.time())
+
+
+# ---------------------------------------------------------------------------
+# Provider handler dispatch
+# ---------------------------------------------------------------------------
+
+
+ProviderHandler = Callable[..., Awaitable[Any]]
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -415,6 +557,28 @@ async def chat_completions(
             "invalid_request_error",
         )
 
+    # ---- 2b. Quota guard (License monthly_request_quota + free-tier) ----
+    # Mode is "byok" for this proxy — all routed traffic uses the
+    # customer's vendor credential. Default enforcement mode is
+    # ``headers_only`` (compute + log only), flip
+    # HYBRIE_QUOTA_ENFORCEMENT_MODE=enforce in production once License
+    # minting is wired into the subscription webhook so we don't
+    # accidentally 429 paying customers.
+    try:
+        quota_result = await quota_guard.check_quota(
+            db,
+            business_profile_id=api_key_row.business_profile_id,
+            mode="byok",
+        )
+        quota_guard.raise_if_blocked(quota_result)
+    except HTTPException as exc:
+        # Surface the 429 with the headers preserved.
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": exc.detail.get("error") if isinstance(exc.detail, dict) else {"message": str(exc.detail)}},
+            headers=exc.headers or {},
+        )
+
     # ---- 3. BYOK lookup --------------------------------------------------
     cred = await _find_active_byok(
         db,
@@ -429,10 +593,11 @@ async def chat_completions(
         )
 
     # ---- 4. Implemented provider gate ------------------------------------
-    if provider not in IMPLEMENTED_PROVIDERS:
+    handler = PROVIDER_HANDLERS.get(provider)
+    if handler is None:
         return _openai_error(
             501,
-            f"provider {provider} proxy not yet implemented in P0.7; coming in P0.8",
+            f"provider {provider} proxy not yet implemented",
             "server_error",
         )
 
@@ -446,10 +611,73 @@ async def chat_completions(
         )
         return _openai_error(500, "Server failed to decrypt BYOK credential.", "server_error")
 
-    headers = _build_openai_headers(secret, request)
+    return await handler(
+        db=db,
+        body=body,
+        decrypted_secret=secret,
+        api_key_row=api_key_row,
+        provider=provider,
+        model=model,
+        request=request,
+    )
 
-    stream_requested = bool(body.get("stream"))
-    if stream_requested:
+
+# ===========================================================================
+# OpenAI handler
+# ===========================================================================
+
+
+async def _post_openai_chat(
+    body: dict[str, Any],
+    headers: dict[str, str],
+) -> httpx.Response:
+    """Non-streaming POST helper. Lifted to a module-level function so
+    tests can monkeypatch it cleanly (mirrors the test pattern used in
+    test_engineering_compute_platform.py).
+    """
+    async with httpx.AsyncClient(timeout=_UPSTREAM_TIMEOUT) as client:
+        return await client.post(OPENAI_BASE_URL, json=body, headers=headers)
+
+
+async def _stream_openai_chat(
+    body: dict[str, Any],
+    headers: dict[str, str],
+) -> AsyncIterator[tuple[bytes, Optional[dict[str, Any]]]]:
+    """Open the upstream stream and yield (raw_chunk_bytes, parsed_event_or_None).
+
+    Lifted to module level so tests can monkeypatch it without standing up
+    an actual httpx mock transport.
+
+    Lifetime invariant: the httpx client + response must remain open until
+    the consumer of this generator finishes iterating. ``async with`` here
+    holds them for the lifetime of the yields.
+    """
+    async with httpx.AsyncClient(timeout=_STREAM_TIMEOUT) as client:
+        async with client.stream("POST", OPENAI_BASE_URL, json=body, headers=headers) as upstream:
+            async for line in upstream.aiter_lines():
+                if not line:
+                    # SSE blank line separator — re-emit so the customer's
+                    # client sees the framing.
+                    yield (b"\n", None)
+                    continue
+                # Pass the line plus the SSE delimiter through verbatim.
+                payload_bytes = (line + "\n\n").encode("utf-8")
+                event = _parse_sse_data_line(line) if line.startswith("data:") else None
+                yield (payload_bytes, event)
+
+
+async def _handle_openai(
+    *,
+    db: AsyncSession,
+    body: dict[str, Any],
+    decrypted_secret: str,
+    api_key_row: ApiKey,
+    provider: str,
+    model: str,
+    request: Request,
+) -> Any:
+    headers = _build_openai_headers(decrypted_secret, request)
+    if bool(body.get("stream")):
         _ensure_stream_options_include_usage(body)
         return await _proxy_openai_streaming(
             db=db,
@@ -467,23 +695,6 @@ async def chat_completions(
         provider=provider,
         model=model,
     )
-
-
-# ---------------------------------------------------------------------------
-# Non-streaming path
-# ---------------------------------------------------------------------------
-
-
-async def _post_openai_chat(
-    body: dict[str, Any],
-    headers: dict[str, str],
-) -> httpx.Response:
-    """Non-streaming POST helper. Lifted to a module-level function so
-    tests can monkeypatch it cleanly (mirrors the test pattern used in
-    test_engineering_compute_platform.py).
-    """
-    async with httpx.AsyncClient(timeout=_UPSTREAM_TIMEOUT) as client:
-        return await client.post(OPENAI_BASE_URL, json=body, headers=headers)
 
 
 async def _proxy_openai_non_streaming(
@@ -541,7 +752,7 @@ async def _proxy_openai_non_streaming(
     request_id = response_id or str(uuid4())
     status = "success" if upstream.status_code < 400 else "error"
     cost_gbp = (
-        _compute_cost_gbp(model, prompt_tokens, completion_tokens)
+        _compute_cost_gbp(provider, model, prompt_tokens, completion_tokens)
         if status == "success"
         else Decimal("0")
     )
@@ -564,47 +775,12 @@ async def _proxy_openai_non_streaming(
     await _bump_last_used(db, api_key_row.id)
     await db.commit()
 
-    # Forward upstream body + status verbatim. If JSON parsing failed earlier
-    # we still surface the upstream payload as best we can.
     if upstream_json is not None:
         return JSONResponse(status_code=upstream.status_code, content=upstream_json)
     return JSONResponse(
         status_code=upstream.status_code,
         content={"error": {"message": "Upstream returned non-JSON body.", "type": "upstream_error"}},
     )
-
-
-# ---------------------------------------------------------------------------
-# Streaming path
-# ---------------------------------------------------------------------------
-
-
-async def _stream_openai_chat(
-    body: dict[str, Any],
-    headers: dict[str, str],
-) -> AsyncIterator[tuple[bytes, Optional[dict[str, Any]]]]:
-    """Open the upstream stream and yield (raw_chunk_bytes, parsed_event_or_None).
-
-    Lifted to module level so tests can monkeypatch it without standing up
-    an actual httpx mock transport.
-
-    Lifetime invariant: the httpx client + response must remain open until
-    the consumer of this generator finishes iterating. ``async with`` here
-    holds them for the lifetime of the yields.
-    """
-    timeout = httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        async with client.stream("POST", OPENAI_BASE_URL, json=body, headers=headers) as upstream:
-            async for line in upstream.aiter_lines():
-                if not line:
-                    # SSE blank line separator — re-emit so the customer's
-                    # client sees the framing.
-                    yield (b"\n", None)
-                    continue
-                # Pass the line plus the SSE delimiter through verbatim.
-                payload_bytes = (line + "\n\n").encode("utf-8")
-                event = _parse_sse_data_line(line) if line.startswith("data:") else None
-                yield (payload_bytes, event)
 
 
 async def _proxy_openai_streaming(
@@ -632,14 +808,10 @@ async def _proxy_openai_streaming(
                 yield chunk_bytes
                 if event is None:
                     continue
-                # OpenAI streams put the id on every chunk; capture once.
                 if not state["response_id"]:
                     chunk_id = event.get("id")
                     if chunk_id:
                         state["response_id"] = str(chunk_id)
-                # The final chunk (with stream_options.include_usage=True)
-                # carries a populated `usage` block; intermediate chunks
-                # send `usage=null`.
                 usage = event.get("usage")
                 if isinstance(usage, dict):
                     state["prompt_tokens"] = int(usage.get("prompt_tokens") or state["prompt_tokens"])
@@ -655,7 +827,7 @@ async def _proxy_openai_streaming(
         finally:
             latency_ms = int((time.monotonic() - start) * 1000)
             cost_gbp = (
-                _compute_cost_gbp(model, state["prompt_tokens"], state["completion_tokens"])
+                _compute_cost_gbp(provider, model, state["prompt_tokens"], state["completion_tokens"])
                 if state["status"] == "success"
                 else Decimal("0")
             )
@@ -688,6 +860,1081 @@ async def _proxy_openai_streaming(
     return StreamingResponse(_generator(), media_type="text/event-stream")
 
 
+# ===========================================================================
+# Anthropic handler
+# ===========================================================================
+
+
+_ANTHROPIC_STOP_REASON_MAP: dict[str, str] = {
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "max_tokens": "length",
+    "tool_use": "tool_calls",
+}
+
+
+def _openai_to_anthropic_body(body: dict[str, Any]) -> dict[str, Any]:
+    """Translate an OpenAI chat-completions body into an Anthropic request body.
+
+    Extracts ``system`` role messages into the top-level ``system`` field.
+    Defaults ``max_tokens`` to 4096 (Anthropic requires it).
+    Translates OpenAI ``tools`` to Anthropic ``tools`` (best-effort, non-stream).
+    """
+    messages_in = body.get("messages") or []
+    system_chunks: list[str] = []
+    out_messages: list[dict[str, Any]] = []
+    for msg in messages_in:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "")
+        content = msg.get("content")
+        if role == "system":
+            if isinstance(content, str):
+                system_chunks.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        system_chunks.append(part["text"])
+            continue
+        # user/assistant/tool messages forward as-is (with the same content shape).
+        if role in ("user", "assistant", "tool"):
+            out_messages.append({"role": role, "content": content})
+
+    out: dict[str, Any] = {
+        "model": body.get("model"),
+        "messages": out_messages,
+        "max_tokens": int(body.get("max_tokens") or ANTHROPIC_DEFAULT_MAX_TOKENS),
+    }
+    if system_chunks:
+        out["system"] = "\n\n".join(system_chunks)
+
+    for key in ("temperature", "top_p", "top_k", "stop_sequences"):
+        if key in body and body[key] is not None:
+            out[key] = body[key]
+    # OpenAI's ``stop`` maps to Anthropic's ``stop_sequences``.
+    if "stop" in body and body["stop"] is not None and "stop_sequences" not in out:
+        stop = body["stop"]
+        out["stop_sequences"] = [stop] if isinstance(stop, str) else list(stop)
+
+    if bool(body.get("stream")):
+        out["stream"] = True
+
+    tools = body.get("tools")
+    if isinstance(tools, list) and tools:
+        translated: list[dict[str, Any]] = []
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+                fn = tool["function"]
+                translated.append(
+                    {
+                        "name": fn.get("name"),
+                        "description": fn.get("description") or "",
+                        "input_schema": fn.get("parameters") or {"type": "object"},
+                    }
+                )
+        if translated:
+            out["tools"] = translated
+
+    return out
+
+
+def _anthropic_to_openai_response(
+    upstream: dict[str, Any],
+    *,
+    fallback_model: str,
+) -> dict[str, Any]:
+    """Translate an Anthropic ``/v1/messages`` non-streaming response into
+    an OpenAI chat-completions response.
+    """
+    msg_id = str(upstream.get("id") or uuid4().hex)
+    model_out = str(upstream.get("model") or fallback_model)
+    content_parts = upstream.get("content") or []
+    text_pieces: list[str] = []
+    if isinstance(content_parts, list):
+        for part in content_parts:
+            if isinstance(part, dict) and part.get("type") == "text":
+                txt = part.get("text")
+                if isinstance(txt, str):
+                    text_pieces.append(txt)
+    content = "".join(text_pieces)
+
+    stop_reason = str(upstream.get("stop_reason") or "end_turn")
+    finish_reason = _ANTHROPIC_STOP_REASON_MAP.get(stop_reason, "stop")
+
+    usage = upstream.get("usage") if isinstance(upstream.get("usage"), dict) else {}
+    input_tokens = int(usage.get("input_tokens") or 0)
+    output_tokens = int(usage.get("output_tokens") or 0)
+
+    return {
+        "id": f"chatcmpl-{msg_id}",
+        "object": "chat.completion",
+        "created": _now_unix(),
+        "model": model_out,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": finish_reason,
+            }
+        ],
+        "usage": {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+        },
+    }
+
+
+async def _post_anthropic_chat(
+    body: dict[str, Any],
+    headers: dict[str, str],
+) -> httpx.Response:
+    """Non-streaming POST helper for Anthropic. Module-level for monkeypatching."""
+    async with httpx.AsyncClient(timeout=_UPSTREAM_TIMEOUT) as client:
+        return await client.post(ANTHROPIC_BASE_URL, json=body, headers=headers)
+
+
+async def _stream_anthropic_raw(
+    body: dict[str, Any],
+    headers: dict[str, str],
+) -> AsyncIterator[tuple[str, Optional[dict[str, Any]]]]:
+    """Open the Anthropic SSE stream and yield (event_name, parsed_data).
+
+    Anthropic emits two-line SSE events:
+        event: message_start
+        data: {...}
+
+    We yield once per data block with the most recent ``event`` name.
+    """
+    current_event: Optional[str] = None
+    async with httpx.AsyncClient(timeout=_STREAM_TIMEOUT) as client:
+        async with client.stream("POST", ANTHROPIC_BASE_URL, json=body, headers=headers) as upstream:
+            async for line in upstream.aiter_lines():
+                if not line:
+                    continue
+                if line.startswith("event:"):
+                    current_event = line[6:].strip()
+                    continue
+                if line.startswith("data:"):
+                    payload = line[5:].strip()
+                    if not payload:
+                        continue
+                    try:
+                        data = json.loads(payload)
+                    except (ValueError, TypeError):
+                        data = None
+                    yield (current_event or "", data)
+
+
+async def _handle_anthropic(
+    *,
+    db: AsyncSession,
+    body: dict[str, Any],
+    decrypted_secret: str,
+    api_key_row: ApiKey,
+    provider: str,
+    model: str,
+    request: Request,
+) -> Any:
+    stream_requested = bool(body.get("stream"))
+    has_tools = bool(body.get("tools"))
+    if stream_requested and has_tools:
+        return _openai_error(
+            501,
+            "Anthropic tools + streaming is not yet implemented in the Stimulir proxy; "
+            "set stream=false or omit tools and retry.",
+            "server_error",
+        )
+
+    anthropic_body = _openai_to_anthropic_body(body)
+    headers = _build_anthropic_headers(decrypted_secret)
+
+    if stream_requested:
+        return await _proxy_anthropic_streaming(
+            db=db,
+            anthropic_body=anthropic_body,
+            headers=headers,
+            api_key_row=api_key_row,
+            provider=provider,
+            model=model,
+        )
+    return await _proxy_anthropic_non_streaming(
+        db=db,
+        anthropic_body=anthropic_body,
+        headers=headers,
+        api_key_row=api_key_row,
+        provider=provider,
+        model=model,
+    )
+
+
+async def _proxy_anthropic_non_streaming(
+    *,
+    db: AsyncSession,
+    anthropic_body: dict[str, Any],
+    headers: dict[str, str],
+    api_key_row: ApiKey,
+    provider: str,
+    model: str,
+) -> JSONResponse:
+    start = time.monotonic()
+    try:
+        upstream = await _post_anthropic_chat(anthropic_body, headers)
+    except httpx.HTTPError as exc:
+        latency_ms = int((time.monotonic() - start) * 1000)
+        logger.warning("inference_proxy anthropic HTTP error: %s", exc)
+        await _persist_usage_event(
+            db,
+            _UsageOutcome(
+                business_profile_id=api_key_row.business_profile_id,
+                api_key_id=api_key_row.id,
+                provider=provider,
+                model=model,
+                prompt_tokens=0,
+                completion_tokens=0,
+                cost_gbp=Decimal("0"),
+                latency_ms=latency_ms,
+                request_id=str(uuid4()),
+                status="error",
+            ),
+        )
+        await _bump_last_used(db, api_key_row.id)
+        await db.commit()
+        return _openai_error(502, str(exc), "upstream_error")
+
+    latency_ms = int((time.monotonic() - start) * 1000)
+    try:
+        upstream_json = upstream.json()
+    except (ValueError, TypeError):
+        upstream_json = None
+
+    if upstream.status_code >= 400 or not isinstance(upstream_json, dict):
+        request_id = str(uuid4())
+        await _persist_usage_event(
+            db,
+            _UsageOutcome(
+                business_profile_id=api_key_row.business_profile_id,
+                api_key_id=api_key_row.id,
+                provider=provider,
+                model=model,
+                prompt_tokens=0,
+                completion_tokens=0,
+                cost_gbp=Decimal("0"),
+                latency_ms=latency_ms,
+                request_id=request_id,
+                status="error",
+            ),
+        )
+        await _bump_last_used(db, api_key_row.id)
+        await db.commit()
+        msg = "Anthropic upstream error."
+        if isinstance(upstream_json, dict):
+            err_obj = upstream_json.get("error")
+            if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                msg = err_obj["message"]
+        return _openai_error(502, msg, "upstream_error")
+
+    openai_shape = _anthropic_to_openai_response(upstream_json, fallback_model=model)
+    usage = openai_shape.get("usage") or {}
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    cost_gbp = _compute_cost_gbp(provider, model, prompt_tokens, completion_tokens)
+
+    await _persist_usage_event(
+        db,
+        _UsageOutcome(
+            business_profile_id=api_key_row.business_profile_id,
+            api_key_id=api_key_row.id,
+            provider=provider,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_gbp=cost_gbp,
+            latency_ms=latency_ms,
+            request_id=str(openai_shape.get("id") or uuid4()),
+            status="success",
+        ),
+    )
+    await _bump_last_used(db, api_key_row.id)
+    await db.commit()
+    return JSONResponse(status_code=200, content=openai_shape)
+
+
+async def _proxy_anthropic_streaming(
+    *,
+    db: AsyncSession,
+    anthropic_body: dict[str, Any],
+    headers: dict[str, str],
+    api_key_row: ApiKey,
+    provider: str,
+    model: str,
+) -> StreamingResponse:
+    start = time.monotonic()
+
+    state: dict[str, Any] = {
+        "response_id": _new_chatcmpl_id(),
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "status": "success",
+        "model_out": model,
+        "stop_reason": "end_turn",
+    }
+    include_usage = bool((anthropic_body.get("stream_options") or {}).get("include_usage")) or True
+
+    async def _emit_chunk(delta: dict[str, Any], *, finish_reason: Optional[str] = None) -> bytes:
+        chunk = {
+            "id": state["response_id"],
+            "object": "chat.completion.chunk",
+            "created": _now_unix(),
+            "model": state["model_out"],
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": delta,
+                    "finish_reason": finish_reason,
+                }
+            ],
+        }
+        return f"data: {json.dumps(chunk)}\n\n".encode("utf-8")
+
+    async def _generator() -> AsyncIterator[bytes]:
+        try:
+            # Lead chunk with role=assistant (mirrors OpenAI behaviour).
+            yield await _emit_chunk({"role": "assistant", "content": ""})
+
+            async for event_name, data in _stream_anthropic_raw(anthropic_body, headers):
+                if not data:
+                    continue
+                if event_name == "message_start":
+                    msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+                    if isinstance(msg.get("model"), str):
+                        state["model_out"] = msg["model"]
+                    usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
+                    if usage:
+                        state["prompt_tokens"] = int(usage.get("input_tokens") or 0)
+                        state["completion_tokens"] = int(usage.get("output_tokens") or 0)
+                    continue
+                if event_name == "content_block_delta":
+                    delta = data.get("delta") if isinstance(data.get("delta"), dict) else {}
+                    if delta.get("type") == "text_delta":
+                        text = delta.get("text")
+                        if isinstance(text, str) and text:
+                            yield await _emit_chunk({"content": text})
+                    continue
+                if event_name == "message_delta":
+                    delta = data.get("delta") if isinstance(data.get("delta"), dict) else {}
+                    if isinstance(delta.get("stop_reason"), str):
+                        state["stop_reason"] = delta["stop_reason"]
+                    usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+                    if usage:
+                        if usage.get("input_tokens") is not None:
+                            state["prompt_tokens"] = int(usage["input_tokens"])
+                        if usage.get("output_tokens") is not None:
+                            state["completion_tokens"] = int(usage["output_tokens"])
+                    continue
+                # content_block_start / content_block_stop / message_stop / ping → no-op
+
+            # Final chunk: empty delta + finish_reason mapped from stop_reason.
+            finish_reason = _ANTHROPIC_STOP_REASON_MAP.get(str(state["stop_reason"]), "stop")
+            yield await _emit_chunk({}, finish_reason=finish_reason)
+
+            if include_usage:
+                usage_chunk = {
+                    "id": state["response_id"],
+                    "object": "chat.completion.chunk",
+                    "created": _now_unix(),
+                    "model": state["model_out"],
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": state["prompt_tokens"],
+                        "completion_tokens": state["completion_tokens"],
+                        "total_tokens": state["prompt_tokens"] + state["completion_tokens"],
+                    },
+                }
+                yield f"data: {json.dumps(usage_chunk)}\n\n".encode("utf-8")
+            yield b"data: [DONE]\n\n"
+        except httpx.HTTPError as exc:
+            state["status"] = "error"
+            logger.warning("inference_proxy anthropic stream error: %s", exc)
+            err = json.dumps({"error": {"message": str(exc), "type": "upstream_error"}})
+            yield f"data: {err}\n\n".encode("utf-8")
+        finally:
+            latency_ms = int((time.monotonic() - start) * 1000)
+            cost_gbp = (
+                _compute_cost_gbp(provider, model, state["prompt_tokens"], state["completion_tokens"])
+                if state["status"] == "success"
+                else Decimal("0")
+            )
+            try:
+                await _persist_usage_event(
+                    db,
+                    _UsageOutcome(
+                        business_profile_id=api_key_row.business_profile_id,
+                        api_key_id=api_key_row.id,
+                        provider=provider,
+                        model=model,
+                        prompt_tokens=state["prompt_tokens"],
+                        completion_tokens=state["completion_tokens"],
+                        cost_gbp=cost_gbp,
+                        latency_ms=latency_ms,
+                        request_id=state["response_id"],
+                        status=state["status"],
+                    ),
+                )
+                await _bump_last_used(db, api_key_row.id)
+                await db.commit()
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "inference_proxy anthropic streaming usage_event persist failed "
+                    "business_profile_id=%s",
+                    api_key_row.business_profile_id,
+                )
+
+    return StreamingResponse(_generator(), media_type="text/event-stream")
+
+
+# ===========================================================================
+# Google Gemini handler
+# ===========================================================================
+
+
+_GEMINI_FINISH_REASON_MAP: dict[str, str] = {
+    "STOP": "stop",
+    "MAX_TOKENS": "length",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "OTHER": "stop",
+}
+
+_OPENAI_TO_GEMINI_ROLE: dict[str, str] = {
+    "user": "user",
+    "assistant": "model",
+    "tool": "user",
+}
+
+
+def _openai_to_gemini_body(body: dict[str, Any]) -> dict[str, Any]:
+    """Translate an OpenAI chat-completions body into a Gemini
+    ``generateContent`` request body.
+    """
+    messages_in = body.get("messages") or []
+    system_chunks: list[str] = []
+    contents: list[dict[str, Any]] = []
+    for msg in messages_in:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "")
+        raw_content = msg.get("content")
+        text_pieces: list[str] = []
+        if isinstance(raw_content, str):
+            text_pieces.append(raw_content)
+        elif isinstance(raw_content, list):
+            for part in raw_content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    text_pieces.append(part["text"])
+        text = "".join(text_pieces)
+        if role == "system":
+            if text:
+                system_chunks.append(text)
+            continue
+        gem_role = _OPENAI_TO_GEMINI_ROLE.get(role)
+        if not gem_role:
+            continue
+        contents.append({"role": gem_role, "parts": [{"text": text}]})
+
+    out: dict[str, Any] = {"contents": contents}
+    if system_chunks:
+        out["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_chunks)}]}
+
+    gen_config: dict[str, Any] = {}
+    if body.get("temperature") is not None:
+        gen_config["temperature"] = body["temperature"]
+    if body.get("top_p") is not None:
+        gen_config["topP"] = body["top_p"]
+    if body.get("top_k") is not None:
+        gen_config["topK"] = body["top_k"]
+    if body.get("max_tokens") is not None:
+        gen_config["maxOutputTokens"] = int(body["max_tokens"])
+    stop = body.get("stop")
+    if stop is not None:
+        gen_config["stopSequences"] = [stop] if isinstance(stop, str) else list(stop)
+    if gen_config:
+        out["generationConfig"] = gen_config
+
+    return out
+
+
+def _gemini_to_openai_response(
+    upstream: dict[str, Any],
+    *,
+    fallback_model: str,
+) -> dict[str, Any]:
+    """Translate a Gemini non-streaming response into an OpenAI
+    chat-completions response.
+    """
+    candidates = upstream.get("candidates") or []
+    text_pieces: list[str] = []
+    finish_reason_raw = "STOP"
+    if isinstance(candidates, list) and candidates:
+        first = candidates[0] if isinstance(candidates[0], dict) else {}
+        if isinstance(first.get("finishReason"), str):
+            finish_reason_raw = first["finishReason"]
+        content = first.get("content") if isinstance(first.get("content"), dict) else {}
+        for part in content.get("parts") or []:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                text_pieces.append(part["text"])
+
+    usage_meta = upstream.get("usageMetadata") if isinstance(upstream.get("usageMetadata"), dict) else {}
+    prompt_tokens = int(usage_meta.get("promptTokenCount") or 0)
+    completion_tokens = int(usage_meta.get("candidatesTokenCount") or 0)
+    total_tokens = int(usage_meta.get("totalTokenCount") or (prompt_tokens + completion_tokens))
+
+    model_out = str(upstream.get("modelVersion") or fallback_model)
+
+    return {
+        "id": f"chatcmpl-{uuid4().hex}",
+        "object": "chat.completion",
+        "created": _now_unix(),
+        "model": model_out,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "".join(text_pieces)},
+                "finish_reason": _GEMINI_FINISH_REASON_MAP.get(finish_reason_raw, "stop"),
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+async def _post_gemini_chat(
+    *,
+    url: str,
+    body: dict[str, Any],
+    headers: dict[str, str],
+) -> httpx.Response:
+    """Non-streaming POST helper for Gemini. Module-level for monkeypatching."""
+    async with httpx.AsyncClient(timeout=_UPSTREAM_TIMEOUT) as client:
+        return await client.post(url, json=body, headers=headers)
+
+
+async def _stream_gemini_raw(
+    *,
+    url: str,
+    body: dict[str, Any],
+    headers: dict[str, str],
+) -> AsyncIterator[dict[str, Any]]:
+    """Open the Gemini SSE stream and yield parsed JSON chunks."""
+    async with httpx.AsyncClient(timeout=_STREAM_TIMEOUT) as client:
+        async with client.stream("POST", url, json=body, headers=headers) as upstream:
+            async for line in upstream.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if not payload or payload == "[DONE]":
+                    continue
+                try:
+                    data = json.loads(payload)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(data, dict):
+                    yield data
+
+
+async def _handle_gemini(
+    *,
+    db: AsyncSession,
+    body: dict[str, Any],
+    decrypted_secret: str,
+    api_key_row: ApiKey,
+    provider: str,
+    model: str,
+    request: Request,
+) -> Any:
+    stream_requested = bool(body.get("stream"))
+    gemini_body = _openai_to_gemini_body(body)
+    headers = _build_gemini_headers()
+    safe_url = _gemini_log_url(model, stream=stream_requested)
+    logger.debug("inference_proxy gemini dispatch path=%s stream=%s", safe_url, stream_requested)
+    upstream_url = _gemini_url(model, decrypted_key=decrypted_secret, stream=stream_requested)
+
+    if stream_requested:
+        return await _proxy_gemini_streaming(
+            db=db,
+            url=upstream_url,
+            safe_url=safe_url,
+            body=gemini_body,
+            headers=headers,
+            api_key_row=api_key_row,
+            provider=provider,
+            model=model,
+        )
+    return await _proxy_gemini_non_streaming(
+        db=db,
+        url=upstream_url,
+        safe_url=safe_url,
+        body=gemini_body,
+        headers=headers,
+        api_key_row=api_key_row,
+        provider=provider,
+        model=model,
+    )
+
+
+async def _proxy_gemini_non_streaming(
+    *,
+    db: AsyncSession,
+    url: str,
+    safe_url: str,
+    body: dict[str, Any],
+    headers: dict[str, str],
+    api_key_row: ApiKey,
+    provider: str,
+    model: str,
+) -> JSONResponse:
+    start = time.monotonic()
+    try:
+        upstream = await _post_gemini_chat(url=url, body=body, headers=headers)
+    except httpx.HTTPError as exc:
+        latency_ms = int((time.monotonic() - start) * 1000)
+        logger.warning("inference_proxy gemini HTTP error path=%s: %s", safe_url, exc)
+        await _persist_usage_event(
+            db,
+            _UsageOutcome(
+                business_profile_id=api_key_row.business_profile_id,
+                api_key_id=api_key_row.id,
+                provider=provider,
+                model=model,
+                prompt_tokens=0,
+                completion_tokens=0,
+                cost_gbp=Decimal("0"),
+                latency_ms=latency_ms,
+                request_id=str(uuid4()),
+                status="error",
+            ),
+        )
+        await _bump_last_used(db, api_key_row.id)
+        await db.commit()
+        return _openai_error(502, str(exc), "upstream_error")
+
+    latency_ms = int((time.monotonic() - start) * 1000)
+    try:
+        upstream_json = upstream.json()
+    except (ValueError, TypeError):
+        upstream_json = None
+
+    if upstream.status_code >= 400 or not isinstance(upstream_json, dict):
+        request_id = str(uuid4())
+        await _persist_usage_event(
+            db,
+            _UsageOutcome(
+                business_profile_id=api_key_row.business_profile_id,
+                api_key_id=api_key_row.id,
+                provider=provider,
+                model=model,
+                prompt_tokens=0,
+                completion_tokens=0,
+                cost_gbp=Decimal("0"),
+                latency_ms=latency_ms,
+                request_id=request_id,
+                status="error",
+            ),
+        )
+        await _bump_last_used(db, api_key_row.id)
+        await db.commit()
+        msg = "Gemini upstream error."
+        if isinstance(upstream_json, dict):
+            err_obj = upstream_json.get("error")
+            if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                msg = err_obj["message"]
+        return _openai_error(502, msg, "upstream_error")
+
+    openai_shape = _gemini_to_openai_response(upstream_json, fallback_model=model)
+    usage = openai_shape.get("usage") or {}
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    cost_gbp = _compute_cost_gbp(provider, model, prompt_tokens, completion_tokens)
+
+    await _persist_usage_event(
+        db,
+        _UsageOutcome(
+            business_profile_id=api_key_row.business_profile_id,
+            api_key_id=api_key_row.id,
+            provider=provider,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_gbp=cost_gbp,
+            latency_ms=latency_ms,
+            request_id=str(openai_shape.get("id") or uuid4()),
+            status="success",
+        ),
+    )
+    await _bump_last_used(db, api_key_row.id)
+    await db.commit()
+    return JSONResponse(status_code=200, content=openai_shape)
+
+
+async def _proxy_gemini_streaming(
+    *,
+    db: AsyncSession,
+    url: str,
+    safe_url: str,
+    body: dict[str, Any],
+    headers: dict[str, str],
+    api_key_row: ApiKey,
+    provider: str,
+    model: str,
+) -> StreamingResponse:
+    start = time.monotonic()
+    response_id = _new_chatcmpl_id()
+    state: dict[str, Any] = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "status": "success",
+        "model_out": model,
+        "finish_reason_raw": "STOP",
+    }
+
+    async def _emit_chunk(delta: dict[str, Any], *, finish_reason: Optional[str] = None) -> bytes:
+        chunk = {
+            "id": response_id,
+            "object": "chat.completion.chunk",
+            "created": _now_unix(),
+            "model": state["model_out"],
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": delta,
+                    "finish_reason": finish_reason,
+                }
+            ],
+        }
+        return f"data: {json.dumps(chunk)}\n\n".encode("utf-8")
+
+    async def _generator() -> AsyncIterator[bytes]:
+        try:
+            yield await _emit_chunk({"role": "assistant", "content": ""})
+            async for data in _stream_gemini_raw(url=url, body=body, headers=headers):
+                if not isinstance(data, dict):
+                    continue
+                if isinstance(data.get("modelVersion"), str):
+                    state["model_out"] = data["modelVersion"]
+                candidates = data.get("candidates") or []
+                if isinstance(candidates, list) and candidates:
+                    first = candidates[0] if isinstance(candidates[0], dict) else {}
+                    if isinstance(first.get("finishReason"), str):
+                        state["finish_reason_raw"] = first["finishReason"]
+                    content = first.get("content") if isinstance(first.get("content"), dict) else {}
+                    for part in content.get("parts") or []:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+                            yield await _emit_chunk({"content": part["text"]})
+                usage_meta = data.get("usageMetadata")
+                if isinstance(usage_meta, dict):
+                    if usage_meta.get("promptTokenCount") is not None:
+                        state["prompt_tokens"] = int(usage_meta["promptTokenCount"])
+                    if usage_meta.get("candidatesTokenCount") is not None:
+                        state["completion_tokens"] = int(usage_meta["candidatesTokenCount"])
+
+            finish_reason = _GEMINI_FINISH_REASON_MAP.get(
+                str(state["finish_reason_raw"]), "stop"
+            )
+            yield await _emit_chunk({}, finish_reason=finish_reason)
+
+            usage_chunk = {
+                "id": response_id,
+                "object": "chat.completion.chunk",
+                "created": _now_unix(),
+                "model": state["model_out"],
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": state["prompt_tokens"],
+                    "completion_tokens": state["completion_tokens"],
+                    "total_tokens": state["prompt_tokens"] + state["completion_tokens"],
+                },
+            }
+            yield f"data: {json.dumps(usage_chunk)}\n\n".encode("utf-8")
+            yield b"data: [DONE]\n\n"
+        except httpx.HTTPError as exc:
+            state["status"] = "error"
+            logger.warning("inference_proxy gemini stream error path=%s: %s", safe_url, exc)
+            err = json.dumps({"error": {"message": str(exc), "type": "upstream_error"}})
+            yield f"data: {err}\n\n".encode("utf-8")
+        finally:
+            latency_ms = int((time.monotonic() - start) * 1000)
+            cost_gbp = (
+                _compute_cost_gbp(provider, model, state["prompt_tokens"], state["completion_tokens"])
+                if state["status"] == "success"
+                else Decimal("0")
+            )
+            try:
+                await _persist_usage_event(
+                    db,
+                    _UsageOutcome(
+                        business_profile_id=api_key_row.business_profile_id,
+                        api_key_id=api_key_row.id,
+                        provider=provider,
+                        model=model,
+                        prompt_tokens=state["prompt_tokens"],
+                        completion_tokens=state["completion_tokens"],
+                        cost_gbp=cost_gbp,
+                        latency_ms=latency_ms,
+                        request_id=response_id,
+                        status=state["status"],
+                    ),
+                )
+                await _bump_last_used(db, api_key_row.id)
+                await db.commit()
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "inference_proxy gemini streaming usage_event persist failed "
+                    "business_profile_id=%s",
+                    api_key_row.business_profile_id,
+                )
+
+    return StreamingResponse(_generator(), media_type="text/event-stream")
+
+
+# ===========================================================================
+# Mistral handler — native OpenAI passthrough
+# ===========================================================================
+
+
+async def _post_mistral_chat(
+    body: dict[str, Any],
+    headers: dict[str, str],
+) -> httpx.Response:
+    """Non-streaming POST helper for Mistral. Module-level for monkeypatching."""
+    async with httpx.AsyncClient(timeout=_UPSTREAM_TIMEOUT) as client:
+        return await client.post(MISTRAL_BASE_URL, json=body, headers=headers)
+
+
+async def _stream_mistral_chat(
+    body: dict[str, Any],
+    headers: dict[str, str],
+) -> AsyncIterator[tuple[bytes, Optional[dict[str, Any]]]]:
+    """Open the Mistral SSE stream — already OpenAI-shape, pass through."""
+    async with httpx.AsyncClient(timeout=_STREAM_TIMEOUT) as client:
+        async with client.stream("POST", MISTRAL_BASE_URL, json=body, headers=headers) as upstream:
+            async for line in upstream.aiter_lines():
+                if not line:
+                    yield (b"\n", None)
+                    continue
+                payload_bytes = (line + "\n\n").encode("utf-8")
+                event = _parse_sse_data_line(line) if line.startswith("data:") else None
+                yield (payload_bytes, event)
+
+
+async def _handle_mistral(
+    *,
+    db: AsyncSession,
+    body: dict[str, Any],
+    decrypted_secret: str,
+    api_key_row: ApiKey,
+    provider: str,
+    model: str,
+    request: Request,
+) -> Any:
+    headers = _build_mistral_headers(decrypted_secret)
+    if bool(body.get("stream")):
+        _ensure_stream_options_include_usage(body)
+        return await _proxy_mistral_streaming(
+            db=db,
+            body=body,
+            headers=headers,
+            api_key_row=api_key_row,
+            provider=provider,
+            model=model,
+        )
+    return await _proxy_mistral_non_streaming(
+        db=db,
+        body=body,
+        headers=headers,
+        api_key_row=api_key_row,
+        provider=provider,
+        model=model,
+    )
+
+
+async def _proxy_mistral_non_streaming(
+    *,
+    db: AsyncSession,
+    body: dict[str, Any],
+    headers: dict[str, str],
+    api_key_row: ApiKey,
+    provider: str,
+    model: str,
+) -> JSONResponse:
+    start = time.monotonic()
+    try:
+        upstream = await _post_mistral_chat(body, headers)
+    except httpx.HTTPError as exc:
+        latency_ms = int((time.monotonic() - start) * 1000)
+        logger.warning("inference_proxy mistral HTTP error: %s", exc)
+        await _persist_usage_event(
+            db,
+            _UsageOutcome(
+                business_profile_id=api_key_row.business_profile_id,
+                api_key_id=api_key_row.id,
+                provider=provider,
+                model=model,
+                prompt_tokens=0,
+                completion_tokens=0,
+                cost_gbp=Decimal("0"),
+                latency_ms=latency_ms,
+                request_id=str(uuid4()),
+                status="error",
+            ),
+        )
+        await _bump_last_used(db, api_key_row.id)
+        await db.commit()
+        return _openai_error(502, str(exc), "upstream_error")
+
+    latency_ms = int((time.monotonic() - start) * 1000)
+    try:
+        upstream_json = upstream.json()
+    except (ValueError, TypeError):
+        upstream_json = None
+
+    response_id = ""
+    prompt_tokens = 0
+    completion_tokens = 0
+    if isinstance(upstream_json, dict):
+        response_id = str(upstream_json.get("id") or "") or ""
+        usage = upstream_json.get("usage") if isinstance(upstream_json.get("usage"), dict) else None
+        if usage:
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            completion_tokens = int(usage.get("completion_tokens") or 0)
+
+    request_id = response_id or str(uuid4())
+    status = "success" if upstream.status_code < 400 else "error"
+    cost_gbp = (
+        _compute_cost_gbp(provider, model, prompt_tokens, completion_tokens)
+        if status == "success"
+        else Decimal("0")
+    )
+
+    await _persist_usage_event(
+        db,
+        _UsageOutcome(
+            business_profile_id=api_key_row.business_profile_id,
+            api_key_id=api_key_row.id,
+            provider=provider,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_gbp=cost_gbp,
+            latency_ms=latency_ms,
+            request_id=request_id,
+            status=status,
+        ),
+    )
+    await _bump_last_used(db, api_key_row.id)
+    await db.commit()
+
+    if upstream_json is not None:
+        return JSONResponse(status_code=upstream.status_code, content=upstream_json)
+    return JSONResponse(
+        status_code=upstream.status_code,
+        content={"error": {"message": "Upstream returned non-JSON body.", "type": "upstream_error"}},
+    )
+
+
+async def _proxy_mistral_streaming(
+    *,
+    db: AsyncSession,
+    body: dict[str, Any],
+    headers: dict[str, str],
+    api_key_row: ApiKey,
+    provider: str,
+    model: str,
+) -> StreamingResponse:
+    start = time.monotonic()
+    state: dict[str, Any] = {
+        "response_id": "",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "status": "success",
+        "errored": False,
+    }
+
+    async def _generator() -> AsyncIterator[bytes]:
+        try:
+            async for chunk_bytes, event in _stream_mistral_chat(body, headers):
+                yield chunk_bytes
+                if event is None:
+                    continue
+                if not state["response_id"]:
+                    chunk_id = event.get("id")
+                    if chunk_id:
+                        state["response_id"] = str(chunk_id)
+                usage = event.get("usage")
+                if isinstance(usage, dict):
+                    state["prompt_tokens"] = int(usage.get("prompt_tokens") or state["prompt_tokens"])
+                    state["completion_tokens"] = int(
+                        usage.get("completion_tokens") or state["completion_tokens"]
+                    )
+        except httpx.HTTPError as exc:
+            state["status"] = "error"
+            state["errored"] = True
+            logger.warning("inference_proxy mistral stream error: %s", exc)
+            err = json.dumps({"error": {"message": str(exc), "type": "upstream_error"}})
+            yield f"data: {err}\n\n".encode("utf-8")
+        finally:
+            latency_ms = int((time.monotonic() - start) * 1000)
+            cost_gbp = (
+                _compute_cost_gbp(provider, model, state["prompt_tokens"], state["completion_tokens"])
+                if state["status"] == "success"
+                else Decimal("0")
+            )
+            request_id = state["response_id"] or str(uuid4())
+            try:
+                await _persist_usage_event(
+                    db,
+                    _UsageOutcome(
+                        business_profile_id=api_key_row.business_profile_id,
+                        api_key_id=api_key_row.id,
+                        provider=provider,
+                        model=model,
+                        prompt_tokens=state["prompt_tokens"],
+                        completion_tokens=state["completion_tokens"],
+                        cost_gbp=cost_gbp,
+                        latency_ms=latency_ms,
+                        request_id=request_id,
+                        status=state["status"],
+                    ),
+                )
+                await _bump_last_used(db, api_key_row.id)
+                await db.commit()
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "inference_proxy mistral streaming usage_event persist failed "
+                    "business_profile_id=%s",
+                    api_key_row.business_profile_id,
+                )
+
+    return StreamingResponse(_generator(), media_type="text/event-stream")
+
+
+# ---------------------------------------------------------------------------
+# Provider handler dispatch table (must follow handler definitions)
+# ---------------------------------------------------------------------------
+
+
+PROVIDER_HANDLERS: dict[str, ProviderHandler] = {
+    "openai": _handle_openai,
+    "anthropic": _handle_anthropic,
+    "google_gemini": _handle_gemini,
+    "mistral": _handle_mistral,
+}
+
+
 # ---------------------------------------------------------------------------
 # GET /models — OpenAI-shape list, filtered by active BYOK credentials
 # ---------------------------------------------------------------------------
@@ -713,7 +1960,6 @@ async def list_models(
     except HTTPException as exc:
         return _openai_error(exc.status_code, str(exc.detail), "authentication_error")
 
-    # Workspace's active BYOK providers
     result = await db.execute(
         select(ByokCredential.provider)
         .where(
@@ -724,20 +1970,20 @@ async def list_models(
     )
     active_providers = {row[0] for row in result.all()}
 
-    created_unix = int(datetime.now(timezone.utc).timestamp())
+    created_unix = _now_unix()
     data: list[dict[str, Any]] = []
-    for model_id, _rate in MODEL_RATES.items():
-        derived = _derive_provider(model_id)
-        if derived is None or derived not in active_providers:
+    for provider_slug, provider_table in MODEL_RATES.items():
+        if provider_slug not in active_providers:
             continue
-        data.append(
-            {
-                "id": model_id,
-                "object": "model",
-                "created": created_unix,
-                "owned_by": derived,
-            }
-        )
+        for model_id in provider_table.keys():
+            data.append(
+                {
+                    "id": model_id,
+                    "object": "model",
+                    "created": created_unix,
+                    "owned_by": provider_slug,
+                }
+            )
 
     return JSONResponse(status_code=200, content={"object": "list", "data": data})
 
@@ -749,4 +1995,5 @@ __all__ = [
     "USD_TO_GBP",
     "SUPPORTED_PROVIDERS",
     "IMPLEMENTED_PROVIDERS",
+    "PROVIDER_HANDLERS",
 ]

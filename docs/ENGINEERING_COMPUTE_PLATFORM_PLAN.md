@@ -272,6 +272,48 @@ Required by P0:
 
 ---
 
+## 10. Quota hard-enforcement (P0.8)
+
+`app/services/quota_guard.py` is the gate that turns the `License.monthly_request_quota` + `License.byok_overage_pct` + `License.free_tier_daily_requests` knobs into actual 429s. Pure service module — no FastAPI imports at module load time, so it can be reused from workers.
+
+Policy matrix (mirrored in the module docstring):
+
+| State | Window | Limit | Decision |
+|---|---|---|---|
+| No active License | today (UTC) | `DEFAULT_FREE_TIER_DAILY_REQUESTS=50` | block when `used >= limit` |
+| License + no quota | month | unlimited | always allow; headers omit rate-limit nums |
+| License + quota, `used < quota` | month | quota | allow; `X-RateLimit-Remaining-Requests` set |
+| License + quota, `used < quota * (1 + overage/100)` | month | quota | allow + `X-Hybrie-Overage: true` |
+| Else | month | quota | block `quota_exhausted` |
+
+Headers returned on every call (OpenAI-style where possible):
+
+- `X-RateLimit-Limit-Requests`, `X-RateLimit-Remaining-Requests`, `X-RateLimit-Reset-Requests`
+- `X-Hybrie-Mode`, `X-Hybrie-Quota-Used-Pct`, `X-Hybrie-Overage`, `X-Hybrie-Mode-Mismatch`
+
+### Wiring into the inference proxy
+
+```python
+from app.services import quota_guard
+
+# After authenticating the api_key:
+result = await quota_guard.check_quota(
+    db,
+    business_profile_id=api_key.business_profile_id,
+    mode=mode,  # "mi" | "byok" | "byoc"
+)
+quota_guard.raise_if_blocked(result)  # raises 429 with headers if blocked
+
+# On the success path, attach the headers to the response too:
+response.headers.update(result.headers)
+```
+
+The `raise_if_blocked` helper is a thin wrapper over `HTTPException(429, ..., headers=...)` — the import of `fastapi.HTTPException` is local to the function so non-HTTP callers (workers, backfill jobs) can use `check_quota` directly.
+
+Tests live at `tests/test_services/test_quota_guard.py` and cover all five rows of the matrix plus mode-mismatch + helper edge cases (18 tests).
+
+---
+
 ## Review
 
 (populated after each phase ships)

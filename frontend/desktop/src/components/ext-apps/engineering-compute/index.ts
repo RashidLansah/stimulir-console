@@ -1,11 +1,12 @@
 // Engineering compute platform — P0 ext-app card components.
 //
 // Card types registered here (consumed by `ExtAppCardHost`):
-//   api_keys_table     -> AccessKeysTable
-//   api_key_created    -> AccessKeyRevealOnce
-//   byok_grid          -> BYOKGrid
-//   usage_chart        -> UsageChart
-//   usage_table        -> UsageTable
+//   api_keys_table              -> AccessKeysTable
+//   api_key_created             -> AccessKeyRevealOnce
+//   byok_grid                   -> BYOKGrid
+//   usage_chart                 -> UsageChart
+//   usage_table                 -> UsageTable
+//   deployment_modes_overview   -> DeploymentModesOverview
 //
 // See: docs/ENGINEERING_COMPUTE_PLATFORM_PLAN.md §6 (card registry).
 
@@ -45,11 +46,15 @@ export type {
   UsageStatus,
 } from './UsageTable';
 
+export { DeploymentModesOverview } from './DeploymentModesOverview';
+export type { DeploymentModesOverviewProps } from './DeploymentModesOverview';
+
 import type { AccessKeysTableProps } from './AccessKeysTable';
 import type { AccessKeyRevealOnceProps } from './AccessKeyRevealOnce';
 import type { BYOKGridProps } from './BYOKGrid';
 import type { UsageChartProps } from './UsageChart';
 import type { UsageTableProps } from './UsageTable';
+import type { DeploymentModesOverviewProps } from './DeploymentModesOverview';
 
 /**
  * Discriminated union for engineering-compute ext-app cards. Producers (MCP
@@ -62,6 +67,7 @@ export type EngineeringComputeCard =
   | { type: 'api_key_created'; props: AccessKeyRevealOnceProps }
   | { type: 'byok_grid'; props: BYOKGridProps }
   | { type: 'usage_chart'; props: UsageChartProps }
-  | { type: 'usage_table'; props: UsageTableProps };
+  | { type: 'usage_table'; props: UsageTableProps }
+  | { type: 'deployment_modes_overview'; props: DeploymentModesOverviewProps };
 
 export type EngineeringComputeCardType = EngineeringComputeCard['type'];

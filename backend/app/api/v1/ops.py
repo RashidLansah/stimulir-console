@@ -219,6 +219,11 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
         # The downstream cap of nine entries (defaults[:9]) trims older chips
         # from the tail when needed.
         {
+            "key": "hybrie-compare-deployment-modes",
+            "label": "Compare deployment modes",
+            "prompt": "Compare HybrIE deployment modes — BYOK, MI, and BYOC — with pricing and tradeoffs.",
+        },
+        {
             "key": "hybrie-issue-api-key",
             "label": "Issue HybrIE API key",
             "prompt": "Issue a HybrIE API key for production.",

@@ -2576,6 +2576,22 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
             }
         ),
     ),
+    "stimulir_console.show_deployment_modes": CapabilityDefinition(
+        key="stimulir_console.show_deployment_modes",
+        kind="query",
+        title="Show HybrIE deployment modes",
+        description=(
+            "Render the HybrIE deployment modes overview ext-app card comparing BYOK, MI, "
+            "and BYOC (coming soon) side-by-side with pricing and capabilities."
+        ),
+        domains=("engineering_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="none",  # Read-only static card render, no DB writes.
+        ext_app_supported=True,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema({}),
+    ),
 }
 
 
@@ -12769,6 +12785,35 @@ async def _handle_stimulir_console_disable_byok_credential(
 
 
 
+async def _handle_stimulir_console_show_deployment_modes(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Emit the deployment_modes_overview ext-app card.
+
+    Read-only. The frontend renders static content (BYOK / MI / BYOC comparison)
+    from the ``DeploymentModesOverview`` component, so the payload is empty and
+    no backend lookup is required.
+    """
+    _ = (db, args, current_user, authorized_scope)
+    return {
+        "success": True,
+        "data": {},
+        "cards": [
+            {
+                "type": "deployment_modes_overview",
+                "status": "complete",
+                "payload": {},
+                "props": {},
+            }
+        ],
+    }
+
+
 CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "list_tasks": _handle_list_tasks,
     "get_task": _handle_get_task,
@@ -12887,6 +12932,7 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "stimulir_console.add_byok_credential": _handle_stimulir_console_add_byok_credential,
     "stimulir_console.list_byok_credentials": _handle_stimulir_console_list_byok_credentials,
     "stimulir_console.disable_byok_credential": _handle_stimulir_console_disable_byok_credential,
+    "stimulir_console.show_deployment_modes": _handle_stimulir_console_show_deployment_modes,
 }
 
 

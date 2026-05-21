@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
+  Cloud,
   Cpu,
   Eye,
   ExternalLink,
@@ -57,6 +58,7 @@ import {
   AccessKeysTable,
   AccessKeyRevealOnce,
   BYOKGrid,
+  DeploymentModesOverview,
   UsageChart,
   UsageTable,
   type AccessKeysTableProps,
@@ -117,6 +119,7 @@ function cardIcon(card: RuntimeExtAppCard) {
   if (card.type === 'api_keys_table') return KeyRound;
   if (card.type === 'api_key_created') return Eye;
   if (card.type === 'byok_grid') return Layers;
+  if (card.type === 'deployment_modes_overview') return Cloud;
   if (card.type === 'usage_chart') return LineChartIcon;
   if (card.type === 'usage_table') return Table2;
   return CheckCircle2;
@@ -1518,6 +1521,9 @@ function EmbeddedCardBody({
       ) : null}
       {card.type === 'byok_grid' ? (
         <BYOKGrid {...(card.payload as unknown as BYOKGridProps)} />
+      ) : null}
+      {card.type === 'deployment_modes_overview' ? (
+        <DeploymentModesOverview compact />
       ) : null}
       {card.type === 'usage_chart' ? (
         <UsageChart {...(card.payload as unknown as UsageChartProps)} />
