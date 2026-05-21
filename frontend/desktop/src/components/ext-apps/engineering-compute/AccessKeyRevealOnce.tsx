@@ -113,7 +113,14 @@ export function AccessKeyRevealOnce({
   // revealed (cross-mount) on Copy.
   const canReveal = Boolean(secret) && !alreadyRevealed;
   const showSecret = visible && Boolean(secret);
-  const renderedSecret = masked ? mask(secret) : secret;
+  // Anchor the masked display on the prefix that'll persist in
+  // listings — `hyb_bvlj2lu3············` instead of the generic
+  // `hyb_XXXXXXXXwxyz`. Keeps the user's mental model coherent across
+  // the reveal-once card and the AccessKeysTable.
+  const prefixMasked = secret && prefix
+    ? `${prefix}${'·'.repeat(Math.max(0, secret.length - prefix.length))}`
+    : mask(secret);
+  const renderedSecret = masked ? prefixMasked : secret;
 
   return (
     <Card className={cn('border-border bg-card text-card-foreground', className)}>

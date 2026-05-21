@@ -172,7 +172,17 @@ export function ApiKeyCreateForm({
   };
 
   if (minted) {
-    const displayed = revealSecret ? minted.secret : mask(minted.secret);
+    // When masked, anchor the display on the PREFIX that'll stay visible
+    // in the AccessKeysTable listing. This way the user connects what
+    // they see here ("hyb_bvlj2lu3············") with the prefix that'll
+    // appear in listings ("hyb_bvlj2lu3"). The generic `mask()` format
+    // (first 4 + 8 X + last 4) is decoupled from the actual prefix and
+    // confuses customers — they think the masked view is showing them
+    // something that'll persist, but the last-4 chars never appear again.
+    const prefixMasked = minted.prefix
+      ? `${minted.prefix}${'·'.repeat(Math.max(0, minted.secret.length - minted.prefix.length))}`
+      : mask(minted.secret);
+    const displayed = revealSecret ? minted.secret : prefixMasked;
     return (
       <Card className={cn('border-primary/30 bg-card text-card-foreground', className)}>
         <CardHeader>
