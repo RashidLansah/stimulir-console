@@ -571,10 +571,86 @@ load_env() {
     export ACCOUNTINGCLI_URL="${ACCOUNTINGCLI_URL:-http://execution-engine:8002}"
     export DOCCLI_URL="${DOCCLI_URL:-http://execution-engine:8003}"
     export AGENT_PING_SERVER_URL="${AGENT_PING_SERVER_URL:-http://execution-engine:8091}"
+    # The bundled `agent-ping` binary (ghcr.io/tosi-n/agent-ping:0.4.3) is a
+    # Rust SQLx build WITHOUT TLS support, so it can't connect to Supabase
+    # (which requires SSL). Default it off locally; flip AGENT_PING_ENABLED=true
+    # in your env when you ship an agent-ping image with TLS or have a local
+    # plaintext PG/SQLite to point it at.
+    if [ -z "${AGENT_PING_ENABLED:-}" ]; then
+        export AGENT_PING_ENABLED=false
+        log_info "Defaulting AGENT_PING_ENABLED=false locally (SQLx-without-TLS binary cannot reach Supabase)"
+    fi
+
     if [ -z "${MAILCLI_DATABASE_URL:-}" ] && [ -n "${DATABASE_URL:-}" ]; then
         export MAILCLI_DATABASE_URL="${DATABASE_URL}"
         log_info "Defaulting MAILCLI_DATABASE_URL from DATABASE_URL"
     fi
+    # Same default for the sibling tool DSNs so the asyncpg-sslmode translator
+    # below has a value to rewrite. Without this the docker-compose service
+    # entries fall back to raw DATABASE_URL inside the container and the
+    # `?sslmode=require` Supabase pooler param re-breaks the asyncpg connect.
+    if [ -z "${ACCOUNTINGCLI_DATABASE_URL:-}" ] && [ -n "${DATABASE_URL:-}" ]; then
+        export ACCOUNTINGCLI_DATABASE_URL="${DATABASE_URL}"
+        log_info "Defaulting ACCOUNTINGCLI_DATABASE_URL from DATABASE_URL"
+    fi
+    if [ -z "${DOCCLI_DATABASE_URL:-}" ] && [ -n "${DATABASE_URL:-}" ]; then
+        export DOCCLI_DATABASE_URL="${DATABASE_URL}"
+        log_info "Defaulting DOCCLI_DATABASE_URL from DATABASE_URL"
+    fi
+    if [ -z "${TOOL_DATABASE_URL:-}" ] && [ -n "${DATABASE_URL:-}" ]; then
+        export TOOL_DATABASE_URL="${DATABASE_URL}"
+        log_info "Defaulting TOOL_DATABASE_URL from DATABASE_URL"
+    fi
+
+    # The tool engines (mailcli, accountingcli, doccli) talk to Supabase via
+    # SQLAlchemy + asyncpg. asyncpg rejects `sslmode=` in the DSN with
+    # `TypeError: connect() got an unexpected keyword argument 'sslmode'` —
+    # the runtime app's database.py already handles this; the tools don't.
+    # Translate at the boundary: strip `sslmode=...`, append `ssl=require`.
+    _strip_sslmode_for_asyncpg() {
+        local raw="$1"
+        [ -z "$raw" ] && { printf '%s' "$raw"; return; }
+        # Pass via argv (sys.argv[1]) NOT env — inline assignments in front
+        # of a command-substitution assignment do NOT propagate to the
+        # subshell. argv works in both bash and POSIX sh contexts.
+        python3 - "$raw" <<'PYEOF'
+import sys
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+raw = sys.argv[1] if len(sys.argv) > 1 else ""
+if not raw or raw.startswith("sqlite"):
+    print(raw, end="")
+else:
+    parsed = urlsplit(raw)
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    mode = None
+    kept = []
+    for k, v in pairs:
+        if k == "sslmode":
+            mode = v
+            continue
+        kept.append((k, v))
+    if mode in {"require", "verify-ca", "verify-full"} and not any(k == "ssl" for k, _ in kept):
+        kept.append(("ssl", "require"))
+    new_q = urlencode(kept)
+    print(urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_q, parsed.fragment)), end="")
+PYEOF
+    }
+    for _tool_db_var in MAILCLI_DATABASE_URL ACCOUNTINGCLI_DATABASE_URL DOCCLI_DATABASE_URL TOOL_DATABASE_URL; do
+        _raw_url="${!_tool_db_var:-}"
+        if [ -z "$_raw_url" ]; then
+            continue
+        fi
+        # Always run the translator. It's idempotent: a URL without `sslmode`
+        # comes back unchanged. We compare before/after to decide whether to
+        # log the rewrite.
+        _translated_url="$(_strip_sslmode_for_asyncpg "$_raw_url")"
+        if [ -n "$_translated_url" ] && [ "$_translated_url" != "$_raw_url" ]; then
+            export "$_tool_db_var=$_translated_url"
+            log_info "Rewrote $_tool_db_var DSN: sslmode → asyncpg ssl=require"
+        fi
+    done
+    unset _tool_db_var _raw_url _translated_url
 
     # Keep local restarts aligned with accountingcli-first routing.
     export ACCOUNTING_XERO_SOURCE="${ACCOUNTING_XERO_SOURCE:-tool}"
