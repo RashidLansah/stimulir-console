@@ -176,6 +176,14 @@ class UsageEvent(Base):
     request_id = Column(String(255), nullable=True)
     extra_metadata = Column("metadata", JSONB, nullable=False, default=dict)
 
+    # Autumn billing idempotency. `metered_at` is set on successful
+    # `autumn_service.track_feature` for this row; the meter helper skips
+    # any row with metered_at != NULL. `metered_error_at` records the
+    # timestamp of the last failed Autumn call so the backfill can decide
+    # whether to retry.
+    metered_at = Column(DateTime(timezone=True), nullable=True)
+    metered_error_at = Column(DateTime(timezone=True), nullable=True)
+
     business_profile = relationship("app.models.task.BusinessProfile")
     api_key = relationship("ApiKey")
 
