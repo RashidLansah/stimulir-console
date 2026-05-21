@@ -350,13 +350,14 @@ async def test_revoke_api_key_confirmed_emits_api_keys_table_refresh(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_add_byok_credential_pending_confirmation_envelope(monkeypatch):
-    """Without confirmation, the capability emits a pending_confirmation
-    card. Args carry only `provider` and `label` — no secret, by design.
-    The capability handler refuses to accept any credential field."""
-    _patch_invocation_creator(monkeypatch)
-    _patch_agent_action(monkeypatch)
+async def test_add_byok_credential_opens_form_card_without_confirmation_step():
+    """The capability is non-mutating — calling it just renders a
+    masked form card. There's no pending_confirmation pre-step because
+    the form's Submit button IS the explicit confirmation gesture and
+    no state changes until the form POSTs to /workspace/byok.
 
+    Compare to e.g. ``revoke_api_key`` which DOES require confirmation
+    because the capability itself mutates DB state on execution."""
     db = _FakeDB()
     invocation, result = await cg.execute_capability(
         db=db,
@@ -372,10 +373,16 @@ async def test_add_byok_credential_pending_confirmation_envelope(monkeypatch):
         confirmed=False,
     )
 
-    assert invocation.status == "pending_confirmation"
+    # Bypasses the confirmation step → goes straight to completion + form card.
+    assert invocation.status == "completed"
     cards = result.get("cards") or []
-    pending = next((c for c in cards if c.get("type") == "pending_confirmation"), None)
-    assert pending is not None
+    # No pending_confirmation card.
+    assert not any(c.get("type") == "pending_confirmation" for c in cards), cards
+    # The form card is there.
+    form = next((c for c in cards if c.get("type") == "byok_add_form"), None)
+    assert form is not None
+    assert form["payload"]["provider"] == "openai"
+    assert form["payload"]["default_label"] == "team"
 
 
 @pytest.mark.asyncio
@@ -666,16 +673,29 @@ def test_all_five_capabilities_are_registered():
 
 
 def test_mutating_capabilities_require_confirmation():
+    """Capabilities that mutate DB state on execution require an
+    explicit confirmation chip. ``add_byok_credential`` is excluded
+    because its capability call is non-mutating — it only opens a
+    form card; the actual write happens at /workspace/byok where the
+    form posts, and the Submit button is the user's explicit
+    confirmation gesture."""
     mutating = (
         "stimulir_console.create_api_key",
         "stimulir_console.revoke_api_key",
-        "stimulir_console.add_byok_credential",
         "stimulir_console.disable_byok_credential",
     )
     for key in mutating:
         definition = cg.CAPABILITY_REGISTRY[key]
         assert definition.requires_confirmation is True, f"{key} should require confirmation"
         assert definition.mutates is True, f"{key} should be marked mutates=True"
+
+    # add_byok_credential is non-mutating + no-confirmation: the form
+    # card is the confirmation surface; the REST endpoint that the
+    # form POSTs to does its own audit logging.
+    add_def = cg.CAPABILITY_REGISTRY["stimulir_console.add_byok_credential"]
+    assert add_def.requires_confirmation is False
+    assert add_def.mutates is False
+    assert add_def.audit_level == "high", "form-open should still be a high-audit event"
 
     list_def = cg.CAPABILITY_REGISTRY["stimulir_console.list_byok_credentials"]
     assert list_def.requires_confirmation is False

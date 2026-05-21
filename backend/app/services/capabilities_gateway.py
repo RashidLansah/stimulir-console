@@ -2509,12 +2509,17 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
             "about the result via a follow-up byok_grid refresh card."
         ),
         domains=("engineering_ops",),
-        mutates=True,
-        # Form-collect mode (no secret) is non-mutating — it just renders a card.
-        # The mutation happens when the form submits to the REST endpoint.
-        # requires_confirmation stays True so the confirmation chip wraps the
-        # form open (model can't surprise-open it).
-        requires_confirmation=True,
+        # The capability call is non-mutating — it just opens a form card.
+        # The actual mutation (encrypting + storing the secret) happens
+        # when the user submits the form to /api/v1/workspace/byok, and
+        # that REST endpoint runs its own audit chain. Reflect that here:
+        # `mutates=False` + `requires_confirmation=False` skip the
+        # pending_confirmation card so the user sees the form card
+        # immediately — the Submit button on the form is the explicit
+        # confirmation gesture. If the form was opened by mistake, the
+        # user dismisses it; no state changed.
+        mutates=False,
+        requires_confirmation=False,
         audit_level="high",
         ext_app_supported=True,
         input_schema=_object_schema(
