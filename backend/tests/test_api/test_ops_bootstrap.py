@@ -117,15 +117,20 @@ def test_build_empty_state_prompts_returns_up_to_nine_domain_examples_for_active
     labels = [prompt.label for prompt in prompts]
 
     assert len(prompts) <= 9
-    assert len(prompts) == 7
+    # P0.7 engineering chips: HybrIE compute admin starters prepended (5),
+    # followed by the most-relevant original engineering chips. The defaults[:9]
+    # cap silently drops the tail (sync-linear, review-blockers, task-status).
+    assert len(prompts) == 9
     assert labels == [
+        "Issue HybrIE API key",
+        "Add OpenAI key",
+        "List API keys",
+        "HybrIE usage this month",
+        "List BYOK credentials",
         "PR review queue",
         "Deploy status",
         "Engineering overview",
         "Integration status",
-        "Task status",
-        "Sync Linear",
-        "Review blockers",
     ]
 
 

@@ -1,0 +1,679 @@
+"""Tests for the P0.7 Stimulir Console capability handlers.
+
+Drives each handler through ``capabilities_gateway.execute_capability``:
+
+- First call (``confirmed=False``) — capability returns the framework
+  ``pending_confirmation`` envelope.
+- Second call (``confirmed=True``) — handler runs and emits the right card
+  type with workspace data.
+
+The BYOK add tests also assert that the plaintext secret is never echoed
+back into the response payload.
+"""
+
+from __future__ import annotations
+
+import importlib
+import sys
+import types
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID, uuid4
+
+import pytest
+
+
+# ---------------------------------------------------------------------------
+# Pre-import stubs — match the pattern used in test_capabilities_gateway_*.
+# Without these, importing the gateway pulls in posthog / supabase / openpyxl
+# which are unavailable in the test environment.
+# ---------------------------------------------------------------------------
+
+
+class _FakePosthogClient:
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def shutdown(self) -> None:
+        return None
+
+
+class _FakePosthogContext:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+sys.modules.setdefault(
+    "posthog",
+    types.SimpleNamespace(
+        Posthog=_FakePosthogClient,
+        new_context=lambda: _FakePosthogContext(),
+        identify_context=lambda *args, **kwargs: None,
+    ),
+)
+sys.modules.setdefault(
+    "supabase",
+    types.SimpleNamespace(
+        create_client=lambda *args, **kwargs: None,
+        Client=object,
+    ),
+)
+sys.modules.setdefault(
+    "openpyxl",
+    types.SimpleNamespace(
+        Workbook=object,
+        styles=types.SimpleNamespace(Alignment=object, Font=object),
+    ),
+)
+sys.modules.setdefault(
+    "openpyxl.styles",
+    types.SimpleNamespace(Alignment=object, Font=object),
+)
+
+
+cg = importlib.import_module("app.services.capabilities_gateway")
+workspace_api_keys_api = cg.workspace_api_keys_api
+workspace_byok_api = cg.workspace_byok_api
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+TEST_USER_ID = "11111111-1111-1111-1111-111111111111"
+TEST_BP_ID = "22222222-2222-2222-2222-222222222222"
+
+
+def _make_invocation(*, capability_key: str) -> SimpleNamespace:
+    """Lightweight stand-in for the SQLAlchemy ``CapabilityInvocation`` row.
+
+    The gateway only ever mutates ``status``, ``ui_state``, ``result``,
+    ``completed_at``, ``confirmed_at``, ``step_number`` — all attribute writes
+    not lookups, so SimpleNamespace is enough.
+    """
+    return SimpleNamespace(
+        id=uuid4(),
+        capability_key=capability_key,
+        scope={"businessProfileId": TEST_BP_ID},
+        args={},
+        ui_state={},
+        result={},
+        status="running",
+        completed_at=None,
+        confirmed_at=None,
+        step_number=0,
+        error=None,
+    )
+
+
+class _FakeDB:
+    """Minimal AsyncSession stub used to drive the gateway."""
+
+    def __init__(self) -> None:
+        self.flush = AsyncMock()
+        self.add = MagicMock()
+        self.commit = AsyncMock()
+        self.refresh = AsyncMock()
+        self._execute_side_effects: list = []
+        self.execute = AsyncMock(side_effect=self._dispatch_execute)
+
+    async def _dispatch_execute(self, stmt):
+        if not self._execute_side_effects:
+            return MagicMock()
+        value = self._execute_side_effects.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+class _ScalarResult:
+    def __init__(self, value=None) -> None:
+        self._value = value
+
+    def scalar_one_or_none(self):
+        return self._value
+
+
+def _scope_for_test(bp_id: str = TEST_BP_ID) -> SimpleNamespace:
+    return SimpleNamespace(business_profile_id=UUID(bp_id), profile=None)
+
+
+def _patch_invocation_creator(monkeypatch) -> list[SimpleNamespace]:
+    """Skip the real ``_create_invocation`` DB write — return a SimpleNamespace."""
+    created: list[SimpleNamespace] = []
+
+    async def _fake_create_invocation(*, db, current_user, capability_key, scope, args, **kwargs):
+        invocation = _make_invocation(capability_key=capability_key)
+        invocation.scope = scope
+        invocation.args = args
+        created.append(invocation)
+        return invocation
+
+    monkeypatch.setattr(cg, "_create_invocation", _fake_create_invocation)
+    return created
+
+
+def _patch_agent_action(monkeypatch) -> None:
+    """The framework writes an ``AgentAction`` row on first call for confirmation
+    flow. Stub the constructor + db.add so it doesn't try to hit a real DB."""
+
+    def _fake_build_agent_action(**kwargs):
+        return SimpleNamespace(
+            id=uuid4(),
+            status="pending",
+            reviewed_by=None,
+            reviewed_at=None,
+            executed_at=None,
+            execution_result=None,
+        )
+
+    monkeypatch.setattr(cg, "_build_agent_action", _fake_build_agent_action)
+
+
+# ===========================================================================
+# create_api_key
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_create_api_key_pending_confirmation_envelope(monkeypatch):
+    _patch_invocation_creator(monkeypatch)
+    _patch_agent_action(monkeypatch)
+
+    db = _FakeDB()
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID, "email": "test@example.com"},
+        key="stimulir_console.create_api_key",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={"name": "ci-key", "env": "prod", "ip_allowlist": []},
+        authorized_scope=_scope_for_test(),
+        confirmed=False,
+    )
+
+    assert invocation.status == "pending_confirmation"
+    assert result["success"] is False
+    assert "requiresConfirmation" in result
+    cards = result.get("cards") or []
+    assert any(card.get("type") == "pending_confirmation" for card in cards)
+
+
+@pytest.mark.asyncio
+async def test_create_api_key_confirmed_emits_api_key_created_card(monkeypatch):
+    _patch_invocation_creator(monkeypatch)
+
+    plaintext = "hyb_abcdefghijklmno"
+    api_key_id = uuid4()
+    created_at = datetime.now(timezone.utc)
+
+    async def _fake_create(payload, **kwargs):
+        return SimpleNamespace(
+            model_dump=lambda mode="json": {
+                "id": str(api_key_id),
+                "name": payload.name,
+                "env": payload.env,
+                "prefix": "hyb_abcdef",
+                "key": plaintext,
+                "ip_allowlist": list(payload.ip_allowlist or []),
+                "created_at": created_at.isoformat(),
+            }
+        )
+
+    monkeypatch.setattr(workspace_api_keys_api, "create_api_key", _fake_create)
+
+    db = _FakeDB()
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID, "email": "test@example.com"},
+        key="stimulir_console.create_api_key",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={"name": "ci-key", "env": "prod", "ip_allowlist": []},
+        authorized_scope=_scope_for_test(),
+        confirmed=True,
+    )
+
+    assert invocation.status == "completed"
+    assert result["success"] is True
+    cards = result.get("cards") or []
+    assert len(cards) >= 1
+    api_key_card = next((c for c in cards if c.get("type") == "api_key_created"), None)
+    assert api_key_card is not None, f"Expected api_key_created card, got {cards}"
+    payload = api_key_card.get("payload") or {}
+    # Renderer prop names (AccessKeyRevealOnce)
+    assert payload.get("api_key_id") == str(api_key_id)
+    assert payload.get("secret") == plaintext
+    # Task spec keys
+    assert payload.get("id") == str(api_key_id)
+    assert payload.get("key") == plaintext
+    assert payload.get("prefix") == "hyb_abcdef"
+    assert payload.get("env") == "prod"
+
+
+# ===========================================================================
+# revoke_api_key
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_revoke_api_key_pending_confirmation_envelope(monkeypatch):
+    _patch_invocation_creator(monkeypatch)
+    _patch_agent_action(monkeypatch)
+
+    db = _FakeDB()
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID},
+        key="stimulir_console.revoke_api_key",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={"api_key_id": str(uuid4())},
+        authorized_scope=_scope_for_test(),
+        confirmed=False,
+    )
+
+    assert invocation.status == "pending_confirmation"
+    assert result["success"] is False
+    assert "requiresConfirmation" in result
+
+
+@pytest.mark.asyncio
+async def test_revoke_api_key_confirmed_emits_api_keys_table_refresh(monkeypatch):
+    _patch_invocation_creator(monkeypatch)
+
+    api_key_id = uuid4()
+    revoked_at = datetime.now(timezone.utc)
+
+    async def _fake_revoke(*, request, api_key_id, x_business_profile_id, db, current_user):
+        return SimpleNamespace(
+            model_dump=lambda mode="json": {
+                "success": True,
+                "id": str(api_key_id),
+                "revoked_at": revoked_at.isoformat(),
+            }
+        )
+
+    async def _fake_list(*, request, include_revoked, x_business_profile_id, db, current_user):
+        return SimpleNamespace(
+            model_dump=lambda mode="json": {
+                "api_keys": [
+                    {
+                        "id": str(api_key_id),
+                        "name": "ci-key",
+                        "env": "prod",
+                        "prefix": "hyb_abcdef",
+                        "ip_allowlist": [],
+                        "status": "revoked",
+                        "created_at": revoked_at.isoformat(),
+                        "last_used_at": None,
+                        "revoked_at": revoked_at.isoformat(),
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(workspace_api_keys_api, "revoke_api_key", _fake_revoke)
+    monkeypatch.setattr(workspace_api_keys_api, "list_api_keys", _fake_list)
+
+    db = _FakeDB()
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID},
+        key="stimulir_console.revoke_api_key",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={"api_key_id": str(api_key_id)},
+        authorized_scope=_scope_for_test(),
+        confirmed=True,
+    )
+
+    assert invocation.status == "completed"
+    assert result["success"] is True
+    assert result["data"]["id"] == str(api_key_id)
+    cards = result.get("cards") or []
+    refresh_card = next((c for c in cards if c.get("type") == "api_keys_table"), None)
+    assert refresh_card is not None, f"Expected api_keys_table refresh card, got {cards}"
+    rows = refresh_card.get("payload", {}).get("rows") or []
+    assert len(rows) == 1
+    assert rows[0]["status"] == "revoked"
+
+
+# ===========================================================================
+# add_byok_credential
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_add_byok_credential_pending_confirmation_envelope(monkeypatch):
+    _patch_invocation_creator(monkeypatch)
+    _patch_agent_action(monkeypatch)
+
+    db = _FakeDB()
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID},
+        key="stimulir_console.add_byok_credential",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={
+            "provider": "openai",
+            "label": "team",
+            "secret": "sk-real-secret-1234",
+        },
+        authorized_scope=_scope_for_test(),
+        confirmed=False,
+    )
+
+    assert invocation.status == "pending_confirmation"
+    cards = result.get("cards") or []
+    # The pending_confirmation card must not echo the secret.
+    serialized = str(result)
+    assert "sk-real-secret-1234" not in serialized.replace(str(invocation.args), "")
+    # Card payload is {invocationId, message} — no args echo.
+    pending = next((c for c in cards if c.get("type") == "pending_confirmation"), None)
+    assert pending is not None
+    assert "sk-real-secret-1234" not in str(pending.get("payload") or {})
+
+
+@pytest.mark.asyncio
+async def test_add_byok_credential_confirmed_emits_byok_grid_and_redacts_secret(monkeypatch):
+    _patch_invocation_creator(monkeypatch)
+
+    credential_id = uuid4()
+    created_at = datetime.now(timezone.utc)
+
+    async def _fake_create(payload, **kwargs):
+        return SimpleNamespace(
+            model_dump=lambda mode="json": {
+                "id": str(credential_id),
+                "provider": payload.provider,
+                "label": payload.label,
+                "status": "active",
+                "last_verified_at": None,
+                "last_error": None,
+                "created_at": created_at.isoformat(),
+            }
+        )
+
+    async def _fake_list(*, request, x_business_profile_id, db, current_user):
+        return SimpleNamespace(
+            model_dump=lambda mode="json": {
+                "credentials": [
+                    {
+                        "id": str(credential_id),
+                        "provider": "openai",
+                        "label": "team",
+                        "status": "active",
+                        "last_verified_at": None,
+                        "last_error": None,
+                        "created_at": created_at.isoformat(),
+                    }
+                ],
+                "by_provider": [
+                    {
+                        "provider": "openai",
+                        "credential": {
+                            "id": str(credential_id),
+                            "provider": "openai",
+                            "label": "team",
+                            "status": "active",
+                            "last_verified_at": None,
+                            "last_error": None,
+                            "created_at": created_at.isoformat(),
+                        },
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr(workspace_byok_api, "create_byok_credential", _fake_create)
+    monkeypatch.setattr(workspace_byok_api, "list_byok_credentials", _fake_list)
+
+    db = _FakeDB()
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID},
+        key="stimulir_console.add_byok_credential",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={
+            "provider": "openai",
+            "label": "team",
+            "secret": "sk-real-secret-1234",
+            "scopes": [],
+            "metadata": {"note": "ci"},
+        },
+        authorized_scope=_scope_for_test(),
+        confirmed=True,
+    )
+
+    assert invocation.status == "completed"
+    assert result["success"] is True
+    # CRITICAL: the plaintext secret must never leak into ANY response surface
+    # — not data, not cards, not uiActions. Assert against the full response.
+    assert "sk-real-secret-1234" not in str(result)
+    assert "sk-real-secret-1234" not in str(result["data"])
+    assert "secret" not in (result.get("data") or {})
+    assert "encrypted_secret" not in (result.get("data") or {})
+    cards = result.get("cards") or []
+    byok_card = next((c for c in cards if c.get("type") == "byok_grid"), None)
+    assert byok_card is not None
+    payload = byok_card.get("payload") or {}
+    providers = payload.get("providers") or []
+    assert len(providers) == 1
+    assert providers[0]["provider"] == "openai"
+    assert providers[0]["status"] == "active"
+
+
+# ===========================================================================
+# list_byok_credentials
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_list_byok_credentials_emits_byok_grid_without_confirmation(monkeypatch):
+    _patch_invocation_creator(monkeypatch)
+
+    credential_id = uuid4()
+    created_at = datetime.now(timezone.utc)
+
+    async def _fake_list(*, request, x_business_profile_id, db, current_user):
+        return SimpleNamespace(
+            model_dump=lambda mode="json": {
+                "credentials": [
+                    {
+                        "id": str(credential_id),
+                        "provider": "google_gemini",
+                        "label": "gemini-prod",
+                        "status": "active",
+                        "last_verified_at": None,
+                        "last_error": None,
+                        "created_at": created_at.isoformat(),
+                    }
+                ],
+                "by_provider": [
+                    {
+                        "provider": "google_gemini",
+                        "credential": {
+                            "id": str(credential_id),
+                            "provider": "google_gemini",
+                            "label": "gemini-prod",
+                            "status": "active",
+                            "last_verified_at": None,
+                            "last_error": None,
+                            "created_at": created_at.isoformat(),
+                        },
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr(workspace_byok_api, "list_byok_credentials", _fake_list)
+
+    db = _FakeDB()
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID},
+        key="stimulir_console.list_byok_credentials",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={},
+        authorized_scope=_scope_for_test(),
+        confirmed=False,
+    )
+
+    # Read-only — no confirmation, runs straight through.
+    assert invocation.status == "completed"
+    assert result["success"] is True
+    cards = result.get("cards") or []
+    byok_card = next((c for c in cards if c.get("type") == "byok_grid"), None)
+    assert byok_card is not None
+    providers = (byok_card.get("payload") or {}).get("providers") or []
+    # Renderer alias: google_gemini → gemini
+    assert providers and providers[0]["provider"] == "gemini"
+
+
+# ===========================================================================
+# disable_byok_credential
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_disable_byok_credential_pending_confirmation_envelope(monkeypatch):
+    _patch_invocation_creator(monkeypatch)
+    _patch_agent_action(monkeypatch)
+
+    db = _FakeDB()
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID},
+        key="stimulir_console.disable_byok_credential",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={"credential_id": str(uuid4())},
+        authorized_scope=_scope_for_test(),
+        confirmed=False,
+    )
+
+    assert invocation.status == "pending_confirmation"
+    assert result["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_disable_byok_credential_confirmed_sets_status_and_refreshes_card(monkeypatch):
+    _patch_invocation_creator(monkeypatch)
+
+    credential_id = uuid4()
+    disabled_row = SimpleNamespace(
+        id=credential_id,
+        provider="mistral",
+        label="mistral-prod",
+        status="active",
+        disabled_at=None,
+        updated_at=datetime.now(timezone.utc),
+        last_verified_at=None,
+        last_error=None,
+    )
+
+    async def _fake_list(*, request, x_business_profile_id, db, current_user):
+        return SimpleNamespace(
+            model_dump=lambda mode="json": {
+                "credentials": [
+                    {
+                        "id": str(credential_id),
+                        "provider": "mistral",
+                        "label": "mistral-prod",
+                        "status": "disabled",
+                        "last_verified_at": None,
+                        "last_error": None,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ],
+                "by_provider": [
+                    {
+                        "provider": "mistral",
+                        "credential": {
+                            "id": str(credential_id),
+                            "provider": "mistral",
+                            "label": "mistral-prod",
+                            "status": "disabled",
+                            "last_verified_at": None,
+                            "last_error": None,
+                            "created_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr(workspace_byok_api, "list_byok_credentials", _fake_list)
+
+    db = _FakeDB()
+    # First execute: select the row by (id, business_profile_id).
+    db._execute_side_effects = [_ScalarResult(disabled_row)]
+
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID},
+        key="stimulir_console.disable_byok_credential",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={"credential_id": str(credential_id)},
+        authorized_scope=_scope_for_test(),
+        confirmed=True,
+    )
+
+    assert invocation.status == "completed"
+    assert result["success"] is True
+    assert result["data"]["id"] == str(credential_id)
+    assert result["data"]["status"] == "disabled"
+    assert result["data"]["disabled_at"] is not None
+    # Row mutation actually applied.
+    assert disabled_row.status == "disabled"
+    assert disabled_row.disabled_at is not None
+    cards = result.get("cards") or []
+    byok_card = next((c for c in cards if c.get("type") == "byok_grid"), None)
+    assert byok_card is not None
+    providers = (byok_card.get("payload") or {}).get("providers") or []
+    assert providers and providers[0]["status"] == "disabled"
+
+
+# ===========================================================================
+# Registry / dispatch contract
+# ===========================================================================
+
+
+def test_all_five_capabilities_are_registered():
+    keys = (
+        "stimulir_console.create_api_key",
+        "stimulir_console.revoke_api_key",
+        "stimulir_console.add_byok_credential",
+        "stimulir_console.list_byok_credentials",
+        "stimulir_console.disable_byok_credential",
+    )
+    for key in keys:
+        assert key in cg.CAPABILITY_REGISTRY, f"{key} missing from CAPABILITY_REGISTRY"
+        assert key in cg.CAPABILITY_HANDLERS, f"{key} missing from CAPABILITY_HANDLERS"
+
+
+def test_mutating_capabilities_require_confirmation():
+    mutating = (
+        "stimulir_console.create_api_key",
+        "stimulir_console.revoke_api_key",
+        "stimulir_console.add_byok_credential",
+        "stimulir_console.disable_byok_credential",
+    )
+    for key in mutating:
+        definition = cg.CAPABILITY_REGISTRY[key]
+        assert definition.requires_confirmation is True, f"{key} should require confirmation"
+        assert definition.mutates is True, f"{key} should be marked mutates=True"
+
+    list_def = cg.CAPABILITY_REGISTRY["stimulir_console.list_byok_credentials"]
+    assert list_def.requires_confirmation is False
+    assert list_def.mutates is False

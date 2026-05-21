@@ -36,12 +36,14 @@ from app.api.v1 import tasks as tasks_api
 from app.api.v1 import tool_mail as tool_mail_api
 from app.api.v1 import usage_events as usage_events_api
 from app.api.v1 import workspace_api_keys as workspace_api_keys_api
+from app.api.v1 import workspace_byok as workspace_byok_api
 from app.api.business_scope import BusinessScope
 from app.core.auth import AuthService
 from app.core.config import settings
 from app.models.agent_actions import AgentAction, ActionStatus
 from app.models.capability_invocation import CapabilityInvocation
 from app.models.context import ContextRequest, ContextRequestStatus
+from app.models.engineering_compute import ByokCredential
 from app.models.engineering_ops import EngineeringIntegrationConfig, LinearIssue
 from app.models.growth import (
     DemandSignal,
@@ -2431,6 +2433,146 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
                 "points": {"type": "array"},
                 "totals": {"type": "object"},
                 "meta": {"type": "object"},
+            }
+        ),
+    ),
+    "stimulir_console.create_api_key": CapabilityDefinition(
+        key="stimulir_console.create_api_key",
+        kind="action",
+        title="Create workspace API key",
+        description=(
+            "Mint a new Stimulir-issued API key for the active workspace. The plaintext "
+            "secret is revealed once via an api_key_created card; subsequent reads expose only the prefix."
+        ),
+        domains=("engineering_ops",),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "name": {"type": "string", "minLength": 1, "maxLength": 255},
+                "env": {"type": "string", "enum": ["prod", "staging", "dev"]},
+                "ip_allowlist": {"type": "array", "items": {"type": "string"}},
+            },
+            required=("name",),
+        ),
+        output_schema=_object_schema(
+            {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "env": {"type": "string"},
+                "prefix": {"type": "string"},
+                "key": {"type": "string"},
+                "created_at": {"type": "string"},
+                "ip_allowlist": {"type": "array"},
+            }
+        ),
+    ),
+    "stimulir_console.revoke_api_key": CapabilityDefinition(
+        key="stimulir_console.revoke_api_key",
+        kind="action",
+        title="Revoke workspace API key",
+        description=(
+            "Soft-revoke a Stimulir-issued API key for the active workspace. Idempotent: "
+            "already-revoked keys return the existing revoked_at timestamp."
+        ),
+        domains=("engineering_ops",),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "api_key_id": {"type": "string"},
+            },
+            required=("api_key_id",),
+        ),
+        output_schema=_object_schema(
+            {
+                "id": {"type": "string"},
+                "revoked_at": {"type": "string"},
+            }
+        ),
+    ),
+    "stimulir_console.add_byok_credential": CapabilityDefinition(
+        key="stimulir_console.add_byok_credential",
+        kind="action",
+        title="Add BYOK credential",
+        description=(
+            "Encrypt + store a customer-provided vendor credential (OpenAI, Anthropic, Gemini, "
+            "Mistral, ...) for direct-routed inference. The plaintext secret never leaves the server."
+        ),
+        domains=("engineering_ops",),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "provider": {"type": "string"},
+                "label": {"type": "string", "minLength": 1, "maxLength": 255},
+                "secret": {"type": "string", "minLength": 1},
+                "scopes": {"type": "array", "items": {"type": "string"}},
+                "metadata": {"type": "object"},
+            },
+            required=("provider", "label", "secret"),
+        ),
+        output_schema=_object_schema(
+            {
+                "id": {"type": "string"},
+                "provider": {"type": "string"},
+                "label": {"type": "string"},
+                "status": {"type": "string"},
+                "created_at": {"type": "string"},
+            }
+        ),
+    ),
+    "stimulir_console.list_byok_credentials": CapabilityDefinition(
+        key="stimulir_console.list_byok_credentials",
+        kind="query",
+        title="List BYOK credentials",
+        description=(
+            "List vendor BYOK credentials for the active workspace and emit a byok_grid card "
+            "with the latest credential per provider."
+        ),
+        domains=("engineering_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema(
+            {
+                "credentials": {"type": "array"},
+                "by_provider": {"type": "array"},
+            }
+        ),
+    ),
+    "stimulir_console.disable_byok_credential": CapabilityDefinition(
+        key="stimulir_console.disable_byok_credential",
+        kind="action",
+        title="Disable BYOK credential",
+        description=(
+            "Disable a vendor BYOK credential for the active workspace. The row is preserved with "
+            "status=disabled + disabled_at set; subsequent inference routing skips disabled credentials."
+        ),
+        domains=("engineering_ops",),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "credential_id": {"type": "string"},
+            },
+            required=("credential_id",),
+        ),
+        output_schema=_object_schema(
+            {
+                "id": {"type": "string"},
+                "status": {"type": "string"},
+                "disabled_at": {"type": "string"},
             }
         ),
     ),
@@ -12169,6 +12311,463 @@ async def _handle_stimulir_console_usage_summary(
     }
 
 
+# ---------------------------------------------------------------------------
+# Engineering compute platform (P0.7) mutating handlers — frame the action
+# behind the requires_confirmation flow handled by execute_capability.
+# ---------------------------------------------------------------------------
+
+
+# Renderer expects `'openai' | 'anthropic' | 'gemini' | 'mistral'`. The DB
+# stores `google_gemini` (canonical provider slug shared with vendor connectors).
+# Map for the BYOKGrid card payload only.
+_BYOK_RENDERER_PROVIDER_ALIASES: dict[str, str] = {
+    "google_gemini": "gemini",
+}
+
+_BYOK_RENDERER_PROVIDER_LABELS: dict[str, str] = {
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "google_gemini": "Google Gemini",
+    "mistral": "Mistral",
+    "aws_bedrock": "AWS Bedrock",
+    "azure_openai": "Azure OpenAI",
+    "together_ai": "Together AI",
+    "nebius": "Nebius",
+}
+
+
+def _byok_renderer_provider_key(provider: str) -> str:
+    normalized = str(provider or "").strip().lower()
+    return _BYOK_RENDERER_PROVIDER_ALIASES.get(normalized, normalized)
+
+
+def _byok_renderer_status(status: str | None) -> str:
+    normalized = str(status or "").strip().lower()
+    if normalized in {"active", "disabled", "invalid"}:
+        return normalized
+    return "not_configured"
+
+
+def _byok_grid_card_payload(
+    *,
+    business_profile_id: UUID,
+    credentials: list[dict[str, Any]],
+    by_provider: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Render the BYOKGrid card payload from the workspace_byok list response.
+
+    Matches the prop contract of
+    ``frontend/desktop/src/components/ext-apps/engineering-compute/BYOKGrid.tsx``.
+    The data envelope keeps the full ``credentials`` + ``by_provider`` arrays
+    for downstream consumers; only ``providers`` feeds the renderer.
+    """
+    tiles: list[dict[str, Any]] = []
+    for group in by_provider or []:
+        if not isinstance(group, dict):
+            continue
+        credential = group.get("credential") or {}
+        provider_slug = str(group.get("provider") or credential.get("provider") or "").strip().lower()
+        if not provider_slug:
+            continue
+        tiles.append(
+            {
+                "provider": _byok_renderer_provider_key(provider_slug),
+                "label": _BYOK_RENDERER_PROVIDER_LABELS.get(
+                    provider_slug,
+                    str(credential.get("label") or provider_slug.replace("_", " ").title()),
+                ),
+                "status": _byok_renderer_status(credential.get("status")),
+                "last_verified_at": credential.get("last_verified_at"),
+                "last_error": credential.get("last_error"),
+                "logo_url": None,
+            }
+        )
+    return {
+        "providers": tiles,
+        "credentials": credentials,
+        "by_provider": by_provider,
+        "business_profile_id": str(business_profile_id),
+    }
+
+
+def _api_keys_table_card_rows(api_keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Shape API key rows for the AccessKeysTable renderer."""
+    rows: list[dict[str, Any]] = []
+    for row in api_keys or []:
+        if not isinstance(row, dict):
+            continue
+        rows.append(
+            {
+                "id": row.get("id"),
+                "name": row.get("name"),
+                "env": row.get("env"),
+                "prefix": row.get("prefix"),
+                "created_by": "",
+                "last_used_at": row.get("last_used_at"),
+                "status": row.get("status"),
+            }
+        )
+    return rows
+
+
+async def _refresh_api_keys_card_payload(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    business_profile_id: UUID,
+) -> dict[str, Any]:
+    """Re-fetch all API keys and shape the api_keys_table card payload."""
+    response = await workspace_api_keys_api.list_api_keys(
+        request=None,  # type: ignore[arg-type]
+        include_revoked=True,
+        x_business_profile_id=str(business_profile_id),
+        db=db,
+        current_user=current_user,
+    )
+    payload = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
+    api_keys = payload.get("api_keys") or []
+    rows = _api_keys_table_card_rows(api_keys)
+    return {
+        "rows": rows,
+        "include_revoked": True,
+        "business_profile_id": str(business_profile_id),
+    }
+
+
+async def _refresh_byok_grid_card_payload(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    business_profile_id: UUID,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Re-fetch BYOK credentials and shape the byok_grid card payload."""
+    response = await workspace_byok_api.list_byok_credentials(
+        request=None,  # type: ignore[arg-type]
+        x_business_profile_id=str(business_profile_id),
+        db=db,
+        current_user=current_user,
+    )
+    summary = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
+    credentials = summary.get("credentials") or []
+    by_provider = summary.get("by_provider") or []
+    card_payload = _byok_grid_card_payload(
+        business_profile_id=business_profile_id,
+        credentials=credentials,
+        by_provider=by_provider,
+    )
+    return summary, card_payload
+
+
+async def _handle_stimulir_console_create_api_key(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.create_api_key")
+    name = str(args.get("name") or "").strip()
+    if not name:
+        raise CapabilityExecutionError("name is required to create an API key", status_code=422)
+    env = str(args.get("env") or "prod").strip().lower()
+    if env not in {"prod", "staging", "dev"}:
+        raise CapabilityExecutionError(
+            "env must be one of prod, staging, dev",
+            status_code=422,
+        )
+    raw_allowlist = args.get("ip_allowlist") or args.get("ipAllowlist") or []
+    if not isinstance(raw_allowlist, list):
+        raise CapabilityExecutionError("ip_allowlist must be an array of strings", status_code=422)
+    ip_allowlist = [str(entry).strip() for entry in raw_allowlist if str(entry or "").strip()]
+
+    try:
+        response = await workspace_api_keys_api.create_api_key(
+            payload=workspace_api_keys_api.ApiKeyCreateIn(
+                name=name,
+                env=env,  # type: ignore[arg-type]
+                ip_allowlist=ip_allowlist,
+            ),
+            request=None,  # type: ignore[arg-type]
+            x_business_profile_id=str(tenant_scope.business_profile_id),
+            db=db,
+            current_user=current_user,
+        )
+    except HTTPException as exc:
+        raise CapabilityExecutionError(str(exc.detail), status_code=exc.status_code) from exc
+
+    created = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
+    api_key_id = str(created.get("id") or "")
+    plaintext = str(created.get("key") or "")
+    prefix = str(created.get("prefix") or "")
+    created_at = created.get("created_at")
+    # Renderer (AccessKeyRevealOnce) reads `api_key_id` + `secret`. The task
+    # contract also calls out `id` + `key` — emit both so either consumer wins.
+    card_payload = {
+        "api_key_id": api_key_id,
+        "id": api_key_id,
+        "name": created.get("name"),
+        "env": created.get("env"),
+        "prefix": prefix,
+        "secret": plaintext,
+        "key": plaintext,
+        "created_at": created_at,
+        "ip_allowlist": list(created.get("ip_allowlist") or []),
+    }
+    logger.info(
+        "stimulir_console.create_api_key minted business_profile_id=%s api_key_id=%s env=%s",
+        tenant_scope.business_profile_id,
+        api_key_id,
+        env,
+    )
+    return {
+        "success": True,
+        "data": created,
+        "cards": [
+            {
+                "type": "api_key_created",
+                "status": "complete",
+                "payload": card_payload,
+                "props": card_payload,
+            }
+        ],
+        "uiActions": [_toast("success", f"API key '{name}' issued.")],
+    }
+
+
+async def _handle_stimulir_console_revoke_api_key(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.revoke_api_key")
+    raw_id = str(args.get("api_key_id") or args.get("apiKeyId") or "").strip()
+    if not raw_id:
+        raise CapabilityExecutionError("api_key_id is required to revoke an API key", status_code=422)
+    try:
+        api_key_uuid = UUID(raw_id)
+    except (TypeError, ValueError) as exc:
+        raise CapabilityExecutionError(f"Invalid api_key_id: {raw_id!r}", status_code=422) from exc
+
+    try:
+        response = await workspace_api_keys_api.revoke_api_key(
+            request=None,  # type: ignore[arg-type]
+            api_key_id=api_key_uuid,
+            x_business_profile_id=str(tenant_scope.business_profile_id),
+            db=db,
+            current_user=current_user,
+        )
+    except HTTPException as exc:
+        raise CapabilityExecutionError(str(exc.detail), status_code=exc.status_code) from exc
+
+    revoked = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
+    revoked_at = revoked.get("revoked_at")
+    refresh_payload = await _refresh_api_keys_card_payload(
+        db=db,
+        current_user=current_user,
+        business_profile_id=tenant_scope.business_profile_id,
+    )
+    logger.info(
+        "stimulir_console.revoke_api_key business_profile_id=%s api_key_id=%s",
+        tenant_scope.business_profile_id,
+        api_key_uuid,
+    )
+    return {
+        "success": True,
+        "data": {"id": str(api_key_uuid), "revoked_at": revoked_at},
+        "cards": [
+            {
+                "type": "api_keys_table",
+                "status": "complete",
+                "payload": refresh_payload,
+                "props": refresh_payload,
+            }
+        ],
+        "uiActions": [_toast("success", "API key revoked.")],
+    }
+
+
+async def _handle_stimulir_console_add_byok_credential(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.add_byok_credential")
+    provider = str(args.get("provider") or "").strip().lower()
+    label = str(args.get("label") or "").strip()
+    secret = str(args.get("secret") or "")
+    if not provider:
+        raise CapabilityExecutionError("provider is required", status_code=422)
+    if provider not in workspace_byok_api.ALLOWED_PROVIDERS:
+        raise CapabilityExecutionError(
+            f"Unknown BYOK provider: {provider!r}",
+            status_code=422,
+        )
+    if not label:
+        raise CapabilityExecutionError("label is required", status_code=422)
+    if not secret:
+        raise CapabilityExecutionError("secret is required", status_code=422)
+    raw_scopes = args.get("scopes") or []
+    if not isinstance(raw_scopes, list):
+        raise CapabilityExecutionError("scopes must be an array of strings", status_code=422)
+    scopes = [str(item).strip() for item in raw_scopes if str(item or "").strip()]
+    metadata = args.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        raise CapabilityExecutionError("metadata must be an object", status_code=422)
+
+    try:
+        response = await workspace_byok_api.create_byok_credential(
+            payload=workspace_byok_api.ByokCreateIn(
+                provider=provider,
+                label=label,
+                secret=secret,
+                scopes=scopes,
+                metadata=metadata,
+            ),
+            request=None,  # type: ignore[arg-type]
+            x_business_profile_id=str(tenant_scope.business_profile_id),
+            db=db,
+            current_user=current_user,
+        )
+    except HTTPException as exc:
+        raise CapabilityExecutionError(str(exc.detail), status_code=exc.status_code) from exc
+
+    created = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
+    # Defensive: the BYOK route response model already excludes the secret,
+    # but we strip both common keys here to guarantee no plaintext leakage.
+    safe_data = {k: v for k, v in dict(created).items() if k not in {"secret", "encrypted_secret"}}
+    _, refresh_payload = await _refresh_byok_grid_card_payload(
+        db=db,
+        current_user=current_user,
+        business_profile_id=tenant_scope.business_profile_id,
+    )
+    logger.info(
+        "stimulir_console.add_byok_credential business_profile_id=%s credential_id=%s provider=%s",
+        tenant_scope.business_profile_id,
+        safe_data.get("id"),
+        provider,
+    )
+    return {
+        "success": True,
+        "data": safe_data,
+        "cards": [
+            {
+                "type": "byok_grid",
+                "status": "complete",
+                "payload": refresh_payload,
+                "props": refresh_payload,
+            }
+        ],
+        "uiActions": [_toast("success", f"BYOK credential '{label}' stored for {provider}.")],
+    }
+
+
+async def _handle_stimulir_console_list_byok_credentials(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.list_byok_credentials")
+    summary, refresh_payload = await _refresh_byok_grid_card_payload(
+        db=db,
+        current_user=current_user,
+        business_profile_id=tenant_scope.business_profile_id,
+    )
+    return {
+        "success": True,
+        "data": {
+            "credentials": summary.get("credentials") or [],
+            "by_provider": summary.get("by_provider") or [],
+        },
+        "cards": [
+            {
+                "type": "byok_grid",
+                "status": "complete",
+                "payload": refresh_payload,
+                "props": refresh_payload,
+            }
+        ],
+    }
+
+
+async def _handle_stimulir_console_disable_byok_credential(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.disable_byok_credential")
+    raw_id = str(args.get("credential_id") or args.get("credentialId") or "").strip()
+    if not raw_id:
+        raise CapabilityExecutionError("credential_id is required", status_code=422)
+    try:
+        credential_uuid = UUID(raw_id)
+    except (TypeError, ValueError) as exc:
+        raise CapabilityExecutionError(f"Invalid credential_id: {raw_id!r}", status_code=422) from exc
+
+    result = await db.execute(
+        select(ByokCredential).where(
+            ByokCredential.id == credential_uuid,
+            ByokCredential.business_profile_id == tenant_scope.business_profile_id,
+        )
+    )
+    row = result.scalar_one_or_none()
+    if row is None:
+        raise CapabilityExecutionError("BYOK credential not found", status_code=404)
+
+    now_utc = datetime.utcnow()
+    if row.status != "disabled":
+        row.status = "disabled"
+        row.disabled_at = now_utc
+        row.updated_at = now_utc
+        await db.flush()
+    else:
+        # Idempotent: re-disable returns the existing disabled_at without rewriting.
+        if row.disabled_at is None:
+            row.disabled_at = now_utc
+            await db.flush()
+
+    disabled_at = row.disabled_at.isoformat() if row.disabled_at else None
+    _, refresh_payload = await _refresh_byok_grid_card_payload(
+        db=db,
+        current_user=current_user,
+        business_profile_id=tenant_scope.business_profile_id,
+    )
+    logger.info(
+        "stimulir_console.disable_byok_credential business_profile_id=%s credential_id=%s",
+        tenant_scope.business_profile_id,
+        credential_uuid,
+    )
+    return {
+        "success": True,
+        "data": {
+            "id": str(credential_uuid),
+            "status": "disabled",
+            "disabled_at": disabled_at,
+        },
+        "cards": [
+            {
+                "type": "byok_grid",
+                "status": "complete",
+                "payload": refresh_payload,
+                "props": refresh_payload,
+            }
+        ],
+        "uiActions": [_toast("success", "BYOK credential disabled.")],
+    }
+
+
 
 CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "list_tasks": _handle_list_tasks,
@@ -12283,6 +12882,11 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "send_via_email": _handle_send_via_email,
     "stimulir_console.list_api_keys": _handle_stimulir_console_list_api_keys,
     "stimulir_console.usage_summary": _handle_stimulir_console_usage_summary,
+    "stimulir_console.create_api_key": _handle_stimulir_console_create_api_key,
+    "stimulir_console.revoke_api_key": _handle_stimulir_console_revoke_api_key,
+    "stimulir_console.add_byok_credential": _handle_stimulir_console_add_byok_credential,
+    "stimulir_console.list_byok_credentials": _handle_stimulir_console_list_byok_credentials,
+    "stimulir_console.disable_byok_credential": _handle_stimulir_console_disable_byok_credential,
 }
 
 

@@ -27,6 +27,7 @@ from app.api.v1 import (
     growth,
     growth_bulk_upload,
     google_workspace,
+    inference_proxy,
     integrations,
     licenses,
     ops,
@@ -110,6 +111,8 @@ api_router.include_router(licenses.router, tags=["licenses"])
 api_router.include_router(workspace_api_keys.router)
 api_router.include_router(workspace_byok.router)
 api_router.include_router(usage_events.router)
+# OpenAI-compatible inference proxy (P0.7) — the OpenRouter-equivalent endpoint.
+api_router.include_router(inference_proxy.router)
 api_router.include_router(
     choreo_orchestrate_api.router,
     prefix="/choreo-orchestrate",
