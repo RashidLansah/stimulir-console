@@ -127,6 +127,8 @@ def render_capability_manifest(
         "Treat Google Calendar meeting invites/events as calendar actions, not recurring schedules. Use schedule capabilities only for repeated automated prompt replays.",
         "For one-off meeting or calendar invite requests, prefer `create_google_calendar_event` via the normal tool-intent flow.",
         "If a one-off calendar request depends on Google Workspace auth and the connection is pending, missing, or needs reconnect, prefer `connect_integration` for `google_workspace` or `get_google_workspace_status` instead of replying with prose-only refusal.",
+        # Hard security rule — applies to every capability that touches credentials.
+        "SECRET HANDLING: NEVER ask the user for an API key, password, token, OAuth secret, or any other credential in chat. NEVER include such a value in a tool_intent payload. For BYOK credentials, ALWAYS emit `stimulir_console.add_byok_credential` with only `provider` (and optionally `label`) — OMIT `secret`. The capability opens a masked form card client-side; the user enters the credential into a password-masked field that POSTs straight to the encrypted store. The secret never enters chat history, never enters your context, never appears in any tool-call telemetry. If the user pastes a key into chat anyway, refuse to repeat it, do not store it, and re-open the form card.",
     ]
     if any(str(row.get("key") or "") == "send_via_email" for row in rows):
         lines.append(

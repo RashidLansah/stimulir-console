@@ -12,7 +12,8 @@
 - "Create an API key called 'staging' for staging"
 - "List my API keys"
 - "Revoke the staging key"
-- "Add my OpenAI key sk-abc... call it 'team'"
+- "Add my OpenAI key" (the form card collects the secret — do not paste it in chat)
+- "Add my OpenAI key for the team" (provider=openai, label=team — form opens for the secret)
 - "Store my Anthropic key for production"
 - "List my BYOK credentials"
 - "Show my provider keys"
@@ -41,8 +42,14 @@ The five mutating capabilities require confirmation; the framework emits a
   - Soft-revokes (sets `revoked_at = now()`). Idempotent.
   - Args: `{api_key_id: string (UUID)}`
 - `stimulir_console.add_byok_credential`
-  - Encrypts + stores the vendor secret server-side. The secret is **never** returned.
-  - Args: `{provider: string, label: string, secret: string, scopes?: string[], metadata?: object}`
+  - Opens a masked `byok_add_form` card client-side. The user enters the
+    secret into a password-masked input that POSTs straight to
+    `/api/v1/workspace/byok` — the plaintext **never** touches chat,
+    your context, the LLM logs, or any tool-call telemetry.
+  - Args (NO secret field — omitting it is the WHOLE POINT):
+    `{provider: string, label?: string, scopes?: string[], metadata?: object}`
+  - If the user pastes a secret into chat, REFUSE to repeat it, REFUSE to
+    include it in the tool_intent, and re-open the form card instead.
 - `stimulir_console.disable_byok_credential`
   - Sets `status = 'disabled'` + `disabled_at = now()`. Preserves the row for audit.
   - Args: `{credential_id: string (UUID)}`
@@ -72,8 +79,11 @@ The five mutating capabilities require confirmation; the framework emits a
 - **`provider`**: Allowed values (lower-snake) are
   `openai`, `anthropic`, `google_gemini`, `mistral`, `aws_bedrock`, `azure_openai`,
   `together_ai`, `nebius`. Map "gemini" / "google gemini" / "google_gemini" → `google_gemini`.
-- **`secret`**: Carry the user-supplied plaintext through unchanged. Do **not** echo
-  it back in prose; the confirmation card handles user-facing review.
+- **`secret`**: NEVER include this field in the tool_intent. The
+  `byok_add_form` card collects it from the user via a password-masked
+  field and POSTs directly to the encrypted store. If the user paste a
+  secret in chat, do not repeat it, do not store it, do not include it
+  in any tool args.
 - **`api_key_id` / `credential_id`**: Resolve from prior chat context. If the user
   says "revoke the staging key" and the previous turn rendered an `api_keys_table`,
   pick the row with `env: 'staging'` and `status: 'active'`.
@@ -100,11 +110,16 @@ This skill uses **tool_intents**.
 {"tool_intents": [{"tool": "stimulir_console.revoke_api_key", "args": {"api_key_id": "<uuid>"}}]}
 ```
 
-### Add a BYOK credential
+### Add a BYOK credential — open form card (NEVER include a secret)
 
 ```json
-{"tool_intents": [{"tool": "stimulir_console.add_byok_credential", "args": {"provider": "openai", "label": "team", "secret": "sk-..."}}]}
+{"tool_intents": [{"tool": "stimulir_console.add_byok_credential", "args": {"provider": "openai", "label": "team"}}]}
 ```
+
+The args MUST omit `secret`. The capability opens a masked form card; the
+user types the secret into a password-masked input that POSTs straight to
+the encrypted store. If the user pastes their key in chat, refuse to
+echo it and re-emit the same tool_intent to open the form.
 
 ### List BYOK credentials
 

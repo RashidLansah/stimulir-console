@@ -58,12 +58,14 @@ import {
   AccessKeysTable,
   AccessKeyRevealOnce,
   BYOKGrid,
+  BYOKAddForm,
   DeploymentModesOverview,
   UsageChart,
   UsageTable,
   type AccessKeysTableProps,
   type AccessKeyRevealOnceProps,
   type BYOKGridProps,
+  type BYOKAddFormProps,
   type UsageChartProps,
   type UsageTableProps,
 } from '@/components/ext-apps/engineering-compute';
@@ -119,6 +121,7 @@ function cardIcon(card: RuntimeExtAppCard) {
   if (card.type === 'api_keys_table') return KeyRound;
   if (card.type === 'api_key_created') return Eye;
   if (card.type === 'byok_grid') return Layers;
+  if (card.type === 'byok_add_form') return KeyRound;
   if (card.type === 'deployment_modes_overview') return Cloud;
   if (card.type === 'usage_chart') return LineChartIcon;
   if (card.type === 'usage_table') return Table2;
@@ -1521,6 +1524,9 @@ function EmbeddedCardBody({
       ) : null}
       {card.type === 'byok_grid' ? (
         <BYOKGrid {...(card.payload as unknown as BYOKGridProps)} />
+      ) : null}
+      {card.type === 'byok_add_form' ? (
+        <BYOKAddForm {...(card.payload as unknown as BYOKAddFormProps)} />
       ) : null}
       {card.type === 'deployment_modes_overview' ? (
         <DeploymentModesOverview compact />

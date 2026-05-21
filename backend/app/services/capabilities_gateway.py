@@ -2500,31 +2500,44 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         kind="action",
         title="Add BYOK credential",
         description=(
-            "Encrypt + store a customer-provided vendor credential (OpenAI, Anthropic, Gemini, "
-            "Mistral, ...) for direct-routed inference. The plaintext secret never leaves the server."
+            "Open a masked form card to collect a customer-provided vendor credential "
+            "(OpenAI, Anthropic, Gemini, Mistral, ...). The secret is entered directly "
+            "into the form and POSTed to the encrypted store — it MUST NEVER pass through "
+            "chat or the LLM context. Call this capability with only `provider` (and "
+            "optionally `label`) — OMIT `secret` so the form opens. The form collects "
+            "the secret client-side and stores it via the REST endpoint; the chat learns "
+            "about the result via a follow-up byok_grid refresh card."
         ),
         domains=("engineering_ops",),
         mutates=True,
+        # Form-collect mode (no secret) is non-mutating — it just renders a card.
+        # The mutation happens when the form submits to the REST endpoint.
+        # requires_confirmation stays True so the confirmation chip wraps the
+        # form open (model can't surprise-open it).
         requires_confirmation=True,
         audit_level="high",
         ext_app_supported=True,
         input_schema=_object_schema(
             {
                 "provider": {"type": "string"},
-                "label": {"type": "string", "minLength": 1, "maxLength": 255},
-                "secret": {"type": "string", "minLength": 1},
+                "label": {"type": "string", "maxLength": 255},
+                # `secret` is INTENTIONALLY not in the schema as accepted input.
+                # The LLM must never include a secret in a tool_intent payload;
+                # the form card collects it and POSTs directly to the REST
+                # endpoint at /api/v1/workspace/byok. Any `secret` field in
+                # args will be rejected by the handler (see below).
                 "scopes": {"type": "array", "items": {"type": "string"}},
                 "metadata": {"type": "object"},
             },
-            required=("provider", "label", "secret"),
+            # Only provider is required to open the form pre-filled. Label is
+            # optional — the form supplies a default if missing.
+            required=("provider",),
         ),
         output_schema=_object_schema(
             {
-                "id": {"type": "string"},
+                "form_opened": {"type": "boolean"},
                 "provider": {"type": "string"},
-                "label": {"type": "string"},
-                "status": {"type": "string"},
-                "created_at": {"type": "string"},
+                "default_label": {"type": "string"},
             }
         ),
     ),
@@ -12614,10 +12627,23 @@ async def _handle_stimulir_console_add_byok_credential(
     authorized_scope: BusinessScope | None,
     **_: Any,
 ) -> dict[str, Any]:
+    """Open a masked BYOK form card.
+
+    **Security invariant**: this handler MUST NEVER accept a `secret`
+    field in `args`. The plaintext credential is collected client-side
+    by the rendered `byok_add_form` card and POSTed directly to
+    ``/api/v1/workspace/byok`` — it never passes through the LLM
+    context, never lands in chat history, never appears in any model
+    tool-call telemetry.
+
+    The handler's job is to validate the provider, suggest a default
+    label, and emit the form card. The actual store happens server-side
+    when the user submits the form.
+    """
     tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.add_byok_credential")
     provider = str(args.get("provider") or "").strip().lower()
     label = str(args.get("label") or "").strip()
-    secret = str(args.get("secret") or "")
+
     if not provider:
         raise CapabilityExecutionError("provider is required", status_code=422)
     if provider not in workspace_byok_api.ALLOWED_PROVIDERS:
@@ -12625,62 +12651,76 @@ async def _handle_stimulir_console_add_byok_credential(
             f"Unknown BYOK provider: {provider!r}",
             status_code=422,
         )
-    if not label:
-        raise CapabilityExecutionError("label is required", status_code=422)
-    if not secret:
-        raise CapabilityExecutionError("secret is required", status_code=422)
+
+    # Hard reject any attempt to pass a plaintext secret through the
+    # capability gateway. This is a defence-in-depth check — the input
+    # schema already excludes `secret`, but a malicious / buggy model
+    # could still try to attach it. We refuse with 400 and log the
+    # attempt (without logging the secret itself).
+    if any(k in args for k in ("secret", "api_key", "token", "credential", "key")):
+        leaked_keys = sorted({k for k in args if k in ("secret", "api_key", "token", "credential", "key")})
+        logger.warning(
+            "stimulir_console.add_byok_credential rejected: caller attempted to "
+            "include credential field(s) %s in args. Secrets must be collected "
+            "by the byok_add_form card client-side. business_profile_id=%s provider=%s",
+            leaked_keys,
+            tenant_scope.business_profile_id,
+            provider,
+        )
+        raise CapabilityExecutionError(
+            "Refusing to accept a secret through chat. Open the BYOK form "
+            "card (omit the secret field) so the user enters the credential "
+            "into a masked input that POSTs straight to the encrypted store.",
+            status_code=400,
+        )
+
+    # Default label if the LLM didn't infer one — keeps the form minimal.
+    default_label = label or "default"
+
     raw_scopes = args.get("scopes") or []
     if not isinstance(raw_scopes, list):
         raise CapabilityExecutionError("scopes must be an array of strings", status_code=422)
     scopes = [str(item).strip() for item in raw_scopes if str(item or "").strip()]
+
     metadata = args.get("metadata") or {}
     if not isinstance(metadata, dict):
         raise CapabilityExecutionError("metadata must be an object", status_code=422)
 
-    try:
-        response = await workspace_byok_api.create_byok_credential(
-            payload=workspace_byok_api.ByokCreateIn(
-                provider=provider,
-                label=label,
-                secret=secret,
-                scopes=scopes,
-                metadata=metadata,
-            ),
-            request=None,  # type: ignore[arg-type]
-            x_business_profile_id=str(tenant_scope.business_profile_id),
-            db=db,
-            current_user=current_user,
-        )
-    except HTTPException as exc:
-        raise CapabilityExecutionError(str(exc.detail), status_code=exc.status_code) from exc
-
-    created = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
-    # Defensive: the BYOK route response model already excludes the secret,
-    # but we strip both common keys here to guarantee no plaintext leakage.
-    safe_data = {k: v for k, v in dict(created).items() if k not in {"secret", "encrypted_secret"}}
-    _, refresh_payload = await _refresh_byok_grid_card_payload(
-        db=db,
-        current_user=current_user,
-        business_profile_id=tenant_scope.business_profile_id,
-    )
+    # Form card payload. The frontend `BYOKAddForm` component renders the
+    # provider as fixed (pre-filled, non-editable to enforce the LLM's
+    # intent), the label as editable text, and the secret as a
+    # password-masked input. On submit, the card POSTs directly to
+    # /api/v1/workspace/byok — the chat orchestrator never sees the
+    # secret, never even sees the submit.
+    form_payload: dict[str, Any] = {
+        "provider": provider,
+        "default_label": default_label,
+        "scopes": scopes,
+        "metadata": metadata,
+        "endpoint": "/api/v1/workspace/byok",
+        "business_profile_id": str(tenant_scope.business_profile_id),
+    }
     logger.info(
-        "stimulir_console.add_byok_credential business_profile_id=%s credential_id=%s provider=%s",
+        "stimulir_console.add_byok_credential opened form card business_profile_id=%s provider=%s",
         tenant_scope.business_profile_id,
-        safe_data.get("id"),
         provider,
     )
     return {
         "success": True,
-        "data": safe_data,
+        "data": {
+            "form_opened": True,
+            "provider": provider,
+            "default_label": default_label,
+        },
         "cards": [
             {
-                "type": "byok_grid",
+                "type": "byok_add_form",
                 "status": "complete",
-                "payload": refresh_payload,
-                "props": refresh_payload,
+                "payload": form_payload,
+                "props": form_payload,
             }
         ],
-        "uiActions": [_toast("success", f"BYOK credential '{label}' stored for {provider}.")],
+        "uiActions": [],
     }
 
 

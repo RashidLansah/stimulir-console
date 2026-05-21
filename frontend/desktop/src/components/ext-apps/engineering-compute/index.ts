@@ -4,6 +4,7 @@
 //   api_keys_table              -> AccessKeysTable
 //   api_key_created             -> AccessKeyRevealOnce
 //   byok_grid                   -> BYOKGrid
+//   byok_add_form               -> BYOKAddForm (secret-collection card)
 //   usage_chart                 -> UsageChart
 //   usage_table                 -> UsageTable
 //   deployment_modes_overview   -> DeploymentModesOverview
@@ -29,6 +30,9 @@ export type {
   BYOKProviderStatus,
 } from './BYOKGrid';
 
+export { BYOKAddForm } from './BYOKAddForm';
+export type { BYOKAddFormProps, BYOKAddFormProvider } from './BYOKAddForm';
+
 export { UsageChart } from './UsageChart';
 export type {
   UsageChartProps,
@@ -52,6 +56,7 @@ export type { DeploymentModesOverviewProps } from './DeploymentModesOverview';
 import type { AccessKeysTableProps } from './AccessKeysTable';
 import type { AccessKeyRevealOnceProps } from './AccessKeyRevealOnce';
 import type { BYOKGridProps } from './BYOKGrid';
+import type { BYOKAddFormProps } from './BYOKAddForm';
 import type { UsageChartProps } from './UsageChart';
 import type { UsageTableProps } from './UsageTable';
 import type { DeploymentModesOverviewProps } from './DeploymentModesOverview';
@@ -66,6 +71,7 @@ export type EngineeringComputeCard =
   | { type: 'api_keys_table'; props: AccessKeysTableProps }
   | { type: 'api_key_created'; props: AccessKeyRevealOnceProps }
   | { type: 'byok_grid'; props: BYOKGridProps }
+  | { type: 'byok_add_form'; props: BYOKAddFormProps }
   | { type: 'usage_chart'; props: UsageChartProps }
   | { type: 'usage_table'; props: UsageTableProps }
   | { type: 'deployment_modes_overview'; props: DeploymentModesOverviewProps };

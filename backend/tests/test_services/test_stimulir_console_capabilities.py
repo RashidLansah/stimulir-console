@@ -351,6 +351,9 @@ async def test_revoke_api_key_confirmed_emits_api_keys_table_refresh(monkeypatch
 
 @pytest.mark.asyncio
 async def test_add_byok_credential_pending_confirmation_envelope(monkeypatch):
+    """Without confirmation, the capability emits a pending_confirmation
+    card. Args carry only `provider` and `label` — no secret, by design.
+    The capability handler refuses to accept any credential field."""
     _patch_invocation_creator(monkeypatch)
     _patch_agent_action(monkeypatch)
 
@@ -364,7 +367,6 @@ async def test_add_byok_credential_pending_confirmation_envelope(monkeypatch):
         args={
             "provider": "openai",
             "label": "team",
-            "secret": "sk-real-secret-1234",
         },
         authorized_scope=_scope_for_test(),
         confirmed=False,
@@ -372,68 +374,17 @@ async def test_add_byok_credential_pending_confirmation_envelope(monkeypatch):
 
     assert invocation.status == "pending_confirmation"
     cards = result.get("cards") or []
-    # The pending_confirmation card must not echo the secret.
-    serialized = str(result)
-    assert "sk-real-secret-1234" not in serialized.replace(str(invocation.args), "")
-    # Card payload is {invocationId, message} — no args echo.
     pending = next((c for c in cards if c.get("type") == "pending_confirmation"), None)
     assert pending is not None
-    assert "sk-real-secret-1234" not in str(pending.get("payload") or {})
 
 
 @pytest.mark.asyncio
-async def test_add_byok_credential_confirmed_emits_byok_grid_and_redacts_secret(monkeypatch):
-    _patch_invocation_creator(monkeypatch)
-
-    credential_id = uuid4()
-    created_at = datetime.now(timezone.utc)
-
-    async def _fake_create(payload, **kwargs):
-        return SimpleNamespace(
-            model_dump=lambda mode="json": {
-                "id": str(credential_id),
-                "provider": payload.provider,
-                "label": payload.label,
-                "status": "active",
-                "last_verified_at": None,
-                "last_error": None,
-                "created_at": created_at.isoformat(),
-            }
-        )
-
-    async def _fake_list(*, request, x_business_profile_id, db, current_user):
-        return SimpleNamespace(
-            model_dump=lambda mode="json": {
-                "credentials": [
-                    {
-                        "id": str(credential_id),
-                        "provider": "openai",
-                        "label": "team",
-                        "status": "active",
-                        "last_verified_at": None,
-                        "last_error": None,
-                        "created_at": created_at.isoformat(),
-                    }
-                ],
-                "by_provider": [
-                    {
-                        "provider": "openai",
-                        "credential": {
-                            "id": str(credential_id),
-                            "provider": "openai",
-                            "label": "team",
-                            "status": "active",
-                            "last_verified_at": None,
-                            "last_error": None,
-                            "created_at": created_at.isoformat(),
-                        },
-                    }
-                ],
-            }
-        )
-
-    monkeypatch.setattr(workspace_byok_api, "create_byok_credential", _fake_create)
-    monkeypatch.setattr(workspace_byok_api, "list_byok_credentials", _fake_list)
+async def test_add_byok_credential_confirmed_emits_byok_add_form_card():
+    """Confirmed call returns a `byok_add_form` card — NOT a stored
+    credential. The card is rendered client-side and collects the
+    secret via a masked input that POSTs directly to /workspace/byok.
+    The capability does NOT touch the DB.
+    """
 
     db = _FakeDB()
     invocation, result = await cg.execute_capability(
@@ -445,9 +396,6 @@ async def test_add_byok_credential_confirmed_emits_byok_grid_and_redacts_secret(
         args={
             "provider": "openai",
             "label": "team",
-            "secret": "sk-real-secret-1234",
-            "scopes": [],
-            "metadata": {"note": "ci"},
         },
         authorized_scope=_scope_for_test(),
         confirmed=True,
@@ -455,20 +403,75 @@ async def test_add_byok_credential_confirmed_emits_byok_grid_and_redacts_secret(
 
     assert invocation.status == "completed"
     assert result["success"] is True
-    # CRITICAL: the plaintext secret must never leak into ANY response surface
-    # — not data, not cards, not uiActions. Assert against the full response.
-    assert "sk-real-secret-1234" not in str(result)
-    assert "sk-real-secret-1234" not in str(result["data"])
-    assert "secret" not in (result.get("data") or {})
-    assert "encrypted_secret" not in (result.get("data") or {})
+    assert result["data"]["form_opened"] is True
+    assert result["data"]["provider"] == "openai"
+    assert result["data"]["default_label"] == "team"
+
     cards = result.get("cards") or []
-    byok_card = next((c for c in cards if c.get("type") == "byok_grid"), None)
-    assert byok_card is not None
-    payload = byok_card.get("payload") or {}
-    providers = payload.get("providers") or []
-    assert len(providers) == 1
-    assert providers[0]["provider"] == "openai"
-    assert providers[0]["status"] == "active"
+    form_card = next((c for c in cards if c.get("type") == "byok_add_form"), None)
+    assert form_card is not None
+    payload = form_card.get("payload") or {}
+    assert payload["provider"] == "openai"
+    assert payload["default_label"] == "team"
+    assert payload["endpoint"] == "/api/v1/workspace/byok"
+    # No credential is created — no byok_grid in this card list.
+    assert not any(c.get("type") == "byok_grid" for c in cards)
+
+
+@pytest.mark.asyncio
+async def test_add_byok_credential_rejects_secret_in_args():
+    """Defence-in-depth: the handler must REFUSE any attempt to pass a
+    secret through the capability gateway. The schema excludes the
+    field, but a buggy or malicious caller could still try to include
+    it. The gateway wraps `CapabilityExecutionError` in `HTTPException(400)`;
+    the test catches that and asserts on the detail. No card is
+    rendered and no DB write happens (the handler raises before any of
+    those side effects)."""
+    from fastapi import HTTPException
+
+    db = _FakeDB()
+    for leaked_field in ("secret", "api_key", "token", "credential", "key"):
+        with pytest.raises(HTTPException) as exc_info:
+            await cg.execute_capability(
+                db=db,
+                request=SimpleNamespace(),
+                current_user={"id": TEST_USER_ID},
+                key="stimulir_console.add_byok_credential",
+                scope={"businessProfileId": TEST_BP_ID},
+                args={"provider": "openai", "label": "team", leaked_field: "sk-leaked-value"},
+                authorized_scope=_scope_for_test(),
+                confirmed=True,
+            )
+        assert exc_info.value.status_code == 400
+        # The message must reference the form card so the LLM learns the
+        # right pattern from the error itself.
+        assert "form card" in str(exc_info.value.detail).lower()
+        # The exception's detail must not echo the leaked value.
+        assert "sk-leaked-value" not in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_add_byok_credential_default_label_when_omitted():
+    """When the LLM emits only `provider`, the form card uses a sensible
+    default label so the user can submit immediately if they're happy
+    with "default"."""
+    db = _FakeDB()
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID},
+        key="stimulir_console.add_byok_credential",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={"provider": "anthropic"},
+        authorized_scope=_scope_for_test(),
+        confirmed=True,
+    )
+
+    assert invocation.status == "completed"
+    assert result["data"]["default_label"] == "default"
+    form_card = next(c for c in result["cards"] if c.get("type") == "byok_add_form")
+    assert form_card["payload"]["default_label"] == "default"
+    assert form_card["payload"]["provider"] == "anthropic"
 
 
 # ===========================================================================
