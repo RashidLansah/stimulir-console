@@ -118,10 +118,12 @@ def test_build_empty_state_prompts_returns_up_to_nine_domain_examples_for_active
 
     assert len(prompts) <= 9
     # P0.8 engineering chips: "Compare deployment modes" prepended for the
-    # BYOC coming-soon surface (visible-but-disabled), followed by the
-    # P0.7 HybrIE compute admin starters (5), then the most-relevant
-    # original engineering chips. The defaults[:9] cap silently drops the
-    # tail (sync-linear, review-blockers, task-status, integration-status).
+    # BYOC coming-soon surface, followed by the P0.7 HybrIE compute admin
+    # starters (5), then the most-relevant original engineering chips.
+    # "PR review queue" and "Deploy status" were removed (they pointed at
+    # placeholder behaviour with no real backing); the next chips in the
+    # ordering — Engineering overview, Integration status, Task status —
+    # now fill the slots up to the defaults[:9] cap.
     assert len(prompts) == 9
     assert labels == [
         "Compare deployment modes",
@@ -130,9 +132,9 @@ def test_build_empty_state_prompts_returns_up_to_nine_domain_examples_for_active
         "List API keys",
         "HybrIE usage this month",
         "List BYOK credentials",
-        "PR review queue",
-        "Deploy status",
         "Engineering overview",
+        "Integration status",
+        "Task status",
     ]
 
 

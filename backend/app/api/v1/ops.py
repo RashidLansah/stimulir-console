@@ -249,16 +249,6 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
             "prompt": "List my BYOK credentials.",
         },
         {
-            "key": "pr-review-queue",
-            "label": "PR review queue",
-            "prompt": "What PRs need review? Show me the open ones and flag any that are blocking.",
-        },
-        {
-            "key": "deploy-status",
-            "label": "Deploy status",
-            "prompt": "What's the current deployment status across environments? Any failed or pending deploys?",
-        },
-        {
             "key": "engineering-overview",
             "label": "Engineering overview",
             "prompt": "Give me a quick overview of engineering activity — open PRs and the current Linear backlog.",
