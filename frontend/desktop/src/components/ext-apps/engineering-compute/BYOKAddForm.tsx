@@ -4,6 +4,7 @@ import { Eye, EyeOff, KeyRound, Loader2, ShieldCheck } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
+import { capabilitiesApi, type CapabilityScope } from '@/lib/api/capabilities';
 import { cn } from '@/lib/utils';
 
 /**
@@ -22,6 +23,20 @@ export type BYOKAddFormProvider =
   | 'together_ai'
   | 'nebius';
 
+/**
+ * Metadata about a stored BYOK credential persisted back to
+ * `CapabilityInvocation.ui_state` via `POST /capabilities/ui-events`.
+ * **Never contains the plaintext secret** — it was sent straight to
+ * `/workspace/byok` and dropped from React state immediately.
+ */
+export interface BYOKStoredMarker {
+  id: string;
+  provider: string;
+  label: string;
+  status: string;
+  created_at: string;
+}
+
 export interface BYOKAddFormProps {
   /** Provider pre-filled by the LLM. The dropdown is intentionally non-editable. */
   provider: BYOKAddFormProvider;
@@ -35,6 +50,16 @@ export interface BYOKAddFormProps {
   endpoint?: string;
   /** Active business profile id (forwarded as `x-business-profile-id` header). */
   business_profile_id?: string;
+  /** Capability invocation this card belongs to — required to persist the
+   *  stored marker back to `ui_state` via `/capabilities/ui-events`. */
+  invocationId?: string;
+  /** Card identifier within the invocation — required for the ui-events POST. */
+  cardId?: string;
+  /** Capability scope — required for the ui-events POST. */
+  scope?: CapabilityScope;
+  /** When set, the form skips the fill-in view and renders a "credential
+   *  stored" summary. Populated by handle_ui_event after submit. */
+  stored?: BYOKStoredMarker;
   /** Called when the credential is stored successfully (id, status). */
   onStored?: (result: { id: string; provider: string; label: string; status: string }) => void;
   className?: string;
@@ -72,7 +97,9 @@ const SECRET_PLACEHOLDER: Record<BYOKAddFormProvider, string> = {
  * React state for the duration of the form, is sent over HTTPS to
  * `/api/v1/workspace/byok`, and is then dropped from state immediately
  * after submit. It is never echoed back to chat, never serialized into
- * a tool_intent, never passed to the LLM.
+ * a tool_intent, never passed to the LLM, and never reaches the
+ * `/capabilities/ui-events` persistence call — only the credential id,
+ * provider, label, and status are persisted.
  *
  * The card is opened by `stimulir_console.add_byok_credential` when
  * the LLM calls the capability with only `provider` (+ optional
@@ -86,6 +113,10 @@ export function BYOKAddForm({
   metadata = {},
   endpoint = '/api/v1/workspace/byok',
   business_profile_id,
+  invocationId,
+  cardId,
+  scope,
+  stored: persistedStored,
   onStored,
   className,
 }: BYOKAddFormProps) {
@@ -94,7 +125,18 @@ export function BYOKAddForm({
   const [secret, setSecret] = useState('');
   const [revealSecret, setRevealSecret] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [done, setDone] = useState<{ id: string; status: string } | null>(null);
+  // If the parent supplied a persisted `stored` marker, hydrate straight
+  // into the post-submit view.
+  const [done, setDone] = useState<{ id: string; status: string; label?: string; created_at?: string } | null>(
+    persistedStored
+      ? {
+          id: persistedStored.id,
+          status: persistedStored.status,
+          label: persistedStored.label,
+          created_at: persistedStored.created_at,
+        }
+      : null,
+  );
 
   const friendlyProvider = PROVIDER_LABELS[provider] ?? provider;
   const placeholder = SECRET_PLACEHOLDER[provider] ?? 'paste your API key';
@@ -125,18 +167,51 @@ export function BYOKAddForm({
       // Drop the secret from state IMMEDIATELY — even React's render
       // cycle should not see it again.
       setSecret('');
-      setDone({ id: String(data.id ?? ''), status: String(data.status ?? 'active') });
+      const credentialId = String(data.id ?? '');
+      const credentialStatus = String(data.status ?? 'active');
+      const credentialLabel = label.trim();
+      const created_at = String(data.created_at ?? new Date().toISOString());
+      setDone({ id: credentialId, status: credentialStatus, label: credentialLabel, created_at });
       addToast(
         `${friendlyProvider} key stored${data.status === 'invalid' ? ' (validation failed — check the key)' : ''}.`,
         data.status === 'invalid' ? 'error' : 'success',
         5000,
       );
       onStored?.({
-        id: String(data.id ?? ''),
+        id: credentialId,
         provider,
-        label: label.trim(),
-        status: String(data.status ?? 'active'),
+        label: credentialLabel,
+        status: credentialStatus,
       });
+
+      // Fire-and-forget persistence of the stored marker to ui_state so
+      // that a refresh / re-navigation hydrates this card directly into
+      // the post-submit view. **The plaintext secret is NEVER included.**
+      if (invocationId && cardId && scope) {
+        const persistedValues: { stored: BYOKStoredMarker } = {
+          stored: {
+            id: credentialId,
+            provider,
+            label: credentialLabel,
+            status: credentialStatus,
+            created_at,
+          },
+        };
+        try {
+          await capabilitiesApi.uiEvent({
+            invocationId,
+            scope,
+            eventType: 'submit',
+            cardId,
+            payload: { values: persistedValues },
+          });
+        } catch (uiEventErr) {
+          // Persistence is best-effort. The user already sees the stored
+          // view; a failed ui-events POST only means a refresh falls
+          // back to the form view. Log but do not surface to the user.
+          console.warn('[BYOKAddForm] failed to persist stored marker to ui_state', uiEventErr);
+        }
+      }
     } catch (err) {
       // Drop the secret from state on error too — if we failed to store
       // it, it should not linger in the browser.
@@ -173,6 +248,22 @@ export function BYOKAddForm({
             . The plaintext was never sent through chat.
           </CardDescription>
         </CardHeader>
+        {(done.label || done.created_at) && (
+          <CardContent>
+            <div className="grid grid-cols-2 gap-2 text-[11px]">
+              <div className="rounded-md border border-border bg-secondary/30 p-2">
+                <div className="text-muted-foreground">Label</div>
+                <div className="font-medium text-foreground">{done.label || '—'}</div>
+              </div>
+              <div className="rounded-md border border-border bg-secondary/30 p-2">
+                <div className="text-muted-foreground">Stored at</div>
+                <div className="font-medium text-foreground">
+                  {done.created_at ? formatTimestamp(done.created_at) : '—'}
+                </div>
+              </div>
+            </div>
+          </CardContent>
+        )}
       </Card>
     );
   }
@@ -305,4 +396,14 @@ function extractMessage(err: unknown): string | null {
     if (typeof e.message === 'string' && e.message.trim()) return e.message;
   }
   return null;
+}
+
+function formatTimestamp(value: string): string {
+  try {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return date.toLocaleString();
+  } catch {
+    return value;
+  }
 }

@@ -35,10 +35,15 @@ export type {
 } from './BYOKGrid';
 
 export { BYOKAddForm } from './BYOKAddForm';
-export type { BYOKAddFormProps, BYOKAddFormProvider } from './BYOKAddForm';
+export type { BYOKAddFormProps, BYOKAddFormProvider, BYOKStoredMarker } from './BYOKAddForm';
 
 export { ApiKeyCreateForm } from './ApiKeyCreateForm';
-export type { ApiKeyCreateFormProps, ApiKeyEnv as ApiKeyCreateEnv, ApiKeyResetPeriod } from './ApiKeyCreateForm';
+export type {
+  ApiKeyCreateFormProps,
+  ApiKeyEnv as ApiKeyCreateEnv,
+  ApiKeyResetPeriod,
+  ApiKeyMintedMarker,
+} from './ApiKeyCreateForm';
 
 export { UsageChart } from './UsageChart';
 export type {

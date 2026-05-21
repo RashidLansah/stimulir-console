@@ -66,11 +66,60 @@ import {
   type AccessKeysTableProps,
   type AccessKeyRevealOnceProps,
   type ApiKeyCreateFormProps,
+  type ApiKeyMintedMarker,
   type BYOKGridProps,
   type BYOKAddFormProps,
+  type BYOKStoredMarker,
   type UsageChartProps,
   type UsageTableProps,
 } from '@/components/ext-apps/engineering-compute';
+
+function readPersistedMinted(payload: Record<string, unknown> | undefined | null): ApiKeyMintedMarker | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const draftValues = (payload as Record<string, unknown>).draftValues;
+  if (!draftValues || typeof draftValues !== 'object') return undefined;
+  const minted = (draftValues as Record<string, unknown>).minted;
+  if (!minted || typeof minted !== 'object') return undefined;
+  const m = minted as Record<string, unknown>;
+  // Defensive validation — only accept the marker if it has the required
+  // shape. Anything else falls back to the form view.
+  if (typeof m.id !== 'string' || typeof m.name !== 'string' || typeof m.prefix !== 'string') {
+    return undefined;
+  }
+  const env = m.env;
+  if (env !== 'prod' && env !== 'staging' && env !== 'dev') return undefined;
+  return {
+    id: m.id,
+    name: m.name,
+    env,
+    prefix: m.prefix,
+    created_at: typeof m.created_at === 'string' ? m.created_at : '',
+  };
+}
+
+function readPersistedStored(payload: Record<string, unknown> | undefined | null): BYOKStoredMarker | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const draftValues = (payload as Record<string, unknown>).draftValues;
+  if (!draftValues || typeof draftValues !== 'object') return undefined;
+  const stored = (draftValues as Record<string, unknown>).stored;
+  if (!stored || typeof stored !== 'object') return undefined;
+  const s = stored as Record<string, unknown>;
+  if (
+    typeof s.id !== 'string' ||
+    typeof s.provider !== 'string' ||
+    typeof s.label !== 'string' ||
+    typeof s.status !== 'string'
+  ) {
+    return undefined;
+  }
+  return {
+    id: s.id,
+    provider: s.provider,
+    label: s.label,
+    status: s.status,
+    created_at: typeof s.created_at === 'string' ? s.created_at : '',
+  };
+}
 
 function runtimeCardKey(card: RuntimeExtAppCard): string {
   return `${card.invocationId}:${card.cardId}`;
@@ -1526,13 +1575,25 @@ function EmbeddedCardBody({
         <AccessKeyRevealOnce {...(card.payload as unknown as AccessKeyRevealOnceProps)} />
       ) : null}
       {card.type === 'api_key_create_form' ? (
-        <ApiKeyCreateForm {...(card.payload as unknown as ApiKeyCreateFormProps)} />
+        <ApiKeyCreateForm
+          {...(card.payload as unknown as ApiKeyCreateFormProps)}
+          invocationId={card.invocationId}
+          cardId={card.cardId}
+          scope={card.scope}
+          minted={readPersistedMinted(card.payload)}
+        />
       ) : null}
       {card.type === 'byok_grid' ? (
         <BYOKGrid {...(card.payload as unknown as BYOKGridProps)} />
       ) : null}
       {card.type === 'byok_add_form' ? (
-        <BYOKAddForm {...(card.payload as unknown as BYOKAddFormProps)} />
+        <BYOKAddForm
+          {...(card.payload as unknown as BYOKAddFormProps)}
+          invocationId={card.invocationId}
+          cardId={card.cardId}
+          scope={card.scope}
+          stored={readPersistedStored(card.payload)}
+        />
       ) : null}
       {card.type === 'deployment_modes_overview' ? (
         <DeploymentModesOverview compact />

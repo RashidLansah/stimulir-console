@@ -4,12 +4,28 @@ import { Eye, EyeOff, KeyRound, Loader2, ShieldCheck, Copy, Check } from 'lucide
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
+import { capabilitiesApi, type CapabilityScope } from '@/lib/api/capabilities';
 import { cn } from '@/lib/utils';
 
 import { mask } from './CopyableInline';
 
 export type ApiKeyEnv = 'prod' | 'staging' | 'dev';
 export type ApiKeyResetPeriod = 'daily' | 'weekly' | 'monthly';
+
+/**
+ * Metadata about a minted key persisted back to `CapabilityInvocation.ui_state`
+ * via `POST /capabilities/ui-events`. **Never contains the plaintext** — the
+ * secret is shown exactly once in the same-session reveal view and is gone
+ * after that. On refresh, only this metadata remains and the post-submit
+ * view renders a "key issued" summary without Copy / Reveal controls.
+ */
+export interface ApiKeyMintedMarker {
+  id: string;
+  name: string;
+  env: ApiKeyEnv;
+  prefix: string;
+  created_at: string;
+}
 
 export interface ApiKeyCreateFormProps {
   /** LLM-extracted defaults — every field is editable in the form. */
@@ -23,6 +39,17 @@ export interface ApiKeyCreateFormProps {
   endpoint?: string;
   /** Active business profile id (forwarded as `x-business-profile-id` header). */
   business_profile_id?: string;
+  /** Capability invocation this card belongs to — required to persist the
+   *  mint marker back to `ui_state` via `/capabilities/ui-events`. */
+  invocationId?: string;
+  /** Card identifier within the invocation — required for the ui-events POST. */
+  cardId?: string;
+  /** Capability scope — required for the ui-events POST. */
+  scope?: CapabilityScope;
+  /** When set, the form skips the fill-in view and renders a "key was
+   *  issued" summary (no plaintext — the reveal-once happened in the
+   *  original session). Populated by handle_ui_event after submit. */
+  minted?: ApiKeyMintedMarker;
   /** Called when the key is minted successfully. */
   onMinted?: (result: {
     id: string;
@@ -55,6 +82,22 @@ const EXPIRY_PRESETS: { label: string; days: number | null }[] = [
 ];
 
 /**
+ * Internal minted state — distinguishes the same-session reveal-once view
+ * (has `secret`) from the rehydrated-after-refresh view (no `secret`).
+ */
+interface MintedState {
+  id: string;
+  name: string;
+  env: ApiKeyEnv;
+  prefix: string;
+  /** Plaintext exists only in the SAME session immediately after submit.
+   *  Once the user refreshes the page, this is undefined and the post-submit
+   *  view hides the Copy / Reveal controls. */
+  secret?: string;
+  created_at?: string;
+}
+
+/**
  * API key minting form card.
  *
  * Opened by the `stimulir_console.create_api_key` capability when the
@@ -67,10 +110,14 @@ const EXPIRY_PRESETS: { label: string; days: number | null }[] = [
  *    `/api/v1/workspace/api-keys` directly.
  * 4. Response includes the plaintext — rendered inline via the
  *    "minted" view with prominent Copy + Hide toggle (revealed once).
+ * 5. A fire-and-forget follow-up POSTs the minted metadata (NO secret)
+ *    to `/capabilities/ui-events` so the post-submit state survives
+ *    a page refresh.
  *
  * The plaintext exists in exactly two places: the user's clipboard
  * and the encrypted store. It never enters chat history, never enters
- * the LLM context, never appears in tool-call telemetry.
+ * the LLM context, never appears in tool-call telemetry, and never
+ * reaches the ui-events endpoint.
  */
 export function ApiKeyCreateForm({
   name: initialName,
@@ -81,6 +128,10 @@ export function ApiKeyCreateForm({
   ip_allowlist = [],
   endpoint = '/api/v1/workspace/api-keys',
   business_profile_id,
+  invocationId,
+  cardId,
+  scope,
+  minted: persistedMinted,
   onMinted,
   className,
 }: ApiKeyCreateFormProps) {
@@ -99,13 +150,19 @@ export function ApiKeyCreateForm({
   );
 
   const [submitting, setSubmitting] = useState(false);
-  const [minted, setMinted] = useState<{
-    id: string;
-    name: string;
-    env: ApiKeyEnv;
-    prefix: string;
-    secret: string;
-  } | null>(null);
+  // If the parent supplied a persisted `minted` marker, hydrate straight
+  // into the post-submit view with the secret absent.
+  const [minted, setMinted] = useState<MintedState | null>(
+    persistedMinted
+      ? {
+          id: persistedMinted.id,
+          name: persistedMinted.name,
+          env: persistedMinted.env,
+          prefix: persistedMinted.prefix,
+          created_at: persistedMinted.created_at,
+        }
+      : null,
+  );
   // Hidden by default after mint. The user clicks "Reveal" to show
   // the plaintext — protects the value from shoulder-surfers and from
   // screen recordings that capture the post-submit state.
@@ -149,9 +206,40 @@ export function ApiKeyCreateForm({
         prefix: String(data.prefix ?? ''),
         secret: String(data.key ?? data.secret ?? ''),
       };
-      setMinted(result);
+      const created_at = String(data.created_at ?? new Date().toISOString());
+      setMinted({ ...result, created_at });
       addToast(`API key "${result.name}" issued.`, 'success', 5000);
       onMinted?.(result);
+
+      // Fire-and-forget persistence of the mint marker to ui_state so
+      // that a refresh / re-navigation hydrates this card directly into
+      // the post-submit view. The plaintext secret is DELIBERATELY NOT
+      // INCLUDED — only metadata that already lives in the listing.
+      if (invocationId && cardId && scope) {
+        const persistedValues: { minted: ApiKeyMintedMarker } = {
+          minted: {
+            id: result.id,
+            name: result.name,
+            env: result.env,
+            prefix: result.prefix,
+            created_at,
+          },
+        };
+        try {
+          await capabilitiesApi.uiEvent({
+            invocationId,
+            scope,
+            eventType: 'submit',
+            cardId,
+            payload: { values: persistedValues },
+          });
+        } catch (uiEventErr) {
+          // Persistence is best-effort. The user already sees the minted
+          // view; a failed ui-events POST only means a refresh will fall
+          // back to the form view. Log but do not surface to the user.
+          console.warn('[ApiKeyCreateForm] failed to persist minted marker to ui_state', uiEventErr);
+        }
+      }
     } catch (err) {
       const message = extractMessage(err) ?? 'Could not mint the API key. Try again.';
       addToast(`Failed to mint API key: ${message}`, 'error', 6000);
@@ -172,6 +260,7 @@ export function ApiKeyCreateForm({
   };
 
   if (minted) {
+    const hasSecret = Boolean(minted.secret);
     // When masked, anchor the display on the PREFIX that'll stay visible
     // in the AccessKeysTable listing. This way the user connects what
     // they see here ("hyb_bvlj2lu3············") with the prefix that'll
@@ -179,10 +268,12 @@ export function ApiKeyCreateForm({
     // (first 4 + 8 X + last 4) is decoupled from the actual prefix and
     // confuses customers — they think the masked view is showing them
     // something that'll persist, but the last-4 chars never appear again.
-    const prefixMasked = minted.prefix
-      ? `${minted.prefix}${'·'.repeat(Math.max(0, minted.secret.length - minted.prefix.length))}`
-      : mask(minted.secret);
-    const displayed = revealSecret ? minted.secret : prefixMasked;
+    const prefixMasked = hasSecret
+      ? minted.prefix
+        ? `${minted.prefix}${'·'.repeat(Math.max(0, (minted.secret as string).length - minted.prefix.length))}`
+        : mask(minted.secret as string)
+      : '';
+    const displayed = hasSecret ? (revealSecret ? (minted.secret as string) : prefixMasked) : '';
     return (
       <Card className={cn('border-primary/30 bg-card text-card-foreground', className)}>
         <CardHeader>
@@ -191,8 +282,9 @@ export function ApiKeyCreateForm({
             API key "{minted.name}" issued
           </CardTitle>
           <CardDescription>
-            This is the only time you can see the plaintext. Copy it now and store it in
-            your secret manager. Losing it means revoking + minting a new one.
+            {hasSecret
+              ? 'This is the only time you can see the plaintext. Copy it now and store it in your secret manager. Losing it means revoking + minting a new one.'
+              : 'The plaintext was revealed once when this key was created and is no longer accessible. The metadata below confirms the key was issued.'}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -205,63 +297,82 @@ export function ApiKeyCreateForm({
               <div className="text-muted-foreground">Env</div>
               <div className="font-medium uppercase text-foreground">{minted.env}</div>
             </div>
-          </div>
-          <div className="grid gap-1">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-muted-foreground">Secret (revealed once)</span>
-              <button
-                type="button"
-                onClick={() => setRevealSecret((v) => !v)}
-                className={cn(
-                  'inline-flex items-center gap-1 rounded text-xs text-muted-foreground hover:text-foreground',
-                )}
-                aria-label={revealSecret ? 'Hide secret' : 'Reveal secret'}
-              >
-                {revealSecret ? (
-                  <>
-                    <EyeOff className="h-3 w-3" aria-hidden /> Hide
-                  </>
-                ) : (
-                  <>
-                    <Eye className="h-3 w-3" aria-hidden /> Reveal
-                  </>
-                )}
-              </button>
+            <div className="rounded-md border border-border bg-secondary/30 p-2">
+              <div className="text-muted-foreground">Prefix</div>
+              <div className="font-mono text-[11px] text-foreground">{minted.prefix || '—'}</div>
             </div>
-            <div className="flex items-center gap-2">
-              <code
-                className={cn(
-                  'min-w-0 flex-1 select-all rounded-md border border-border bg-background px-3 py-2 font-mono text-xs',
-                  revealSecret ? 'text-foreground' : 'text-muted-foreground',
-                )}
-              >
-                {displayed}
-              </code>
-              <button
-                type="button"
-                onClick={handleCopyPlaintext}
-                className={cn(
-                  'inline-flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3 py-2 text-xs font-medium text-primary-foreground',
-                  'hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                )}
-                aria-label="Copy API key to clipboard"
-              >
-                {justCopied ? (
-                  <>
-                    <Check className="h-3 w-3" aria-hidden /> Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" aria-hidden /> Copy
-                  </>
-                )}
-              </button>
+            <div className="rounded-md border border-border bg-secondary/30 p-2">
+              <div className="text-muted-foreground">Issued at</div>
+              <div className="font-medium text-foreground">
+                {minted.created_at ? formatTimestamp(minted.created_at) : '—'}
+              </div>
             </div>
           </div>
-          <p className="text-[11px] text-muted-foreground">
-            Prefix <code className="rounded bg-secondary/60 px-1">{minted.prefix}</code> stays
-            visible in listings; the rest is gone forever after dismissal.
-          </p>
+          {hasSecret ? (
+            <>
+              <div className="grid gap-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-muted-foreground">Secret (revealed once)</span>
+                  <button
+                    type="button"
+                    onClick={() => setRevealSecret((v) => !v)}
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded text-xs text-muted-foreground hover:text-foreground',
+                    )}
+                    aria-label={revealSecret ? 'Hide secret' : 'Reveal secret'}
+                  >
+                    {revealSecret ? (
+                      <>
+                        <EyeOff className="h-3 w-3" aria-hidden /> Hide
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="h-3 w-3" aria-hidden /> Reveal
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <code
+                    className={cn(
+                      'min-w-0 flex-1 select-all rounded-md border border-border bg-background px-3 py-2 font-mono text-xs',
+                      revealSecret ? 'text-foreground' : 'text-muted-foreground',
+                    )}
+                  >
+                    {displayed}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={handleCopyPlaintext}
+                    className={cn(
+                      'inline-flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3 py-2 text-xs font-medium text-primary-foreground',
+                      'hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    )}
+                    aria-label="Copy API key to clipboard"
+                  >
+                    {justCopied ? (
+                      <>
+                        <Check className="h-3 w-3" aria-hidden /> Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" aria-hidden /> Copy
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                Prefix <code className="rounded bg-secondary/60 px-1">{minted.prefix}</code> stays
+                visible in listings; the rest is gone forever after dismissal.
+              </p>
+            </>
+          ) : (
+            <p className="text-[11px] text-muted-foreground">
+              Manage this key from the Access Keys table. To rotate it, revoke this one and mint a
+              replacement — the plaintext cannot be re-revealed.
+            </p>
+          )}
         </CardContent>
       </Card>
     );
@@ -432,4 +543,14 @@ function extractMessage(err: unknown): string | null {
     if (typeof e.message === 'string' && e.message.trim()) return e.message;
   }
   return null;
+}
+
+function formatTimestamp(value: string): string {
+  try {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return date.toLocaleString();
+  } catch {
+    return value;
+  }
 }

@@ -2,7 +2,7 @@
  * Tests for BYOKAddForm — the masked secret-collection card.
  *
  * The component is the ONLY place a BYOK plaintext secret exists
- * outside the encrypted store; the tests pin three behaviours:
+ * outside the encrypted store. The tests pin these behaviours:
  *
  * 1. The provider is rendered as non-editable (the LLM's intent is
  *    locked).
@@ -11,6 +11,12 @@
  * 3. On both success AND failure, the secret is dropped from React
  *    state immediately after submit so it can't linger in the DOM
  *    or in memory beyond the request.
+ * 4. When `invocationId` + `cardId` + `scope` are present, a follow-up
+ *    POST persists the stored marker to /capabilities/ui-events with
+ *    NO plaintext secret in the payload.
+ * 5. When the parent passes a persisted `stored` prop on mount, the
+ *    form skips the fill-in view and renders the "credential stored"
+ *    summary directly.
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
@@ -32,6 +38,15 @@ vi.mock('@/components/ui/toaster', () => ({
 import apiClient from '@/lib/api/client';
 
 const mockedPost = vi.mocked(apiClient.post);
+
+import type { CapabilityScope } from '@/lib/api/capabilities';
+
+const SCOPE: CapabilityScope = {
+  businessProfileId: 'bp-1',
+  opsWorkspace: 'engineering_ops',
+  opsDomain: 'engineering_ops',
+  mode: 'chat',
+};
 
 describe('BYOKAddForm', () => {
   beforeEach(() => {
@@ -149,5 +164,127 @@ describe('BYOKAddForm', () => {
 
     fireEvent.change(screen.getByPlaceholderText(/^sk-/i), { target: { value: 'x' } });
     expect(submit.disabled).toBe(false);
+  });
+
+  it('persists the stored marker via /capabilities/ui-events WITHOUT the plaintext', async () => {
+    // First call = /workspace/byok (returns id + status).
+    // Second call = /capabilities/ui-events (persists metadata only).
+    mockedPost.mockResolvedValueOnce({
+      data: { id: 'cred-9', provider: 'openai', label: 'team', status: 'active', created_at: '2026-05-21T10:00:00Z' },
+    });
+    mockedPost.mockResolvedValueOnce({
+      data: { invocationId: 'inv-2', result: { success: true } },
+    });
+
+    render(
+      <BYOKAddForm
+        provider="openai"
+        default_label="team"
+        business_profile_id="bp-1"
+        invocationId="inv-2"
+        cardId="byok-card-2"
+        scope={SCOPE}
+      />,
+    );
+
+    const secretInput = screen.getByPlaceholderText(/^sk-/i) as HTMLInputElement;
+    fireEvent.change(secretInput, { target: { value: 'sk-the-real-secret-xyz' } });
+    fireEvent.click(screen.getByRole('button', { name: /store key/i }));
+
+    // Both POSTs should fire — the store, then the persistence.
+    await waitFor(() => expect(mockedPost).toHaveBeenCalledTimes(2));
+
+    const [storeEndpoint] = mockedPost.mock.calls[0];
+    expect(storeEndpoint).toBe('/api/v1/workspace/byok');
+
+    const [persistEndpoint, persistBody] = mockedPost.mock.calls[1];
+    expect(persistEndpoint).toBe('/api/v1/capabilities/ui-events');
+    const body = persistBody as Record<string, unknown>;
+    expect(body.invocationId).toBe('inv-2');
+    expect(body.cardId).toBe('byok-card-2');
+    expect(body.eventType).toBe('submit');
+
+    // Walk the persisted body and assert the plaintext key never appears.
+    const serialized = JSON.stringify(persistBody);
+    expect(serialized).not.toContain('sk-the-real-secret-xyz');
+    expect(serialized).not.toContain('"secret"');
+
+    // The marker itself should carry only metadata.
+    const persistedValues = ((body.payload as Record<string, unknown>)?.values as Record<string, unknown>)?.stored as Record<string, unknown>;
+    expect(persistedValues).toMatchObject({
+      id: 'cred-9',
+      provider: 'openai',
+      label: 'team',
+      status: 'active',
+      created_at: '2026-05-21T10:00:00Z',
+    });
+    expect('secret' in persistedValues).toBe(false);
+  });
+
+  it('skips the persistence POST when invocationId/cardId/scope are missing', async () => {
+    mockedPost.mockResolvedValueOnce({
+      data: { id: 'cred-1', provider: 'openai', label: 'team', status: 'active' },
+    });
+
+    render(<BYOKAddForm provider="openai" default_label="team" />);
+    fireEvent.change(screen.getByPlaceholderText(/^sk-/i), { target: { value: 'sk-x' } });
+    fireEvent.click(screen.getByRole('button', { name: /store key/i }));
+
+    await waitFor(() => expect(mockedPost).toHaveBeenCalled());
+    // Only one POST: no invocation/card context = no persistence call.
+    expect(mockedPost).toHaveBeenCalledTimes(1);
+    expect(mockedPost.mock.calls[0][0]).toBe('/api/v1/workspace/byok');
+  });
+
+  it('still shows the stored view to the user when the persistence POST fails', async () => {
+    mockedPost.mockResolvedValueOnce({
+      data: { id: 'cred-fail', provider: 'openai', label: 'persist-fail', status: 'active' },
+    });
+    mockedPost.mockRejectedValueOnce(new Error('ui-events transient failure'));
+
+    // Swallow the expected console.warn so test output stays clean.
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    render(
+      <BYOKAddForm
+        provider="openai"
+        default_label="persist-fail"
+        invocationId="inv-3"
+        cardId="byok-card-3"
+        scope={SCOPE}
+      />,
+    );
+
+    fireEvent.change(screen.getByPlaceholderText(/^sk-/i), { target: { value: 'sk-trail' } });
+    fireEvent.click(screen.getByRole('button', { name: /store key/i }));
+
+    // Stored view still renders even though the persistence call rejected.
+    await waitFor(() => {
+      expect(screen.queryByText(/OpenAI key stored/i)).not.toBeNull();
+    });
+    warnSpy.mockRestore();
+  });
+
+  it('renders the "credential stored" summary directly when a persisted `stored` prop is provided', () => {
+    render(
+      <BYOKAddForm
+        provider="openai"
+        default_label="persisted-default"
+        stored={{
+          id: 'cred-persist',
+          provider: 'openai',
+          label: 'persisted-default',
+          status: 'active',
+          created_at: '2026-05-20T08:30:00Z',
+        }}
+      />,
+    );
+
+    // The stored-view title is rendered without any input or click.
+    expect(screen.queryByText(/OpenAI key stored/i)).not.toBeNull();
+    // No "Store key" button — we're past the form.
+    expect(screen.queryByRole('button', { name: /^store key$/i })).toBeNull();
+    // No password input — the form is replaced.
+    expect(screen.queryByPlaceholderText(/^sk-/i)).toBeNull();
   });
 });
