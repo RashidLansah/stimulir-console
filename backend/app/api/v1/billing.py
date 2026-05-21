@@ -4,7 +4,7 @@ import math
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,10 +23,19 @@ from app.services import hybrie_meter
 from app.services.autumn import AutumnError, autumn_service
 from app.services.autumn_customer_provisioning import (
     DEFAULT_FREE_PRODUCT_ID,
+    _extract_active_product_ids,
     ensure_customer_default_plan,
 )
+from app.services.autumn_webhook_verifier import (
+    WebhookVerificationError,
+    verify_and_parse,
+)
+from app.services.license_provisioning import reconcile_license_from_products
 from app.services.posthog_client import get_posthog_client, identify_context, new_context
 
+import logging
+
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -1573,3 +1582,124 @@ async def admin_open_customer_billing_portal(
         raise HTTPException(status_code=502, detail="Billing portal URL not returned by provider")
 
     return BillingAdminPortalResponse(customer_id=safe_customer_id, url=url)
+
+
+# ── Autumn webhook (Svix-signed, public) ──────────────────────────────────
+#
+# Registered in the Autumn dashboard under "Webhooks -> Add endpoint" with
+# the URL ``<BACKEND_PUBLIC_ORIGIN>/api/v1/billing/webhooks/autumn``. The
+# secret printed by Autumn goes into ``settings.AUTUMN_WEBHOOK_SECRET``.
+#
+# Auth: Svix signature header (no Bearer token). The endpoint is PUBLIC.
+
+
+@router.post("/webhooks/autumn", status_code=200)
+async def autumn_webhook(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Process Autumn ``customer.products.updated`` notifications.
+
+    Flow:
+      1. Read raw body + headers, verify Svix signature -> JSON payload.
+      2. Branch on ``payload["type"]``:
+         - ``customer.products.updated``: extract the customer object,
+           map its active products to a License state, and reconcile.
+         - Any other event type: ack with ``handled=False``.
+      3. Always return 200 on success. Signature failure returns 401.
+
+    Idempotent: a duplicate event for the same product set finds nothing
+    to update and returns ``action='noop'``.
+    """
+    raw_body = await request.body()
+    try:
+        payload = await verify_and_parse(
+            headers=request.headers,
+            raw_body=raw_body,
+        )
+    except WebhookVerificationError as exc:
+        # Generic 401 — never echo back the raw error message (signature
+        # bytes / secrets must not appear in API responses).
+        logger.warning(
+            "autumn_webhook: rejected unverified request (%s)", str(exc)
+        )
+        raise HTTPException(status_code=401, detail="invalid webhook signature")
+
+    event_type = str(payload.get("type") or "").strip()
+    if event_type != "customer.products.updated":
+        # Ack other events so Autumn doesn't retry forever, but don't act.
+        return {"ok": True, "event": event_type or None, "handled": False}
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return {"ok": True, "event": event_type, "handled": False, "reason": "missing_data"}
+
+    # Defensive: Autumn nests the customer under data.customer; fall back to
+    # data itself when it already looks like a customer payload.
+    customer_obj = data.get("customer")
+    if not isinstance(customer_obj, dict):
+        if "products" in data or "id" in data:
+            customer_obj = data
+        else:
+            return {
+                "ok": True,
+                "event": event_type,
+                "handled": False,
+                "reason": "no_customer_object",
+            }
+
+    raw_customer_id = str(customer_obj.get("id") or "").strip()
+    if not raw_customer_id:
+        return {
+            "ok": True,
+            "event": event_type,
+            "handled": False,
+            "reason": "missing_customer_id",
+        }
+
+    # business_profile_id is the customer id in this app.
+    try:
+        business_profile_id = uuid.UUID(raw_customer_id)
+    except (ValueError, TypeError):
+        # Customer ids that aren't UUIDs aren't our workspaces. Log but ack.
+        logger.info(
+            "autumn_webhook: skipping non-UUID customer_id (event=%s)", event_type
+        )
+        return {
+            "ok": True,
+            "event": event_type,
+            "handled": False,
+            "reason": "non_uuid_customer",
+        }
+
+    active_product_ids = _extract_active_product_ids(customer_obj)
+
+    try:
+        result = await reconcile_license_from_products(
+            db,
+            business_profile_id=business_profile_id,
+            active_product_ids=active_product_ids,
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        # Re-raise so the orchestrator returns 500 and Autumn retries.
+        # Reconciliation must be safe to retry (we use scalar_one_or_none
+        # + idempotent update; duplicate events produce noop).
+        raise
+
+    logger.info(
+        "autumn_webhook: reconciled business_profile_id=%s action=%s tier=%s",
+        business_profile_id,
+        result.action,
+        result.tier,
+    )
+
+    return {
+        "ok": True,
+        "event": event_type,
+        "handled": True,
+        "action": result.action,
+        "license_id": str(result.license_id) if result.license_id else None,
+        "tier": result.tier,
+    }

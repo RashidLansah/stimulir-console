@@ -326,6 +326,15 @@ def test_create_byok_encrypts_secret_and_never_returns_it(monkeypatch):
         "encrypt_secret",
         lambda plaintext: SimpleNamespace(value=f"enc::{plaintext[:6]}"),
     )
+    # Stub the validator — otherwise the create endpoint would issue a
+    # real HTTPS GET to api.openai.com and (with a junk secret) flip the
+    # row's status to "invalid".
+    async def _fake_validate(*, provider, plaintext_secret, timeout_seconds=5.0):
+        from app.services.byok_validator import ValidationResult
+        return ValidationResult(
+            valid=True, detail=None, checked_at=datetime.now(timezone.utc)
+        )
+    monkeypatch.setattr(workspace_byok_api, "validate_byok_key", _fake_validate)
 
     app = _build_app(fake_db, routers=[workspace_byok_api.router])
     with TestClient(app) as client:

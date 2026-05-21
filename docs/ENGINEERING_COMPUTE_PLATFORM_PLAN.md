@@ -314,6 +314,68 @@ Tests live at `tests/test_services/test_quota_guard.py` and cover all five rows 
 
 ---
 
+---
+
+## 11. License auto-mint (P0.9)
+
+**Endpoint**: `POST /api/v1/billing/webhooks/autumn` — public, no Bearer auth.
+Authentication is by Svix signature (`svix-id`, `svix-timestamp`, `svix-signature` headers).
+The endpoint lives in `backend/app/api/v1/billing.py` next to the other Autumn integration routes.
+
+Required env: `AUTUMN_WEBHOOK_SECRET` (from the Autumn dashboard under
+**Webhooks -> Add endpoint** once the operator registers the URL above).
+Dev-only escape hatch: `STIMULIR_AUTUMN_WEBHOOK_INSECURE=1` skips signature
+verification with a loud log line. **Never enable in prod.**
+
+### What it does
+
+On every `customer.products.updated` event:
+
+1. Verify the Svix signature; 401 on mismatch / missing headers / >5min old timestamp.
+2. Extract the customer object and call `_extract_active_product_ids(customer)` (the existing helper in `backend/app/services/autumn_customer_provisioning.py`).
+3. Pass the active product list into `reconcile_license_from_products(...)` (`backend/app/services/license_provisioning.py`).
+4. Empty product list -> mark the workspace's active License `status='revoked'`. HybrIE product attached -> mint a new `License` row (or upgrade an existing one when the tier increases).
+5. Always return 200 unless verification failed.
+
+The minted row has `status='active'`, `jwt=''`, `api_key_hash=''`. The operator
+mints the secrets separately via the existing license-mint admin UI
+(`POST /api/v1/licenses/{id}/approve`), at which point both columns are
+populated atomically with a fresh JWT + blake3-hashed API key.
+
+### Product map — `PRODUCT_ID_TO_TIER`
+
+Single source of truth lives in
+`backend/app/services/license_provisioning.py`:
+
+```python
+PRODUCT_ID_TO_TIER: dict[str, tuple[str, str, int | None]] = {
+    # product_id (lowercase) -> (tier, inference_mode, monthly_request_quota)
+    "hybrie-mi-metered": ("starter", "hybrie_cloud", None),
+    # Add HybrIE plans here as ``scripts/autumn_provision_hybrie.py`` publishes them.
+}
+```
+
+To onboard a new plan:
+
+1. Publish the plan in Autumn (`python scripts/autumn_provision_hybrie.py --create-plan ...`).
+2. Add a row to `PRODUCT_ID_TO_TIER` with the lowercase product id.
+3. No migration needed — the webhook picks it up on the next `customer.products.updated`.
+
+### Relationship to `quota_guard.HYBRIE_QUOTA_ENFORCEMENT_MODE`
+
+`backend/app/services/quota_guard.py` reads `HYBRIE_QUOTA_ENFORCEMENT_MODE` at
+request time. Until at least one customer has an `active` License row, flipping
+to `enforce` would 429 every paying customer.
+
+Operator runbook:
+
+1. Customer subscribes -> Svix webhook fires -> License auto-minted (`status='active'`, jwt/api_key_hash empty).
+2. Operator opens the admin license-mint UI, calls `POST /api/v1/licenses/{id}/approve`. JWT + API key returned exactly once (operator hands them to the customer).
+3. Operator sets `HYBRIE_QUOTA_ENFORCEMENT_MODE=enforce` in the backend env.
+4. `quota_guard.py` now hard-gates on active License rows.
+
+Cancellation path: Autumn sends `customer.products.updated` with an empty `products` list -> the webhook flips the existing active License `status='revoked'` and records a `LicenseEvent(event_type='revoked', payload={'reason': 'no_active_products'})`. The next inference request from that workspace fails the quota check.
+
 ## Review
 
 (populated after each phase ships)

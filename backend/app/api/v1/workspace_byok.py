@@ -11,8 +11,9 @@ P0+P1 provider allowlist (per ``docs/ENGINEERING_COMPUTE_PLATFORM_PLAN.md``
 - P0: openai, anthropic, google_gemini, mistral
 - P1: aws_bedrock, azure_openai, together_ai, nebius
 
-Provider-specific validation (``validate_credential``, ``list_models``)
-lives in P1.
+Provider-specific health-check pings the vendor's ``/v1/models``
+endpoint on every create and via the ``/verify`` re-check route. See
+``app.services.byok_validator`` for the per-provider implementations.
 """
 
 from __future__ import annotations
@@ -31,7 +32,8 @@ from app.api import deps
 from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
 from app.models.engineering_compute import ByokCredential
-from app.services.integration_crypto import encrypt_secret
+from app.services.byok_validator import ValidationResult, validate_byok_key
+from app.services.integration_crypto import decrypt_secret, encrypt_secret
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +143,52 @@ def _group_by_provider(rows: list[ByokCredential]) -> list[ByokProviderGroup]:
     ]
 
 
+async def _apply_validation_result(
+    db: AsyncSession,
+    row: ByokCredential,
+    result: ValidationResult,
+) -> None:
+    """Persist a ``ValidationResult`` onto a credential row + commit.
+
+    The row's ``status``, ``last_verified_at``, and ``last_error`` columns
+    are updated in place. The caller is responsible for ensuring ``row``
+    is attached to ``db``.
+    """
+    if result.valid:
+        row.status = "active"
+        row.last_error = None
+    else:
+        row.status = "invalid"
+        row.last_error = result.detail
+    row.last_verified_at = result.checked_at
+    row.updated_at = result.checked_at
+    await db.commit()
+    await db.refresh(row)
+
+
+async def _safe_validate(
+    *, provider: str, plaintext_secret: str
+) -> ValidationResult:
+    """Wrap ``validate_byok_key`` with a last-line defence so a totally
+    unexpected exception (the validator itself catches network errors)
+    still produces a usable result for the persistence step.
+    """
+    try:
+        return await validate_byok_key(
+            provider=provider, plaintext_secret=plaintext_secret
+        )
+    except Exception as exc:  # noqa: BLE001 - last-line safety net
+        logger.warning(
+            "byok validator raised unexpectedly provider=%s err=%s",
+            provider,
+            exc,
+            stacklevel=2,
+        )
+        return ValidationResult(
+            valid=False, detail=str(exc), checked_at=_now_utc()
+        )
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -154,7 +202,13 @@ async def create_byok_credential(
     db: AsyncSession = Depends(get_db),
     current_user: dict[str, Any] = Depends(deps.get_current_user),
 ) -> ByokCredentialOut:
-    """Encrypt + store a vendor credential. Secret never leaves the server."""
+    """Encrypt + store a vendor credential, then ping the provider's
+    ``/models`` endpoint to verify the key actually works.
+
+    The credential is persisted in both branches: on success ``status``
+    stays ``active``, on failure it flips to ``invalid`` with the failure
+    reason in ``last_error`` so the customer can debug or rotate.
+    """
     scope = await resolve_authorized_business_scope(
         db=db,
         current_user=current_user,
@@ -199,11 +253,21 @@ async def create_byok_credential(
     await db.commit()
     await db.refresh(row)
 
+    # Phase 2: ping the provider with the plaintext we still hold in
+    # memory. The encrypted row is already durable — even if validation
+    # crashes, the customer can re-run via /verify.
+    validation = await _safe_validate(
+        provider=provider, plaintext_secret=payload.secret
+    )
+    await _apply_validation_result(db, row, validation)
+
     logger.info(
-        "byok_credential created business_profile_id=%s credential_id=%s provider=%s",
+        "byok_credential created business_profile_id=%s credential_id=%s "
+        "provider=%s status=%s",
         scope.business_profile_id,
         row.id,
         provider,
+        row.status,
     )
     return _to_out(row)
 
@@ -239,6 +303,74 @@ async def list_byok_credentials(
         credentials=[_to_out(row) for row in rows],
         by_provider=_group_by_provider(rows),
     )
+
+
+@router.post("/{credential_id}/verify", response_model=ByokCredentialOut)
+async def verify_byok_credential(
+    request: Request,
+    credential_id: UUID = Path(...),
+    x_business_profile_id: Optional[str] = Header(default=None, alias="X-Business-Profile-Id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict[str, Any] = Depends(deps.get_current_user),
+) -> ByokCredentialOut:
+    """Re-validate an existing credential against the provider.
+
+    Used when a customer rotates the underlying provider key (in the
+    provider's dashboard) and wants our copy's ``status`` to reflect the
+    new reality. Returns the updated row.
+    """
+    scope = await resolve_authorized_business_scope(
+        db=db,
+        current_user=current_user,
+        request=request,
+        x_business_profile_id=x_business_profile_id,
+        body_business_profile_id=None,
+        required=True,
+        context="verify byok credential",
+    )
+    if scope is None:
+        raise HTTPException(status_code=400, detail="business_profile_id is required")
+
+    result = await db.execute(
+        select(ByokCredential).where(
+            ByokCredential.id == credential_id,
+            ByokCredential.business_profile_id == scope.business_profile_id,
+        )
+    )
+    row = result.scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="BYOK credential not found")
+
+    try:
+        plaintext = decrypt_secret(row.encrypted_secret)
+    except Exception as exc:  # noqa: BLE001 - includes ValueError, InvalidTag
+        logger.warning(
+            "BYOK verify decrypt failed credential_id=%s err=%s",
+            credential_id,
+            exc,
+        )
+        # Flip to invalid so the bad-ciphertext row is visible to the
+        # operator. The user has no way to remediate other than rotation.
+        validation = ValidationResult(
+            valid=False, detail=f"decrypt failed: {exc}", checked_at=_now_utc()
+        )
+        await _apply_validation_result(db, row, validation)
+        return _to_out(row)
+
+    validation = await _safe_validate(
+        provider=row.provider, plaintext_secret=plaintext
+    )
+    await _apply_validation_result(db, row, validation)
+
+    logger.info(
+        "byok_credential verified business_profile_id=%s credential_id=%s "
+        "provider=%s status=%s",
+        scope.business_profile_id,
+        row.id,
+        row.provider,
+        row.status,
+    )
+    return _to_out(row)
 
 
 @router.delete("/{credential_id}", response_model=ByokDeleteOut)

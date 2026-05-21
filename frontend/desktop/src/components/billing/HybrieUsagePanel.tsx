@@ -1,9 +1,20 @@
 import { useMemo } from 'react';
-import { AlertCircle, BarChart3, Cpu, Gauge, Loader2, ReceiptText, Workflow } from 'lucide-react';
+import {
+  AlertCircle,
+  BarChart3,
+  Cpu,
+  ExternalLink,
+  Gauge,
+  Loader2,
+  ReceiptText,
+  Workflow,
+} from 'lucide-react';
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { DeploymentModesOverview } from '@/components/ext-apps/engineering-compute';
 import { cn } from '@/lib/utils';
+import { useBusiness } from '@/lib/business-context';
+import { useBillingPortal } from '@/lib/hooks/use-billing-portal';
 import type {
   HybrieInferenceMode,
   HybrieSnapshot,
@@ -41,6 +52,31 @@ interface HybrieUsagePanelProps {
   loading: boolean;
   error?: string;
   className?: string;
+}
+
+function ManageBillingButton({ businessProfileId }: { businessProfileId?: string }) {
+  const { openPortal, opening } = useBillingPortal(businessProfileId);
+  return (
+    <button
+      type="button"
+      onClick={() => void openPortal()}
+      disabled={opening}
+      aria-label="Manage billing"
+      title="Open the Autumn customer billing portal in a new tab"
+      className={cn(
+        'inline-flex shrink-0 items-center gap-2 rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground transition-colors',
+        'hover:bg-secondary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1',
+        'disabled:cursor-not-allowed disabled:opacity-60',
+      )}
+    >
+      {opening ? (
+        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+      ) : (
+        <ExternalLink className="h-4 w-4" aria-hidden="true" />
+      )}
+      <span>{opening ? 'Opening…' : 'Manage billing'}</span>
+    </button>
+  );
 }
 
 function KpiTile({
@@ -217,6 +253,8 @@ function UsageChartEmptyState({ description }: { description: string }) {
 export function HybrieUsagePanel({ snapshot, loading, error, className }: HybrieUsagePanelProps) {
   const mtd = snapshot?.mtd ?? null;
   const license = snapshot?.license ?? null;
+  const { activeProfile } = useBusiness();
+  const activeProfileId = activeProfile?.id;
 
   const adapterCoverageDisplay = useMemo(() => {
     if (!mtd) return '—';
@@ -298,15 +336,18 @@ export function HybrieUsagePanel({ snapshot, loading, error, className }: Hybrie
     <div className={cn('space-y-4', className)}>
       <DeploymentModesOverview />
 
-      <div className="flex flex-wrap items-end justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold text-foreground">HybrIE inference usage</h3>
           <p className="text-xs text-muted-foreground">
             {periodLabel ? `Month to date · ${periodLabel}` : 'Month to date'}
           </p>
         </div>
-        <div className="text-[11px] text-muted-foreground">
-          Customer: <span className="font-mono">{snapshot.customer_id || '—'}</span>
+        <div className="flex flex-wrap items-center justify-end gap-3">
+          <div className="text-[11px] text-muted-foreground">
+            Customer: <span className="font-mono">{snapshot.customer_id || '—'}</span>
+          </div>
+          <ManageBillingButton businessProfileId={activeProfileId} />
         </div>
       </div>
 

@@ -145,6 +145,12 @@ class Settings(BaseSettings):
     AUTUMN_SECRET_KEY: str = ""
     AUTUMN_BASE_URL: str = "https://api.useautumn.com/v1"
     AUTUMN_TIMEOUT_SECONDS: int = 30
+    # Svix-signed inbound webhook secret. Obtained from the Autumn dashboard
+    # under "Webhooks -> Add endpoint" once the operator registers the
+    # ``/api/v1/billing/webhooks/autumn`` URL. ``None`` means no secret
+    # configured; the verifier rejects requests unless the
+    # ``STIMULIR_AUTUMN_WEBHOOK_INSECURE`` dev override is set.
+    AUTUMN_WEBHOOK_SECRET: str | None = None
 
     # ============================================
     # Tool-Services (internal microservices)

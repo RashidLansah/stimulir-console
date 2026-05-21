@@ -463,6 +463,19 @@ def _print_summary(result: ProvisionResult) -> None:
             print(f"  Plan created       : skipped ({result.plan_id})")
     else:
         print("  Plan created       : not requested (use --create-plan)")
+    # ── operator next-step note ──
+    # Register the Autumn webhook so newly-attached HybrIE plans auto-mint
+    # a License row in the console. The path matches the FastAPI endpoint
+    # in ``backend/app/api/v1/billing.py``. Operator substitutes their
+    # actual API origin (or relies on ``BACKEND_PUBLIC_ORIGIN`` in the
+    # backend ``.env``).
+    print()
+    print("  Next: register Autumn webhook under Dashboard -> Webhooks -> Add endpoint")
+    print("    URL: <BACKEND_PUBLIC_ORIGIN>/api/v1/billing/webhooks/autumn")
+    print("    Example (prod): https://api.stimulir.com/api/v1/billing/webhooks/autumn")
+    print("    Example (dev) : http://localhost:8000/api/v1/billing/webhooks/autumn")
+    print("    Event filter  : customer.products.updated")
+    print("    Then copy the signing secret into AUTUMN_WEBHOOK_SECRET (backend env).")
     print()
 
 
