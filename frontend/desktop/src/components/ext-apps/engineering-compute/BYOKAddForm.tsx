@@ -3,7 +3,7 @@ import { Eye, EyeOff, KeyRound, Loader2, ShieldCheck } from 'lucide-react';
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/components/ui/toaster';
-import { apiClient } from '@/lib/api/client';
+import apiClient from '@/lib/api/client';
 import { cn } from '@/lib/utils';
 
 /**

@@ -20,7 +20,7 @@ import { BYOKAddForm } from './BYOKAddForm';
 // Mock the API client + toaster — both are heavy dependencies for a
 // pure component test.
 vi.mock('@/lib/api/client', () => ({
-  apiClient: {
+  default: {
     post: vi.fn(),
   },
 }));
@@ -29,7 +29,7 @@ vi.mock('@/components/ui/toaster', () => ({
   useToast: () => ({ addToast: vi.fn() }),
 }));
 
-import { apiClient } from '@/lib/api/client';
+import apiClient from '@/lib/api/client';
 
 const mockedPost = vi.mocked(apiClient.post);
 
@@ -43,8 +43,8 @@ describe('BYOKAddForm', () => {
 
     const providerInput = screen.getByLabelText(/provider/i) as HTMLInputElement;
     expect(providerInput.value).toBe('OpenAI');
-    expect(providerInput).toHaveAttribute('readonly');
-    expect(providerInput).toHaveAttribute('aria-readonly', 'true');
+    expect(providerInput.hasAttribute('readonly')).toBe(true);
+    expect(providerInput.getAttribute('aria-readonly')).toBe('true');
   });
 
   it('starts with secret hidden (password input) and toggles to text on reveal', () => {
@@ -118,9 +118,9 @@ describe('BYOKAddForm', () => {
     // On success the component swaps to the "stored" confirmation view —
     // the secret input is no longer in the DOM at all.
     await waitFor(() => {
-      expect(screen.queryByPlaceholderText(/^sk-/i)).not.toBeInTheDocument();
+      expect(screen.queryByPlaceholderText(/^sk-/i)).toBeNull();
     });
-    expect(screen.getByText(/OpenAI key stored/i)).toBeInTheDocument();
+    expect(screen.queryByText(/OpenAI key stored/i)).not.toBeNull();
   });
 
   it('drops the secret on error so it never lingers in the browser if the request fails', async () => {
@@ -144,10 +144,10 @@ describe('BYOKAddForm', () => {
 
   it('disables submit until the secret has at least one character', () => {
     render(<BYOKAddForm provider="openai" default_label="team" />);
-    const submit = screen.getByRole('button', { name: /store key/i });
-    expect(submit).toBeDisabled();
+    const submit = screen.getByRole('button', { name: /store key/i }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
 
     fireEvent.change(screen.getByPlaceholderText(/^sk-/i), { target: { value: 'x' } });
-    expect(submit).not.toBeDisabled();
+    expect(submit.disabled).toBe(false);
   });
 });
