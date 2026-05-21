@@ -128,7 +128,7 @@ describe('ApiKeyCreateForm', () => {
     expect('expires_in_days' in bodyObj).toBe(false);
   });
 
-  it('flips to the minted view after a successful submit', async () => {
+  it('flips to the minted view and HIDES the plaintext by default after mint', async () => {
     mockedPost.mockResolvedValueOnce({
       data: { id: 'k', name: 'default-key', env: 'prod', prefix: 'hyb_def123', key: 'hyb_def1234567secret' },
     });
@@ -139,8 +139,17 @@ describe('ApiKeyCreateForm', () => {
     await waitFor(() => {
       expect(screen.queryByText(/API key "default-key" issued/i)).not.toBeNull();
     });
-    // The plaintext is visible (revealed by default on mint).
+
+    // The plaintext is hidden by default — the user clicks "Reveal" to see it.
+    expect(screen.queryByText('hyb_def1234567secret')).toBeNull();
+
+    // The Reveal control is present (Hide is shown only when revealed).
+    expect(screen.getByLabelText(/reveal secret/i)).not.toBeNull();
+
+    // Clicking Reveal shows the plaintext.
+    fireEvent.click(screen.getByLabelText(/reveal secret/i));
     expect(screen.queryByText('hyb_def1234567secret')).not.toBeNull();
+
     // The "Mint key" button is gone now that we're past the form view.
     expect(screen.queryByRole('button', { name: /^mint key$/i })).toBeNull();
   });

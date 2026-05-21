@@ -106,7 +106,10 @@ export function ApiKeyCreateForm({
     prefix: string;
     secret: string;
   } | null>(null);
-  const [revealSecret, setRevealSecret] = useState(true);
+  // Hidden by default after mint. The user clicks "Reveal" to show
+  // the plaintext — protects the value from shoulder-surfers and from
+  // screen recordings that capture the post-submit state.
+  const [revealSecret, setRevealSecret] = useState(false);
   const [justCopied, setJustCopied] = useState(false);
 
   const canSubmit = name.trim().length > 0 && !submitting && !minted;
