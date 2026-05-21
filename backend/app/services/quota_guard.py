@@ -29,6 +29,14 @@ Policy (per ``HybrIE_Pricing_Analysis_v1.md`` §3.2 + ``License`` model):
    key while MI is provisioning). Mismatches are logged + surfaced via
    the ``X-Hybrie-Mode-Mismatch`` header so the proxy can decide.
 
+5. **Per-API-key credit limit** — OpenRouter-style spend cap on a single
+   key (engcmpt003). Independent of the workspace quota above; an
+   individual key can be rate-limited to a budget within an already-paid
+   workspace. See ``check_api_key_credit_limit`` + the chained
+   ``check_workspace_and_key`` helper. Spend is computed on the fly via
+   ``SUM(usage_events.cost_gbp WHERE api_key_id=X AND ts >= start)`` —
+   no materialised counter, consistent with how MTD reads work.
+
 Headers (OpenAI-compatible naming where possible):
 
 - ``X-RateLimit-Limit-Requests``        monthly quota OR free-tier-daily
@@ -38,6 +46,10 @@ Headers (OpenAI-compatible naming where possible):
 - ``X-Hybrie-Mode``                     request mode (mi/byok/byoc)
 - ``X-Hybrie-Overage``                  "true" if in overage zone
 - ``X-Hybrie-Mode-Mismatch``            "true" if mode != license.inference_mode
+- ``X-Hybrie-Key-Credit-Limit-Pence``         per-key spend cap (pence)
+- ``X-Hybrie-Key-Credit-Used-Pence``          per-key spend in current window
+- ``X-Hybrie-Key-Credit-Remaining-Pence``     max(0, limit - used)
+- ``X-Hybrie-Key-Credit-Period-Reset``        ISO timestamp, empty for lifetime
 
 The headers dict is always populated so the proxy can attach it to both
 the success response (200) and the block response (429) uniformly.
@@ -46,9 +58,9 @@ Integration:
 
 ```python
 # inside the proxy handler (after authenticating the api_key):
-result = await quota_guard.check_quota(
+result = await quota_guard.check_workspace_and_key(
     db,
-    business_profile_id=api_key.business_profile_id,
+    api_key=api_key_row,
     mode="byok",
 )
 if not result.allowed:
@@ -72,11 +84,12 @@ import os
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.engineering_compute import UsageEvent
+from app.models.engineering_compute import ApiKey, UsageEvent
 from app.models.license import License, LicenseStatus
 
 logger = logging.getLogger(__name__)
@@ -91,6 +104,10 @@ DEFAULT_FREE_TIER_DAILY_REQUESTS = 50
 # Mode strings — duplicated from the proxy / meter so this module has no
 # import dependency on either. Kept as a tuple for "is valid mode" checks.
 VALID_MODES: tuple[str, ...] = ("mi", "byok", "byoc")
+
+# Reset-period strings for the per-key credit limit. Matches the column
+# check constraint in engcmpt003.
+VALID_RESET_PERIODS: tuple[str, ...] = ("daily", "weekly", "monthly")
 
 
 # Enforcement mode env var. Controls how ``raise_if_blocked`` reacts:
@@ -142,6 +159,27 @@ class QuotaResult:
     license_id: str | None = None
     inference_mode: str | None = None  # the license's contracted mode, if any
     in_overage: bool = False
+
+
+@dataclass(slots=True)
+class CreditResult:
+    """Outcome of a per-API-key credit limit check (engcmpt003).
+
+    ``allowed=False`` with ``block_reason='key_credit_exhausted'`` means
+    the key has burned through its per-key budget in the current period.
+
+    ``credit_limit_pence is None`` means the key has no limit — the
+    proxy gets an ``allowed=True`` with empty headers (the caller may
+    still attach workspace-level headers).
+    """
+
+    allowed: bool
+    credit_limit_pence: int | None
+    credit_used_pence: int
+    headers: dict[str, str] = field(default_factory=dict)
+    block_reason: str | None = None
+    message: str | None = None
+    reset_at: datetime | None = None
 
 
 def _today_utc_bounds() -> tuple[datetime, datetime]:
@@ -247,7 +285,7 @@ async def _count_requests(
     return _safe_int(result.scalar_one_or_none())
 
 
-def raise_if_blocked(result: "QuotaResult", *, force_enforce: bool = False) -> None:
+def raise_if_blocked(result: "QuotaResult | CreditResult", *, force_enforce: bool = False) -> None:
     """Convenience helper for the inference proxy.
 
     Raise ``HTTPException(429, ...)`` with the quota headers attached
@@ -257,8 +295,11 @@ def raise_if_blocked(result: "QuotaResult", *, force_enforce: bool = False) -> N
     log so customers without a License keep working while we observe
     quota behaviour. In ``off`` mode the function is a no-op.
 
+    Accepts both ``QuotaResult`` and ``CreditResult`` (engcmpt003) — the
+    proxy uses a single guard call regardless of which limit tripped.
+
     Args:
-        result: Outcome from ``check_quota``.
+        result: Outcome from ``check_quota`` or the per-key credit check.
         force_enforce: Bypass the env-gated mode and always raise on
             block. Useful for tests that need to assert the raise path
             without setting an environment variable.
@@ -267,7 +308,7 @@ def raise_if_blocked(result: "QuotaResult", *, force_enforce: bool = False) -> N
 
     ```python
     quota_guard.raise_if_blocked(
-        await quota_guard.check_quota(db, business_profile_id=..., mode=...)
+        await quota_guard.check_workspace_and_key(db, api_key=row, mode=...)
     )
     ```
 
@@ -280,30 +321,36 @@ def raise_if_blocked(result: "QuotaResult", *, force_enforce: bool = False) -> N
     mode = _enforcement_mode()
     if not force_enforce and mode != "enforce":
         if mode == "headers_only":
+            # Both QuotaResult and CreditResult expose .block_reason.
             logger.warning(
                 "quota_guard: block downgraded to warn (mode=headers_only) "
-                "license_id=%s reason=%s mtd=%s limit=%s",
-                result.license_id,
+                "reason=%s",
                 result.block_reason,
-                result.mtd_requests,
-                result.limit,
             )
         # mode == "off" → silent no-op
         return
 
     from fastapi import HTTPException  # local import to keep service layer pure
 
+    # CreditResult and QuotaResult share enough attributes to format a
+    # uniform 429 body. The proxy reads result.headers off the exception.
+    detail: dict[str, dict[str, object]] = {
+        "error": {
+            "code": result.block_reason or "quota_exhausted",
+            "message": result.message or "Quota exhausted",
+        }
+    }
+    if isinstance(result, QuotaResult):
+        detail["error"]["mtd_requests"] = result.mtd_requests
+        detail["error"]["limit"] = result.limit
+        detail["error"]["quota_used_pct"] = result.quota_used_pct
+    else:  # CreditResult
+        detail["error"]["credit_limit_pence"] = result.credit_limit_pence
+        detail["error"]["credit_used_pence"] = result.credit_used_pence
+
     raise HTTPException(
         status_code=429,
-        detail={
-            "error": {
-                "code": result.block_reason or "quota_exhausted",
-                "message": result.message or "Quota exhausted",
-                "mtd_requests": result.mtd_requests,
-                "limit": result.limit,
-                "quota_used_pct": result.quota_used_pct,
-            }
-        },
+        detail=detail,
         headers=result.headers,
     )
 
@@ -488,3 +535,223 @@ async def check_quota(
         inference_mode=license_mode,
         in_overage=in_overage,
     )
+
+
+# ===========================================================================
+# Per-API-key credit limit (engcmpt003)
+# ===========================================================================
+
+
+def _week_start_utc(now: datetime) -> datetime:
+    """Most-recent Monday 00:00 UTC for the timestamp."""
+    monday = now - timedelta(days=now.weekday())
+    return monday.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _next_month_start_utc(now: datetime) -> datetime:
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    if start.month == 12:
+        return start.replace(year=start.year + 1, month=1)
+    return start.replace(month=start.month + 1)
+
+
+def credit_period_bounds(
+    reset_period: str | None,
+    *,
+    credit_period_start: datetime | None = None,
+    now: datetime | None = None,
+) -> tuple[datetime | None, datetime | None]:
+    """Resolve the [start, end) window for a per-key credit limit.
+
+    Args:
+        reset_period: One of ``daily | weekly | monthly`` or ``None``.
+        credit_period_start: For the lifetime path (``reset_period is
+            None``), this anchors the start. If both are None we treat
+            the window as "from forever" — start=None.
+        now: Optional override for the current time (testing).
+
+    Returns:
+        ``(start, end)`` — ``end is None`` for the lifetime path (no
+        upcoming boundary). For ``daily/weekly/monthly`` both are set
+        and the SUM query should use ``ts >= start AND ts < end``.
+
+    Raises:
+        Never — unknown reset_period strings fall back to the lifetime
+        path. The check constraint at the DB level prevents bad values
+        from being stored in the first place.
+    """
+    now = now or datetime.now(timezone.utc)
+    if reset_period == "daily":
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = start + timedelta(days=1)
+        return start, end
+    if reset_period == "weekly":
+        start = _week_start_utc(now)
+        end = start + timedelta(days=7)
+        return start, end
+    if reset_period == "monthly":
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        end = _next_month_start_utc(now)
+        return start, end
+    # Lifetime — anchored at credit_period_start (or "from forever").
+    return credit_period_start, None
+
+
+def _gbp_to_pence(gbp: object) -> int:
+    """Convert a Decimal/float/str GBP amount to integer pence.
+
+    Rounds half-up to the nearest pence. Negative or NULL inputs collapse
+    to 0 — usage_events.cost_gbp is non-negative by contract but defense
+    in depth costs nothing.
+    """
+    if gbp is None:
+        return 0
+    try:
+        # Decimal(str(x)) — project rule for cost_gbp arithmetic.
+        amount = Decimal(str(gbp))
+    except (TypeError, ValueError, ArithmeticError):
+        return 0
+    if amount <= 0:
+        return 0
+    pence = (amount * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return int(pence)
+
+
+async def _sum_key_spend_pence(
+    db: AsyncSession,
+    *,
+    api_key_id: uuid.UUID,
+    window_start: datetime | None,
+) -> int:
+    """Sum cost_gbp (converted to pence) for usage_events of this key.
+
+    ``window_start is None`` means "from forever" — the WHERE clause
+    drops the ts predicate.
+    """
+    stmt = select(func.coalesce(func.sum(UsageEvent.cost_gbp), 0)).where(
+        UsageEvent.api_key_id == api_key_id,
+    )
+    if window_start is not None:
+        stmt = stmt.where(UsageEvent.ts >= window_start)
+    result = await db.execute(stmt)
+    total_gbp = result.scalar_one_or_none()
+    return _gbp_to_pence(total_gbp)
+
+
+async def check_api_key_credit_limit(
+    db: AsyncSession,
+    *,
+    api_key: ApiKey,
+    now: datetime | None = None,
+) -> CreditResult:
+    """Compute per-key spend in the active credit period.
+
+    No limit set (``credit_limit_pence is None``) → allowed=True with
+    an empty headers dict so the caller doesn't accidentally publish
+    misleading values.
+
+    Spend is summed on the fly via ``SUM(usage_events.cost_gbp WHERE
+    api_key_id=X AND ts >= window_start)``. We never materialise a
+    counter — same pattern as ``_count_requests`` upstairs.
+
+    Block reason ``key_credit_exhausted`` (always 429 territory once
+    enforcement is on).
+    """
+    # Use getattr() so callers that pass SimpleNamespace fakes (existing
+    # inference-proxy tests pre-engcmpt003) keep working — a missing
+    # attribute is treated as "no credit limit".
+    limit_pence = getattr(api_key, "credit_limit_pence", None)
+    if limit_pence is None:
+        return CreditResult(
+            allowed=True,
+            credit_limit_pence=None,
+            credit_used_pence=0,
+            headers={},
+        )
+
+    reset_period = getattr(api_key, "credit_limit_reset_period", None)
+    window_start, window_end = credit_period_bounds(
+        reset_period,
+        credit_period_start=getattr(api_key, "credit_period_start", None),
+        now=now,
+    )
+
+    used_pence = await _sum_key_spend_pence(
+        db,
+        api_key_id=api_key.id,
+        window_start=window_start,
+    )
+
+    headers: dict[str, str] = {
+        "X-Hybrie-Key-Credit-Limit-Pence": str(int(limit_pence)),
+        "X-Hybrie-Key-Credit-Used-Pence": str(used_pence),
+        "X-Hybrie-Key-Credit-Remaining-Pence": str(max(0, int(limit_pence) - used_pence)),
+        "X-Hybrie-Key-Credit-Period-Reset": window_end.isoformat() if window_end else "",
+    }
+
+    if used_pence > int(limit_pence):
+        return CreditResult(
+            allowed=False,
+            credit_limit_pence=int(limit_pence),
+            credit_used_pence=used_pence,
+            headers=headers,
+            block_reason="key_credit_exhausted",
+            message=(
+                f"API key spend limit reached: used {used_pence}p of {int(limit_pence)}p"
+                + (
+                    f" for the current {reset_period} period."
+                    if reset_period
+                    else " (lifetime budget)."
+                )
+            ),
+            reset_at=window_end,
+        )
+
+    return CreditResult(
+        allowed=True,
+        credit_limit_pence=int(limit_pence),
+        credit_used_pence=used_pence,
+        headers=headers,
+        reset_at=window_end,
+    )
+
+
+async def check_workspace_and_key(
+    db: AsyncSession,
+    *,
+    api_key: ApiKey,
+    mode: str,
+    license: License | None = None,
+    now: datetime | None = None,
+) -> QuotaResult | CreditResult:
+    """Run the workspace-level + per-key checks in sequence.
+
+    Returns the first blocked result; otherwise returns the workspace
+    ``QuotaResult`` with the per-key headers merged in.
+
+    This is the helper the inference proxy should call to keep
+    integration to a single line.
+    """
+    workspace = await check_quota(
+        db,
+        business_profile_id=api_key.business_profile_id,
+        mode=mode,
+        license=license,
+    )
+    if not workspace.allowed:
+        return workspace
+
+    credit = await check_api_key_credit_limit(db, api_key=api_key, now=now)
+
+    # Merge per-key headers onto the workspace result so the caller can
+    # attach a single dict to the response. If the credit check blocked,
+    # return it directly — its headers carry the per-key context the
+    # client needs to react.
+    if not credit.allowed:
+        merged_headers = dict(workspace.headers)
+        merged_headers.update(credit.headers)
+        credit.headers = merged_headers
+        return credit
+
+    workspace.headers.update(credit.headers)
+    return workspace

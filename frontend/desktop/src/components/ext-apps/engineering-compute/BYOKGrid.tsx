@@ -2,6 +2,7 @@ import { CheckCircle2, CircleDashed, Layers, Settings2, AlertTriangle, XCircle }
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/components/ui/toaster';
 import { cn } from '@/lib/utils';
+import { CopyableInline } from './CopyableInline';
 
 export type BYOKProviderKey = 'openai' | 'anthropic' | 'gemini' | 'mistral';
 export type BYOKProviderStatus = 'active' | 'disabled' | 'invalid' | 'not_configured';
@@ -14,6 +15,10 @@ export interface BYOKProviderTile {
   last_error?: string | null;
   /** Optional override for the static SVG logo. Falls back to a lucide placeholder. */
   logo_url?: string | null;
+  /** Optional encrypted-store credential id (e.g. `cred_abc123`). When
+   *  present we surface it as a click-to-copy chip so support flows can
+   *  reference the row without exposing the secret. */
+  credential_id?: string | null;
 }
 
 export interface BYOKGridProps {
@@ -116,6 +121,18 @@ export function BYOKGrid({
                     <div className="mt-1 text-[11px] text-muted-foreground">
                       Last verified: {formatTimestamp(tile.last_verified_at)}
                     </div>
+                    {tile.credential_id ? (
+                      <div className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground">
+                        <span>id:</span>
+                        <CopyableInline
+                          value={tile.credential_id}
+                          revealed={true}
+                          toggleable={false}
+                          ariaLabel={`Copy credential id ${tile.credential_id}`}
+                          className="text-[11px]"
+                        />
+                      </div>
+                    ) : null}
                     {tile.last_error ? (
                       <div className="mt-1 truncate text-[11px] text-destructive">{tile.last_error}</div>
                     ) : null}

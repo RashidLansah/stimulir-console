@@ -9,6 +9,9 @@
 //   usage_table                 -> UsageTable
 //   deployment_modes_overview   -> DeploymentModesOverview
 //
+// Shared primitives:
+//   CopyableInline              -> masked-by-default click-to-copy affordance
+//
 // See: docs/ENGINEERING_COMPUTE_PLATFORM_PLAN.md §6 (card registry).
 
 export { AccessKeysTable } from './AccessKeysTable';
@@ -52,6 +55,9 @@ export type {
 
 export { DeploymentModesOverview } from './DeploymentModesOverview';
 export type { DeploymentModesOverviewProps } from './DeploymentModesOverview';
+
+export { CopyableInline, mask } from './CopyableInline';
+export type { CopyableInlineProps } from './CopyableInline';
 
 import type { AccessKeysTableProps } from './AccessKeysTable';
 import type { AccessKeyRevealOnceProps } from './AccessKeyRevealOnce';

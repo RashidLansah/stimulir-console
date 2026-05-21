@@ -2442,7 +2442,11 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         title="Create workspace API key",
         description=(
             "Mint a new Stimulir-issued API key for the active workspace. The plaintext "
-            "secret is revealed once via an api_key_created card; subsequent reads expose only the prefix."
+            "secret is revealed once via an api_key_created card; subsequent reads expose only the prefix. "
+            "Optional OpenRouter-style controls: `credit_limit_pence` caps per-key spend in pence (1/100 GBP); "
+            "`credit_limit_reset_period` (daily | weekly | monthly) is the rolling window for that cap, "
+            "omit it for a lifetime budget; `expires_in_days` sets an absolute expiration server-side "
+            "(`expires_at = now + days`)."
         ),
         domains=("engineering_ops",),
         mutates=True,
@@ -2454,6 +2458,12 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
                 "name": {"type": "string", "minLength": 1, "maxLength": 255},
                 "env": {"type": "string", "enum": ["prod", "staging", "dev"]},
                 "ip_allowlist": {"type": "array", "items": {"type": "string"}},
+                "credit_limit_pence": {"type": "integer", "minimum": 0},
+                "credit_limit_reset_period": {
+                    "type": "string",
+                    "enum": ["daily", "weekly", "monthly"],
+                },
+                "expires_in_days": {"type": "integer", "minimum": 1, "maximum": 3650},
             },
             required=("name",),
         ),
@@ -2466,6 +2476,10 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
                 "key": {"type": "string"},
                 "created_at": {"type": "string"},
                 "ip_allowlist": {"type": "array"},
+                "credit_limit_pence": {"type": ["integer", "null"]},
+                "credit_limit_reset_period": {"type": ["string", "null"]},
+                "credit_period_start": {"type": ["string", "null"]},
+                "expires_at": {"type": ["string", "null"]},
             }
         ),
     ),
@@ -12515,12 +12529,59 @@ async def _handle_stimulir_console_create_api_key(
         raise CapabilityExecutionError("ip_allowlist must be an array of strings", status_code=422)
     ip_allowlist = [str(entry).strip() for entry in raw_allowlist if str(entry or "").strip()]
 
+    # ── engcmpt003 passthroughs ────────────────────────────────────────────
+    # Each field is optional. Validate types at the boundary and surface a
+    # 422 to the LLM so it can self-correct on a retry.
+    raw_credit_limit = args.get("credit_limit_pence") if "credit_limit_pence" in args else args.get("creditLimitPence")
+    credit_limit_pence: int | None = None
+    if raw_credit_limit is not None:
+        if isinstance(raw_credit_limit, bool) or not isinstance(raw_credit_limit, int):
+            raise CapabilityExecutionError(
+                "credit_limit_pence must be a non-negative integer (or omitted)",
+                status_code=422,
+            )
+        if raw_credit_limit < 0:
+            raise CapabilityExecutionError(
+                "credit_limit_pence must be a non-negative integer",
+                status_code=422,
+            )
+        credit_limit_pence = int(raw_credit_limit)
+
+    raw_reset = args.get("credit_limit_reset_period") or args.get("creditLimitResetPeriod")
+    credit_limit_reset_period: str | None = None
+    if raw_reset is not None:
+        reset_clean = str(raw_reset).strip().lower()
+        if reset_clean not in {"daily", "weekly", "monthly"}:
+            raise CapabilityExecutionError(
+                "credit_limit_reset_period must be one of daily, weekly, monthly",
+                status_code=422,
+            )
+        credit_limit_reset_period = reset_clean
+
+    raw_expires_days = args.get("expires_in_days") if "expires_in_days" in args else args.get("expiresInDays")
+    expires_in_days: int | None = None
+    if raw_expires_days is not None:
+        if isinstance(raw_expires_days, bool) or not isinstance(raw_expires_days, int):
+            raise CapabilityExecutionError(
+                "expires_in_days must be a positive integer (or omitted)",
+                status_code=422,
+            )
+        if raw_expires_days < 1 or raw_expires_days > 3650:
+            raise CapabilityExecutionError(
+                "expires_in_days must be between 1 and 3650",
+                status_code=422,
+            )
+        expires_in_days = int(raw_expires_days)
+
     try:
         response = await workspace_api_keys_api.create_api_key(
             payload=workspace_api_keys_api.ApiKeyCreateIn(
                 name=name,
                 env=env,  # type: ignore[arg-type]
                 ip_allowlist=ip_allowlist,
+                credit_limit_pence=credit_limit_pence,
+                credit_limit_reset_period=credit_limit_reset_period,  # type: ignore[arg-type]
+                expires_in_days=expires_in_days,
             ),
             request=None,  # type: ignore[arg-type]
             x_business_profile_id=str(tenant_scope.business_profile_id),
@@ -12547,6 +12608,12 @@ async def _handle_stimulir_console_create_api_key(
         "key": plaintext,
         "created_at": created_at,
         "ip_allowlist": list(created.get("ip_allowlist") or []),
+        # engcmpt003 — included on the card so Settings UI can show next-reset
+        # + expiry chips without a follow-up GET.
+        "credit_limit_pence": created.get("credit_limit_pence"),
+        "credit_limit_reset_period": created.get("credit_limit_reset_period"),
+        "credit_period_start": created.get("credit_period_start"),
+        "expires_at": created.get("expires_at"),
     }
     logger.info(
         "stimulir_console.create_api_key minted business_profile_id=%s api_key_id=%s env=%s",

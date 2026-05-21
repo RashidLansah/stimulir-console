@@ -21,9 +21,10 @@ All three tables are RLS-enabled — see alembic engcmpt001.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     Column,
     DateTime,
@@ -63,6 +64,23 @@ class ApiKey(Base):
     # enforces).
     ip_allowlist = Column(ARRAY(Text), nullable=False, default=list)
 
+    # ── OpenRouter-style per-key controls (engcmpt003) ────────────────────
+    # Per-key spend cap in pence (1/100 GBP). NULL means unlimited — the
+    # workspace-level quota in ``quota_guard.check_quota`` is still
+    # authoritative regardless.
+    credit_limit_pence = Column(BigInteger, nullable=True)
+    # Rolling window: 'daily' | 'weekly' | 'monthly' | NULL (lifetime).
+    # The check constraint lives in the migration (engcmpt003) since it
+    # bundles cleanly with the column add.
+    credit_limit_reset_period = Column(String(16), nullable=True)
+    # Anchors spend counting. Filled at create-time to ``created_at`` if a
+    # ``credit_limit_pence`` is set, else NULL until the limit is added via
+    # PATCH. The nightly rollover worker advances it once the active period
+    # ends.
+    credit_period_start = Column(DateTime(timezone=True), nullable=True)
+    # Absolute expiration. NULL means the key never expires.
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
     last_used_at = Column(DateTime(timezone=True), nullable=True)
@@ -83,8 +101,26 @@ class ApiKey(Base):
     )
 
     @property
+    def is_expired(self) -> bool:
+        """True if ``expires_at`` is set and in the past.
+
+        NULL ``expires_at`` means "never expires" — returns False.
+        """
+        if self.expires_at is None:
+            return False
+        return datetime.now(timezone.utc) >= self.expires_at
+
+    @property
     def is_active(self) -> bool:
-        return self.revoked_at is None
+        """True only when the row is neither revoked nor expired.
+
+        Note: the existing inference-proxy authentication path filters with
+        a ``revoked_at IS NULL`` SQL clause directly, so this property
+        change does not retroactively re-route existing queries — they must
+        opt in by reading ``row.is_active`` (or by adding ``expires_at``
+        clauses in their WHERE).
+        """
+        return self.revoked_at is None and not self.is_expired
 
 
 class ByokCredential(Base):

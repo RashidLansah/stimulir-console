@@ -283,6 +283,17 @@ async def _authenticate_api_key(db: AsyncSession, presented: str) -> ApiKey:
     row = result.scalar_one_or_none()
     if row is None:
         raise HTTPException(status_code=401, detail="Invalid or revoked API key")
+    # engcmpt003 — reject expired keys at the proxy edge. A null expires_at
+    # means the key never expires; otherwise compare against `now()`.
+    expires_at = getattr(row, "expires_at", None)
+    if expires_at is not None and datetime.now(timezone.utc) >= expires_at:
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                f"API key expired on {expires_at.date().isoformat()}. "
+                "Mint a new one."
+            ),
+        )
     return row
 
 
@@ -565,9 +576,13 @@ async def chat_completions(
     # minting is wired into the subscription webhook so we don't
     # accidentally 429 paying customers.
     try:
-        quota_result = await quota_guard.check_quota(
+        # engcmpt003 — chained: workspace quota first, then per-key credit
+        # limit. Header dicts are merged on the pass path; the first
+        # block short-circuits. The per-key check is silent when the key
+        # has no credit_limit_pence set, so default behaviour is unchanged.
+        quota_result = await quota_guard.check_workspace_and_key(
             db,
-            business_profile_id=api_key_row.business_profile_id,
+            api_key=api_key_row,
             mode="byok",
         )
         quota_guard.raise_if_blocked(quota_result)

@@ -2,6 +2,7 @@ import { KeyRound, Ban } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/components/ui/toaster';
 import { cn } from '@/lib/utils';
+import { CopyableInline } from './CopyableInline';
 
 export type AccessKeyEnv = 'prod' | 'staging' | 'dev';
 export type AccessKeyStatus = 'active' | 'revoked' | 'expired';
@@ -98,7 +99,18 @@ export function AccessKeysTable({
                       {row.env}
                     </span>
                   </td>
-                  <td className="px-4 py-2 font-mono text-xs text-muted-foreground">{row.prefix}</td>
+                  <td className="px-4 py-2">
+                    {/* Prefix is already a non-sensitive identifier (~10 chars,
+                        returned by listKeys). We render it plaintext so users
+                        can still scan-identify keys, but wrap it in
+                        CopyableInline to make it click-to-copy. */}
+                    <CopyableInline
+                      value={row.prefix}
+                      revealed={true}
+                      toggleable={false}
+                      ariaLabel={`Copy prefix ${row.prefix}`}
+                    />
+                  </td>
                   <td className="px-4 py-2 text-xs text-muted-foreground">{row.created_by}</td>
                   <td className="px-4 py-2 text-xs text-muted-foreground">{formatTimestamp(row.last_used_at)}</td>
                   <td className="px-4 py-2">

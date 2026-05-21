@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Copy, Eye, ShieldCheck } from 'lucide-react';
+import { Check, Copy, Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/components/ui/toaster';
 import { cn } from '@/lib/utils';
+import { mask } from './CopyableInline';
 
 const REVEAL_STORAGE_PREFIX = 'engineering-compute:revealed-key:';
+const COPIED_FLASH_MS = 1500;
 
 export interface AccessKeyRevealOnceProps {
   /** Server-issued id used to scope reveal tracking. Required so reveal-once survives remount. */
@@ -25,6 +27,9 @@ export interface AccessKeyRevealOnceProps {
  *  - On first render with a secret, allows reveal + copy-to-clipboard once.
  *  - Uses sessionStorage keyed by api_key_id so the reveal flag survives component remount.
  *  - Subsequent renders (after copy/reveal) only show the redacted prefix.
+ *  - Copy button is visually primary; a "Hide" toggle flips between plaintext
+ *    and a masked view (e.g. `hyb_XXXXXXXXwxyz`) so the user can hide it
+ *    again before copying.
  *
  * In real flow the backend should never return `secret` more than once. This component
  * defends in depth by gating on a client-side flag in addition.
@@ -50,10 +55,20 @@ export function AccessKeyRevealOnce({
     }
   });
 
+  // visible: secret panel is rendered. The user clicks "Reveal once" once
+  // they're ready to copy. Default is `false` until the first reveal.
   const [visible, setVisible] = useState<boolean>(false);
+  // masked: even when `visible`, the user can flip the rendering between
+  // plaintext and the masked variant (hyb_XXXXXXXXwxyz) via the Hide toggle.
+  // Default is `false` because this is the only time the user will see it.
+  const [masked, setMasked] = useState<boolean>(false);
+  // copied: briefly flashes the check icon next to the Copy button.
+  const [copied, setCopied] = useState<boolean>(false);
 
   useEffect(() => {
     setVisible(false);
+    setMasked(false);
+    setCopied(false);
   }, [api_key_id]);
 
   const markRevealed = () => {
@@ -69,6 +84,14 @@ export function AccessKeyRevealOnce({
   const handleReveal = () => {
     if (!secret) return;
     setVisible(true);
+    setMasked(false);
+  };
+
+  const handleToggleMask = () => {
+    // Only meaningful while the secret panel is visible. We do NOT mark the
+    // key revealed when the user merely flips the mask — only an explicit
+    // Copy locks future renders out.
+    setMasked((prev) => !prev);
   };
 
   const handleCopy = async () => {
@@ -76,6 +99,8 @@ export function AccessKeyRevealOnce({
     try {
       await navigator.clipboard.writeText(secret);
       addToast('Secret copied to clipboard', 'success');
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), COPIED_FLASH_MS);
       markRevealed();
     } catch {
       addToast('Copy failed -- select the secret and copy manually', 'error');
@@ -88,6 +113,7 @@ export function AccessKeyRevealOnce({
   // revealed (cross-mount) on Copy.
   const canReveal = Boolean(secret) && !alreadyRevealed;
   const showSecret = visible && Boolean(secret);
+  const renderedSecret = masked ? mask(secret) : secret;
 
   return (
     <Card className={cn('border-border bg-card text-card-foreground', className)}>
@@ -118,8 +144,34 @@ export function AccessKeyRevealOnce({
         </div>
         {showSecret ? (
           <div className="rounded-md border border-primary/40 bg-primary/5 p-3 font-mono text-xs">
-            <div className="text-[10px] uppercase tracking-wide text-primary">Secret</div>
-            <div className="mt-0.5 break-all text-foreground">{secret}</div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[10px] uppercase tracking-wide text-primary">Secret</div>
+              <button
+                type="button"
+                onClick={handleToggleMask}
+                aria-label={masked ? 'Show secret' : 'Hide secret'}
+                aria-pressed={masked}
+                className={cn(
+                  'inline-flex h-6 items-center gap-1 rounded px-1.5 text-[10px] font-medium uppercase tracking-wide',
+                  'text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
+                  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  'transition-colors',
+                )}
+              >
+                {masked ? (
+                  <>
+                    <Eye className="h-3 w-3" aria-hidden />
+                    Show
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="h-3 w-3" aria-hidden />
+                    Hide
+                  </>
+                )}
+              </button>
+            </div>
+            <div className="mt-0.5 break-all text-foreground">{renderedSecret}</div>
           </div>
         ) : (
           <div className="rounded-md border border-dashed border-border p-3 font-mono text-xs text-muted-foreground">
@@ -143,10 +195,26 @@ export function AccessKeyRevealOnce({
           type="button"
           onClick={handleCopy}
           disabled={!secret || alreadyRevealed}
-          className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
+          className={cn(
+            'inline-flex items-center gap-1.5 rounded-md px-4 py-1.5 text-xs font-semibold shadow-sm',
+            'bg-primary text-primary-foreground hover:bg-primary/90',
+            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            'disabled:cursor-not-allowed disabled:opacity-50',
+            'transition-colors',
+          )}
+          aria-label="Copy secret to clipboard"
         >
-          <Copy className="h-3.5 w-3.5" />
-          Copy secret
+          {copied ? (
+            <>
+              <Check className="h-3.5 w-3.5" aria-hidden />
+              Copied
+            </>
+          ) : (
+            <>
+              <Copy className="h-3.5 w-3.5" aria-hidden />
+              Copy secret
+            </>
+          )}
         </button>
       </CardFooter>
     </Card>
