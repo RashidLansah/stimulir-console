@@ -376,6 +376,77 @@ Operator runbook:
 
 Cancellation path: Autumn sends `customer.products.updated` with an empty `products` list -> the webhook flips the existing active License `status='revoked'` and records a `LicenseEvent(event_type='revoked', payload={'reason': 'no_active_products'})`. The next inference request from that workspace fails the quota check.
 
+## 12. MI provider routing (P1.x)
+
+The Managed Inference (MI) router closes the last gap in usage-based billing for the £50/mo + per-token MI tier (HybrIE_Pricing_Analysis_v1.md §2.2). Before this work, the inference proxy hardcoded every request as `mode="byok"`, which meant the billable `hybrie_cost_pence` Autumn track-feature never fired — no invoices for MI customers.
+
+### Mode resolution order
+
+`backend/app/api/v1/inference_proxy.py:_resolve_inference_mode` picks the request mode deterministically:
+
+1. **`X-Hybrie-Mode` header** (`mi | byok | byoc`) — operator/SDK override, takes precedence over the License. Useful for testing the MI path against a BYOK-only workspace before provisioning, and vice versa.
+2. **License.inference_mode** (mapped via `_LICENSE_TO_REQUEST_MODE`):
+   - `hybrie_cloud` -> `mi`
+   - `byo_keys` -> `byok`
+   - `byo_cloud` -> `byoc` (501 short-circuit)
+3. **Default to `byok`** so workspaces without a License row keep the legacy proxy behaviour.
+
+Mode resolution runs **before** the quota guard so the guard can:
+- Emit the correct `X-Hybrie-Mode` header and mode-mismatch warning.
+- Receive the pre-loaded `License` row (skips a redundant SELECT).
+
+### `hybrie-*` model names
+
+Customers can pass either:
+- A vendor model name (e.g. `gpt-4o`) — when License.inference_mode is `hybrie_cloud` the proxy overrides the derived provider to `hybrie_mi` and HybrIE's engine routes the request internally to the adapter pool.
+- A native MI model name (`hybrie-small | hybrie-mid | hybrie-large`) — these always force `mode="mi"` regardless of the License or header, so a misconfigured workspace can never silently 402 against a missing BYOK credential for a model that doesn't exist on a vendor.
+
+Rate card lives in `MODEL_RATES["hybrie_mi"]`. Unknown models fall through the 2x-default fallback path against `hybrie-mid`.
+
+### Where the billable event flows from
+
+```
+client -> /api/v1/inference/v1/chat/completions
+  -> _resolve_inference_mode -> "mi"
+  -> _handle_mi (HybrieInferenceClient.complete())
+  -> _persist_usage_event(_UsageOutcome(..., mode="mi"))
+  -> hybrie_meter.track_hybrie_batch
+     -> _emissions_for_event sees mode="mi" -> emits FEATURE_COST_PENCE
+     -> autumn_service.track_feature("hybrie_cost_pence", value=cost_in_pence)
+```
+
+The billable feature only fires for `mode=="mi"` + `cost_gbp > 0` + `status=="success"` (see `backend/app/services/hybrie_meter.py:_emissions_for_event`). BYOK and BYOC paths emit only the `hybrie_byok_requests`/`hybrie_byoc_requests` counters — the customer pays the vendor direct on those modes.
+
+### HybrIE engine transport
+
+The MI router currently uses HTTP (`HYBRIE_API_URL/v1/chat/completions`) instead of gRPC. The HTTP surface is OpenAI-compatible and already known-good (the voice-agent runtime calls the same endpoint). The `HYBRIE_INFERENCE_GRPC_URL` setting is reserved for the future gRPC transport and currently unused. Switching transports is a single-file change in `app.services.hybrie_inference_client`.
+
+When the HybrIE engine is unreachable, the client raises `HybrieInferenceError` and the proxy:
+- Returns 502 to the customer.
+- Persists an error `usage_event` with `mode="mi"` so quota counts include the failed request (matches the BYOK error path).
+- Logs the unreachable base URLs at WARNING level (`hybrie_inference_client[STUB_MODE]`).
+
+### Streaming
+
+MI streaming returns 501 until the HybrIE engine ships its streaming surface. Non-streaming covers the billing flow; streaming is a UX improvement we'll layer in when the engine supports it. The 501 message tells the customer to retry with `stream=false` (or to flip the workspace to a BYOK provider via `X-Hybrie-Mode`).
+
+### Flipping a workspace to MI
+
+Operator runbook:
+
+1. Customer subscribes to the "HybrIE Cloud" Autumn product.
+2. The subscription webhook auto-mints a License with `inference_mode="hybrie_cloud"` (per §11).
+3. The operator approves the License (`POST /api/v1/licenses/{id}/approve`) to attach the JWT + API key.
+4. The customer's next `/inference/v1/chat/completions` call routes through `_handle_mi`.
+5. Each successful MI request writes a `usage_events` row with `mode="mi"` and `cost_gbp > 0`.
+6. The meter fires `FEATURE_COST_PENCE` against Autumn -> the customer is billed at end-of-cycle.
+
+### Reverting a workspace to BYOK
+
+Two options:
+- Send `X-Hybrie-Mode: byok` on the request (per-call override).
+- Revoke the License (`POST /api/v1/licenses/{id}/revoke`) -> mode resolution falls through to BYOK.
+
 ## Review
 
 (populated after each phase ships)

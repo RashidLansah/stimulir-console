@@ -47,8 +47,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.models.engineering_compute import ApiKey, ByokCredential, UsageEvent
+from app.models.license import License, LicenseStatus
 from app.services import api_key_factory, hybrie_meter, quota_guard
 from app.services.autumn import AutumnError
+from app.services.hybrie_inference_client import (
+    HybrieInferenceClient,
+    HybrieInferenceError,
+)
 from app.services.integration_crypto import decrypt_secret
 
 logger = logging.getLogger(__name__)
@@ -65,6 +70,12 @@ router = APIRouter(prefix="/inference/v1", tags=["inference-proxy"])
 SUPPORTED_PROVIDERS: frozenset[str] = frozenset(
     {"openai", "anthropic", "google_gemini", "mistral"}
 )
+
+# Managed Inference (MI) provider slug. Not a BYOK target — there is no
+# vendor secret to decrypt; the customer pays Stimulir per-token through
+# the HybrIE Cloud bundle (HybrIE_Pricing_Analysis_v1.md §2.2). The slug
+# is the bridge between mode resolution and the rate-card lookup.
+MI_PROVIDER_SLUG = "hybrie_mi"
 
 # Retained for backwards compatibility with operator tooling; every supported
 # provider now has a real proxy implementation in P0.8.
@@ -110,6 +121,19 @@ MODEL_RATES: dict[str, dict[str, dict[str, float]]] = {
         "codestral-2.5": {"input_per_1m_usd": 0.30, "output_per_1m_usd": 0.90},
         "pixtral-large-2.5": {"input_per_1m_usd": 2.00, "output_per_1m_usd": 6.00},
     },
+    # Managed Inference (MI) rate card per HybrIE_Pricing_Analysis_v1.md §5.3
+    # "adaptive fit" — a blended rate competitive across the underlying
+    # adapter pool. Customers can still pass familiar model names like
+    # ``gpt-4o``; mode resolution overrides the provider slug to
+    # ``hybrie_mi`` so the lookup lands here. The size-bucket labels
+    # (``hybrie-small``/``hybrie-mid``/``hybrie-large``) are the
+    # native MI model strings; lookups for unknown models fall through
+    # to the 2x ``hybrie-mid`` fallback path.
+    "hybrie_mi": {
+        "hybrie-small": {"input_per_1m_usd": 0.30, "output_per_1m_usd": 1.20},
+        "hybrie-mid": {"input_per_1m_usd": 1.20, "output_per_1m_usd": 4.80},
+        "hybrie-large": {"input_per_1m_usd": 5.00, "output_per_1m_usd": 20.00},
+    },
 }
 
 # Default model used to compute the 2x pessimistic fallback rate for unknown
@@ -119,6 +143,10 @@ _DEFAULT_MODEL_FOR_PROVIDER: dict[str, str] = {
     "anthropic": "claude-haiku-4.5",
     "google_gemini": "gemini-2.5-flash",
     "mistral": "mistral-small-3.2",
+    # MI mid tier is a sensible neutral fallback when customers send
+    # vendor model names through the MI route; the 2x multiplier covers
+    # the worst-case adapter cost.
+    "hybrie_mi": "hybrie-mid",
 }
 
 # Last-resort safety floor when provider has no rate card at all.
@@ -154,6 +182,12 @@ def _derive_provider(model: str) -> Optional[str]:
     Mirrors the dispatch in the spec — embedding models intentionally route
     to ``openai`` so the chat-completions handler can reject them with a 400
     of its own.
+
+    MI-native model names (``hybrie-*``) route to ``hybrie_mi`` — the
+    handler itself enforces that the workspace is actually on MI mode (the
+    proxy's mode resolution overrides the provider to ``hybrie_mi`` when
+    License.inference_mode='hybrie_cloud', regardless of what we return
+    here, so this branch is just for native model names).
     """
     if not model:
         return None
@@ -168,6 +202,8 @@ def _derive_provider(model: str) -> Optional[str]:
         return "google_gemini"
     if m.startswith("mistral-") or m.startswith("codestral-") or m.startswith("pixtral-"):
         return "mistral"
+    if m.startswith("hybrie-"):
+        return MI_PROVIDER_SLUG
     return None
 
 
@@ -317,6 +353,93 @@ async def _find_active_byok(
 
 
 # ---------------------------------------------------------------------------
+# Mode resolution — License + X-Hybrie-Mode header (engcmpt MI router)
+# ---------------------------------------------------------------------------
+
+# Stable mode strings — duplicated from quota_guard / hybrie_meter so this
+# module has no cross-imports for a tiny constant. Same values flow into
+# ``usage_events.mode`` and through the meter dispatch.
+_VALID_REQUEST_MODES: frozenset[str] = frozenset({"mi", "byok", "byoc"})
+
+# Header that lets ops/SDK callers force a mode regardless of the
+# workspace's active License. Useful for testing the MI path against a
+# BYOK-only workspace before MI provisioning lands, and vice versa.
+HYBRIE_MODE_HEADER = "X-Hybrie-Mode"
+
+# Map License.inference_mode (long form) to the compact mode used in
+# ``usage_events.mode`` + the meter. Mirrors the table in
+# ``quota_guard.check_quota`` so behaviour stays in sync.
+_LICENSE_TO_REQUEST_MODE: dict[str, str] = {
+    "byo_keys": "byok",
+    "byo_cloud": "byoc",
+    "hybrie_cloud": "mi",
+}
+
+
+async def _load_active_license_for_workspace(
+    db: AsyncSession, business_profile_id: UUID
+) -> Optional[License]:
+    """Latest active License row for the workspace, or ``None``.
+
+    Same query shape as ``quota_guard._load_active_license`` — duplicated
+    here so the proxy can pre-load the license once and pass it into
+    ``check_workspace_and_key`` to avoid a second SELECT. Quota guard
+    accepts a pre-loaded license kwarg precisely for this case.
+    """
+    result = await db.execute(
+        select(License)
+        .where(
+            License.business_profile_id == business_profile_id,
+            License.status == LicenseStatus.ACTIVE.value,
+        )
+        .order_by(License.created_at.desc())
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+def _normalise_mode_header(raw: Optional[str]) -> Optional[str]:
+    """Trim + lowercase the header value. Returns None if absent or
+    invalid; the caller falls through to the license-bound default.
+    """
+    if not raw:
+        return None
+    candidate = raw.strip().lower()
+    if candidate in _VALID_REQUEST_MODES:
+        return candidate
+    return None
+
+
+def _resolve_inference_mode(
+    *,
+    request: Request,
+    license: Optional[License],
+) -> str:
+    """Decide the request mode using a deterministic precedence:
+
+    1. ``X-Hybrie-Mode`` header (``mi | byok | byoc``) — override, even
+       when a License is attached.
+    2. License.inference_mode → mapped via ``_LICENSE_TO_REQUEST_MODE``.
+       (``byo_keys`` → byok, ``byo_cloud`` → byoc, ``hybrie_cloud`` → mi)
+    3. Default to ``byok`` so workspaces without a License row keep the
+       legacy proxy behaviour.
+
+    Returning ``byoc`` is enough for the caller to short-circuit to a
+    501 — there is no BYOC handler in this proxy by design (the customer
+    runs the runtime in their own cloud).
+    """
+    header_value = _normalise_mode_header(request.headers.get(HYBRIE_MODE_HEADER))
+    if header_value is not None:
+        return header_value
+    if license is not None:
+        license_mode = (license.inference_mode or "").strip().lower()
+        mapped = _LICENSE_TO_REQUEST_MODE.get(license_mode)
+        if mapped is not None:
+            return mapped
+    return "byok"
+
+
+# ---------------------------------------------------------------------------
 # OpenAI passthrough headers
 # ---------------------------------------------------------------------------
 
@@ -397,6 +520,13 @@ class _UsageOutcome:
     latency_ms: int
     request_id: str
     status: str  # "success" | "error"
+    # engcmpt MI router — parameterised so MI/BYOK/BYOC writes flow through
+    # the same persistence helper. The mode controls which Autumn feature
+    # ids fire downstream in hybrie_meter._emissions_for_event:
+    #   "mi"    → emits FEATURE_COST_PENCE (billable) + token counters
+    #   "byok"  → emits FEATURE_REQUESTS_BYOK only (cost paid vendor-direct)
+    #   "byoc"  → emits FEATURE_REQUESTS_BYOC only
+    mode: str = "byok"
 
 
 async def _persist_usage_event(db: AsyncSession, outcome: _UsageOutcome) -> None:
@@ -410,7 +540,7 @@ async def _persist_usage_event(db: AsyncSession, outcome: _UsageOutcome) -> None
         api_key_id=outcome.api_key_id,
         provider=outcome.provider,
         model=outcome.model,
-        mode="byok",
+        mode=outcome.mode,
         input_tokens=int(outcome.prompt_tokens),
         output_tokens=int(outcome.completion_tokens),
         cached_tokens=0,
@@ -551,11 +681,14 @@ async def chat_completions(
         return _openai_error(400, "model is required.", "invalid_request_error")
 
     provider = _derive_provider(model)
-    if provider is None or provider not in SUPPORTED_PROVIDERS:
+    # hybrie_mi is implemented by the MI router but is not a BYOK target,
+    # so it lives in a parallel allowlist for the model-prefix check.
+    _all_valid_providers = SUPPORTED_PROVIDERS | {MI_PROVIDER_SLUG}
+    if provider is None or provider not in _all_valid_providers:
         return _openai_error(
             400,
             f"unknown_model: {model!r}. Stimulir routes models by prefix; "
-            f"supported providers: {sorted(SUPPORTED_PROVIDERS)}.",
+            f"supported providers: {sorted(_all_valid_providers)}.",
             "invalid_request_error",
             code="unknown_model",
         )
@@ -568,33 +701,75 @@ async def chat_completions(
             "invalid_request_error",
         )
 
+    # ---- 2a. Resolve inference mode (engcmpt MI router) ------------------
+    # Mode resolution must run BEFORE the quota guard so the guard can:
+    #   (a) receive the correct mode → emit the right ``X-Hybrie-Mode``
+    #       header and the right mode-mismatch warning
+    #   (b) share the pre-loaded License row (skip a second DB hit)
+    # BYOC short-circuits before quota: a 501 doesn't deserve a count
+    # against the workspace quota, and there's no handler to dispatch.
+    license_row = await _load_active_license_for_workspace(
+        db, business_profile_id=api_key_row.business_profile_id
+    )
+    request_mode = _resolve_inference_mode(request=request, license=license_row)
+    # If the customer sent a native MI model string (``hybrie-*``), force
+    # MI mode regardless of license/header — these models cannot be
+    # served via BYOK and we never want to silently fall through to a
+    # 402 "no BYOK credentials" path that confuses the customer.
+    if provider == MI_PROVIDER_SLUG:
+        request_mode = "mi"
+
+    if request_mode == "byoc":
+        return _openai_error(
+            501,
+            "BYOC routing not implemented; install the HybrIE runtime in "
+            "your cloud per docs and the customer SDK will hit the runtime "
+            "direct (Stimulir does not proxy BYOC traffic).",
+            "server_error",
+        )
+
+    # In MI mode we override the provider slug so the rate card,
+    # quota header, and meter all key off ``hybrie_mi``. Customers can
+    # keep using familiar model names (e.g., ``gpt-4o``) and the HybrIE
+    # engine routes internally to its adapter pool.
+    effective_provider = MI_PROVIDER_SLUG if request_mode == "mi" else provider
+
     # ---- 2b. Quota guard (License monthly_request_quota + free-tier) ----
-    # Mode is "byok" for this proxy — all routed traffic uses the
-    # customer's vendor credential. Default enforcement mode is
-    # ``headers_only`` (compute + log only), flip
-    # HYBRIE_QUOTA_ENFORCEMENT_MODE=enforce in production once License
-    # minting is wired into the subscription webhook so we don't
-    # accidentally 429 paying customers.
+    # The guard takes the resolved mode + pre-loaded license; this is the
+    # canonical single-source-of-truth for quota across MI and BYOK paths.
+    # Default enforcement mode is ``headers_only`` (compute + log only);
+    # flip HYBRIE_QUOTA_ENFORCEMENT_MODE=enforce in production once License
+    # minting is wired into the subscription webhook.
     try:
-        # engcmpt003 — chained: workspace quota first, then per-key credit
-        # limit. Header dicts are merged on the pass path; the first
-        # block short-circuits. The per-key check is silent when the key
-        # has no credit_limit_pence set, so default behaviour is unchanged.
         quota_result = await quota_guard.check_workspace_and_key(
             db,
             api_key=api_key_row,
-            mode="byok",
+            mode=request_mode,
+            license=license_row,
         )
         quota_guard.raise_if_blocked(quota_result)
     except HTTPException as exc:
-        # Surface the 429 with the headers preserved.
         return JSONResponse(
             status_code=exc.status_code,
             content={"error": exc.detail.get("error") if isinstance(exc.detail, dict) else {"message": str(exc.detail)}},
             headers=exc.headers or {},
         )
 
-    # ---- 3. BYOK lookup --------------------------------------------------
+    # ---- 3. Mode-specific dispatch ---------------------------------------
+    if request_mode == "mi":
+        # MI: no BYOK lookup, no vendor secret. Handler talks to the HybrIE
+        # engine directly using the platform's HYBRIE_API_KEY.
+        return await _handle_mi(
+            db=db,
+            body=body,
+            decrypted_secret=None,
+            api_key_row=api_key_row,
+            provider=effective_provider,
+            model=model,
+            request=request,
+        )
+
+    # BYOK path — preserve the existing flow exactly.
     cred = await _find_active_byok(
         db,
         business_profile_id=api_key_row.business_profile_id,
@@ -607,7 +782,6 @@ async def chat_completions(
             "billing_required",
         )
 
-    # ---- 4. Implemented provider gate ------------------------------------
     handler = PROVIDER_HANDLERS.get(provider)
     if handler is None:
         return _openai_error(
@@ -616,7 +790,6 @@ async def chat_completions(
             "server_error",
         )
 
-    # ---- 5. Decrypt + forward -------------------------------------------
     try:
         secret = decrypt_secret(cred.encrypted_secret)
     except Exception:
@@ -739,6 +912,7 @@ async def _proxy_openai_non_streaming(
                 cost_gbp=Decimal("0"),
                 latency_ms=latency_ms,
                 request_id=str(uuid4()),
+                mode="byok",
                 status="error",
             ),
         )
@@ -784,6 +958,7 @@ async def _proxy_openai_non_streaming(
             cost_gbp=cost_gbp,
             latency_ms=latency_ms,
             request_id=request_id,
+            mode="byok",
             status=status,
         ),
     )
@@ -860,6 +1035,7 @@ async def _proxy_openai_streaming(
                         cost_gbp=cost_gbp,
                         latency_ms=latency_ms,
                         request_id=request_id,
+                        mode="byok",
                         status=state["status"],
                     ),
                 )
@@ -1112,6 +1288,7 @@ async def _proxy_anthropic_non_streaming(
                 cost_gbp=Decimal("0"),
                 latency_ms=latency_ms,
                 request_id=str(uuid4()),
+                mode="byok",
                 status="error",
             ),
         )
@@ -1139,6 +1316,7 @@ async def _proxy_anthropic_non_streaming(
                 cost_gbp=Decimal("0"),
                 latency_ms=latency_ms,
                 request_id=request_id,
+                mode="byok",
                 status="error",
             ),
         )
@@ -1169,6 +1347,7 @@ async def _proxy_anthropic_non_streaming(
             cost_gbp=cost_gbp,
             latency_ms=latency_ms,
             request_id=str(openai_shape.get("id") or uuid4()),
+            mode="byok",
             status="success",
         ),
     )
@@ -1295,6 +1474,7 @@ async def _proxy_anthropic_streaming(
                         cost_gbp=cost_gbp,
                         latency_ms=latency_ms,
                         request_id=state["response_id"],
+                        mode="byok",
                         status=state["status"],
                     ),
                 )
@@ -1531,6 +1711,7 @@ async def _proxy_gemini_non_streaming(
                 cost_gbp=Decimal("0"),
                 latency_ms=latency_ms,
                 request_id=str(uuid4()),
+                mode="byok",
                 status="error",
             ),
         )
@@ -1558,6 +1739,7 @@ async def _proxy_gemini_non_streaming(
                 cost_gbp=Decimal("0"),
                 latency_ms=latency_ms,
                 request_id=request_id,
+                mode="byok",
                 status="error",
             ),
         )
@@ -1588,6 +1770,7 @@ async def _proxy_gemini_non_streaming(
             cost_gbp=cost_gbp,
             latency_ms=latency_ms,
             request_id=str(openai_shape.get("id") or uuid4()),
+            mode="byok",
             status="success",
         ),
     )
@@ -1701,6 +1884,7 @@ async def _proxy_gemini_streaming(
                         cost_gbp=cost_gbp,
                         latency_ms=latency_ms,
                         request_id=response_id,
+                        mode="byok",
                         status=state["status"],
                     ),
                 )
@@ -1804,6 +1988,7 @@ async def _proxy_mistral_non_streaming(
                 cost_gbp=Decimal("0"),
                 latency_ms=latency_ms,
                 request_id=str(uuid4()),
+                mode="byok",
                 status="error",
             ),
         )
@@ -1847,6 +2032,7 @@ async def _proxy_mistral_non_streaming(
             cost_gbp=cost_gbp,
             latency_ms=latency_ms,
             request_id=request_id,
+            mode="byok",
             status=status,
         ),
     )
@@ -1922,6 +2108,7 @@ async def _proxy_mistral_streaming(
                         cost_gbp=cost_gbp,
                         latency_ms=latency_ms,
                         request_id=request_id,
+                        mode="byok",
                         status=state["status"],
                     ),
                 )
@@ -1937,6 +2124,190 @@ async def _proxy_mistral_streaming(
     return StreamingResponse(_generator(), media_type="text/event-stream")
 
 
+# ===========================================================================
+# Managed Inference (MI) handler — talks to the HybrIE engine direct.
+#
+# This is the billable path: usage_events rows write ``mode="mi"``, which
+# tells ``hybrie_meter._emissions_for_event`` to fire the
+# ``FEATURE_COST_PENCE`` track-feature against Autumn — the line item the
+# customer is invoiced for under the £50/mo + per-token MI tier
+# (HybrIE_Pricing_Analysis_v1.md §2.2 + §5.3).
+#
+# Streaming is intentionally returned as 501 until the HybrIE engine ships
+# its streaming surface. The non-streaming happy path is enough to validate
+# end-to-end billing today.
+# ===========================================================================
+
+
+def _get_hybrie_inference_client() -> HybrieInferenceClient:
+    """Return a HybrIE inference client.
+
+    Lifted to a module-level factory so tests can monkeypatch it without
+    touching settings. The client is intentionally stateless beyond
+    config; no pool to share.
+    """
+    return HybrieInferenceClient()
+
+
+async def _handle_mi(
+    *,
+    db: AsyncSession,
+    body: dict[str, Any],
+    decrypted_secret: Optional[str],
+    api_key_row: ApiKey,
+    provider: str,
+    model: str,
+    request: Request,
+) -> Any:
+    """Dispatch entrypoint for MI requests.
+
+    ``decrypted_secret`` is None — there is no BYOK credential on the MI
+    path. The signature mirrors the BYOK handlers so the dispatch table is
+    uniform.
+
+    ``provider`` is the MI slug (``hybrie_mi``); ``model`` is whatever
+    the customer sent (which HybrIE resolves to an adapter pool
+    internally).
+    """
+    _ = decrypted_secret  # explicitly unused on MI
+
+    if bool(body.get("stream")):
+        # In scope per the spec: return 501 + a clear message so customers
+        # know to retry with stream=false. The non-streaming path emits
+        # the same usage_event the streaming path eventually will, so
+        # billing accuracy isn't affected — only the customer's UX.
+        return _openai_error(
+            501,
+            "MI streaming is not yet implemented. Set stream=false or "
+            "switch the workspace to a BYOK provider via X-Hybrie-Mode.",
+            "server_error",
+        )
+
+    messages = body.get("messages") or []
+    if not isinstance(messages, list):
+        return _openai_error(
+            400,
+            "messages must be a JSON array of role/content objects.",
+            "invalid_request_error",
+        )
+
+    max_tokens = body.get("max_tokens")
+    if max_tokens is not None:
+        try:
+            max_tokens = int(max_tokens)
+        except (TypeError, ValueError):
+            return _openai_error(400, "max_tokens must be an integer.", "invalid_request_error")
+
+    temperature = body.get("temperature")
+    if temperature is not None:
+        try:
+            temperature = float(temperature)
+        except (TypeError, ValueError):
+            return _openai_error(
+                400,
+                "temperature must be a number.",
+                "invalid_request_error",
+            )
+
+    client = _get_hybrie_inference_client()
+    request_id = str(uuid4())
+    start = time.monotonic()
+
+    try:
+        result = await client.complete(
+            model=model,
+            messages=list(messages),
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=False,
+            request_id=request_id,
+        )
+    except HybrieInferenceError as exc:
+        # Write an error usage_event so the workspace's monthly request
+        # count includes failed MI calls (matches the BYOK error path).
+        latency_ms = int((time.monotonic() - start) * 1000)
+        logger.warning(
+            "inference_proxy MI upstream error business_profile_id=%s status=%s: %s",
+            api_key_row.business_profile_id,
+            exc.status_code,
+            exc,
+        )
+        await _persist_usage_event(
+            db,
+            _UsageOutcome(
+                business_profile_id=api_key_row.business_profile_id,
+                api_key_id=api_key_row.id,
+                provider=provider,
+                model=model,
+                prompt_tokens=0,
+                completion_tokens=0,
+                cost_gbp=Decimal("0"),
+                latency_ms=latency_ms,
+                request_id=request_id,
+                mode="mi",
+                status="error",
+            ),
+        )
+        await _bump_last_used(db, api_key_row.id)
+        await db.commit()
+        return _openai_error(502, str(exc), "upstream_error")
+
+    cost_gbp = _compute_cost_gbp(
+        provider, model, result.input_tokens, result.output_tokens
+    )
+    response_id = result.response_id or f"chatcmpl-{request_id}"
+
+    await _persist_usage_event(
+        db,
+        _UsageOutcome(
+            business_profile_id=api_key_row.business_profile_id,
+            api_key_id=api_key_row.id,
+            provider=provider,
+            model=model,
+            prompt_tokens=result.input_tokens,
+            completion_tokens=result.output_tokens,
+            cost_gbp=cost_gbp,
+            latency_ms=result.latency_ms,
+            request_id=response_id,
+            mode="mi",
+            status="success",
+        ),
+    )
+    await _bump_last_used(db, api_key_row.id)
+    await db.commit()
+
+    # Reuse the upstream OpenAI-shape body when present so customers see
+    # the same envelope they expect. Only synthesise when the raw body
+    # was missing pieces.
+    payload: dict[str, Any]
+    if result.raw and isinstance(result.raw, dict):
+        payload = dict(result.raw)
+        payload.setdefault("id", response_id)
+        payload.setdefault("object", "chat.completion")
+        payload.setdefault("created", _now_unix())
+        payload.setdefault("model", model)
+    else:
+        payload = {
+            "id": response_id,
+            "object": "chat.completion",
+            "created": _now_unix(),
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": result.content},
+                    "finish_reason": result.finish_reason,
+                }
+            ],
+            "usage": {
+                "prompt_tokens": result.input_tokens,
+                "completion_tokens": result.output_tokens,
+                "total_tokens": result.input_tokens + result.output_tokens,
+            },
+        }
+    return JSONResponse(status_code=200, content=payload)
+
+
 # ---------------------------------------------------------------------------
 # Provider handler dispatch table (must follow handler definitions)
 # ---------------------------------------------------------------------------
@@ -1947,6 +2318,7 @@ PROVIDER_HANDLERS: dict[str, ProviderHandler] = {
     "anthropic": _handle_anthropic,
     "google_gemini": _handle_gemini,
     "mistral": _handle_mistral,
+    MI_PROVIDER_SLUG: _handle_mi,
 }
 
 
@@ -2011,4 +2383,6 @@ __all__ = [
     "SUPPORTED_PROVIDERS",
     "IMPLEMENTED_PROVIDERS",
     "PROVIDER_HANDLERS",
+    "MI_PROVIDER_SLUG",
+    "HYBRIE_MODE_HEADER",
 ]

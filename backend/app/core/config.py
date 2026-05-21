@@ -206,6 +206,13 @@ class Settings(BaseSettings):
     # ============================================
     HYBRIE_API_KEY: str = "hybrie"  # Default key for local HybrIE
     HYBRIE_API_URL: str = "http://localhost:8011"  # Local HybrIE inference API base
+    # MI router gRPC URL — reserved for the future gRPC transport.
+    # The current MI client uses HYBRIE_API_URL/v1/chat/completions
+    # (HTTP), because the engine exposes an OpenAI-compatible REST
+    # surface and grpc would add a proto-compile step without buying
+    # us anything we can test today. See
+    # ``app.services.hybrie_inference_client`` for the transport choice.
+    HYBRIE_INFERENCE_GRPC_URL: str = "localhost:9090"
     INFERENCE_ROUTER_DEFAULT_PROVIDER: str = "hybrie"
     INFERENCE_ROUTER_ALLOWED_PROVIDERS: str = "hybrie"
     INFERENCE_ROUTER_FALLBACK_PROVIDERS: str = ""
