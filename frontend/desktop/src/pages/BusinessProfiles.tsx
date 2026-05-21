@@ -680,7 +680,13 @@ export function BusinessProfiles() {
                 </div>
 
                 {profileViewTab === 'adaptive-inference' ? (
-                  <InferenceSettings businessProfileId={selectedProfile?.id || ''} />
+                  <InferenceSettings
+                    businessProfileId={selectedProfile?.id || ''}
+                    initialSubtab={(() => {
+                      const sub = (searchParams.get('sub') || '').trim().toLowerCase();
+                      return sub === 'byok' || sub === 'usage' || sub === 'api-keys' ? sub : undefined;
+                    })()}
+                  />
                 ) : profileViewTab === 'billing' ? (
                   <BillingPlansPanel
                     embedded

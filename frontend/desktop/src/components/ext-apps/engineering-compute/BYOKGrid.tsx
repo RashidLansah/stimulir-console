@@ -26,6 +26,12 @@ export interface BYOKGridProps {
   description?: string;
   providers: BYOKProviderTile[];
   className?: string;
+  /** Called when a tile's "Configure" button is clicked. Receives the
+   *  provider slug so the parent can open a `BYOKAddForm` pre-filled
+   *  for that vendor. When omitted, the button shows a P0 fallback
+   *  toast so the component remains self-contained in chat contexts
+   *  where there's no parent to handle the click. */
+  onConfigure?: (provider: BYOKProviderKey, tile: BYOKProviderTile) => void;
 }
 
 const PROVIDER_LABELS: Record<BYOKProviderKey, string> = {
@@ -66,12 +72,21 @@ export function BYOKGrid({
   description = 'Configure vendor credentials. Requests route directly from your HybrIE SDK to the provider.',
   providers,
   className,
+  onConfigure,
 }: BYOKGridProps) {
   const { addToast } = useToast();
 
   const handleConfigure = (tile: BYOKProviderTile) => {
-    // P0 stub: real flow opens a credential form-card via stimulir-platform.byok.set.
-    addToast(`Open ${PROVIDER_LABELS[tile.provider]} configuration (stub)`, 'info');
+    if (onConfigure) {
+      onConfigure(tile.provider, tile);
+      return;
+    }
+    // Chat-context fallback: no parent handler wired, so surface a hint
+    // that the action lives in the Adaptive Inference tab.
+    addToast(
+      `Open Business Profiles → Adaptive Inference to configure ${PROVIDER_LABELS[tile.provider]}.`,
+      'info',
+    );
   };
 
   return (

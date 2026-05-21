@@ -917,7 +917,16 @@ function InferenceByokPanel({
         </Card>
       ) : null}
 
-      <BYOKGrid providers={tiles} />
+      <BYOKGrid
+        providers={tiles}
+        onConfigure={(providerKey) => {
+          // Map the BYOKGrid's narrow provider enum to the form's wider one.
+          const formProvider =
+            providerKey === 'gemini' ? 'google_gemini' : (providerKey as BYOKAddFormProvider);
+          onProviderChange(formProvider);
+          onOpenForm();
+        }}
+      />
     </div>
   );
 }

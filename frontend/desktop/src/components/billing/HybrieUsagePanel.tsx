@@ -398,11 +398,6 @@ export function HybrieUsagePanel({ snapshot, loading, error, className }: Hybrie
         <ByModeTable rows={mtd.by_mode} />
         <ByProviderTable rows={mtd.by_provider} />
       </div>
-
-      <div className="rounded-lg border border-border/70 bg-secondary/20 px-3 py-2 text-[11px] text-muted-foreground">
-        Autumn-recorded events: {snapshot.autumn_events.length} · Unmetered events:{' '}
-        {snapshot.unmetered_event_count}
-      </div>
     </div>
   );
 }

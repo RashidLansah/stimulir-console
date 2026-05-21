@@ -1,4 +1,5 @@
 import { Cloud, Cpu, Key, Sparkles } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useAppDialog } from '@/components/ui/app-dialog';
@@ -81,10 +82,12 @@ function ModeCard({
   mode,
   compact,
   onWaitlist,
+  onNavigate,
 }: {
   mode: DeploymentMode;
   compact: boolean;
   onWaitlist?: () => void;
+  onNavigate?: (modeId: DeploymentMode['id']) => void;
 }) {
   const Icon = mode.icon;
   const isDisabled = Boolean(mode.disabled);
@@ -96,7 +99,9 @@ function ModeCard({
   const handleCtaClick = () => {
     if (isDisabled) {
       onWaitlist?.();
+      return;
     }
+    onNavigate?.(mode.id);
   };
 
   return (
@@ -186,6 +191,16 @@ export function DeploymentModesOverview({
   className,
 }: DeploymentModesOverviewProps) {
   const dialog = useAppDialog();
+  const navigate = useNavigate();
+
+  // Map each active mode's CTA to the right Adaptive Inference subtab.
+  // - BYOK "Manage providers" → /profiles?tab=adaptive-inference&sub=byok
+  // - MI   "View usage"       → /profiles?tab=adaptive-inference&sub=usage
+  // BYOC stays on the waitlist dialog (no inference surface yet).
+  const handleNavigate = (modeId: DeploymentModeId) => {
+    const subtab = modeId === 'byok' ? 'byok' : modeId === 'mi' ? 'usage' : 'api-keys';
+    navigate(`/profiles?tab=adaptive-inference&sub=${subtab}`);
+  };
 
   const handleWaitlist = () => {
     void dialog.alert({
@@ -247,6 +262,7 @@ export function DeploymentModesOverview({
             mode={mode}
             compact={compact}
             onWaitlist={mode.id === 'byoc' ? handleWaitlist : undefined}
+            onNavigate={mode.id === 'byoc' ? undefined : handleNavigate}
           />
         ))}
       </div>

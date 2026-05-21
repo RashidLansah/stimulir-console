@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render as rtlRender, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
+import type { ReactElement } from 'react';
 
 import { DeploymentModesOverview } from './DeploymentModesOverview';
 
@@ -12,13 +14,19 @@ vi.mock('@/components/ui/app-dialog', () => ({
   })),
 }));
 
+// `useNavigate()` requires a router context. Wrap every render in a
+// MemoryRouter so the navigate hook resolves without exploding.
+function renderWithRouter(ui: ReactElement) {
+  return rtlRender(<MemoryRouter>{ui}</MemoryRouter>);
+}
+
 describe('DeploymentModesOverview', () => {
   beforeEach(() => {
     alertSpy.mockClear();
   });
 
   it('renders all three deployment modes with their pricing', () => {
-    render(<DeploymentModesOverview />);
+    renderWithRouter(<DeploymentModesOverview />);
 
     expect(screen.getByText('BYOK')).toBeTruthy();
     expect(screen.getByText('MI')).toBeTruthy();
@@ -31,7 +39,7 @@ describe('DeploymentModesOverview', () => {
   });
 
   it('marks the BYOC card as coming soon with a visible badge and reduced opacity', () => {
-    const { container } = render(<DeploymentModesOverview />);
+    const { container } = renderWithRouter(<DeploymentModesOverview />);
 
     // The "Coming soon" badge surfaces the disabled-but-visible affordance.
     expect(screen.getByText(/Coming soon/i)).toBeTruthy();
@@ -45,7 +53,7 @@ describe('DeploymentModesOverview', () => {
   });
 
   it('shows the BYOC bullet points describing dedicated cloud isolation', () => {
-    render(<DeploymentModesOverview />);
+    renderWithRouter(<DeploymentModesOverview />);
     expect(
       screen.getByText(/Dedicated cloud isolation in customer-owned AWS\/GCP\/Azure/i),
     ).toBeTruthy();
@@ -60,7 +68,7 @@ describe('DeploymentModesOverview', () => {
 
   it('opens the waitlist dialog when the BYOC CTA is clicked', async () => {
     const user = userEvent.setup();
-    render(<DeploymentModesOverview />);
+    renderWithRouter(<DeploymentModesOverview />);
 
     const joinWaitlist = screen.getByRole('button', { name: /Join waitlist/i });
     await user.click(joinWaitlist);
@@ -72,7 +80,7 @@ describe('DeploymentModesOverview', () => {
 
   it('does not call the dialog when interactive BYOK/MI CTAs are clicked', async () => {
     const user = userEvent.setup();
-    render(<DeploymentModesOverview />);
+    renderWithRouter(<DeploymentModesOverview />);
 
     const manageProviders = screen.getByRole('button', { name: /Manage providers/i });
     const viewUsage = screen.getByRole('button', { name: /View usage/i });
