@@ -128,11 +128,6 @@ export function UsageTable({
             </tbody>
           </table>
         </div>
-        {import.meta.env.DEV ? (
-          <pre className="m-4 max-h-48 overflow-auto rounded-md border border-dashed border-border bg-muted/30 p-2 text-[10px] text-muted-foreground">
-            {JSON.stringify({ title, description, rows }, null, 2)}
-          </pre>
-        ) : null}
       </CardContent>
     </Card>
   );

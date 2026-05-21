@@ -128,11 +128,6 @@ export function AccessKeyRevealOnce({
               : 'Secret hidden. Click "Reveal" to display it once.'}
           </div>
         )}
-        {import.meta.env.DEV ? (
-          <pre className="max-h-40 overflow-auto rounded-md border border-dashed border-border bg-muted/30 p-2 text-[10px] text-muted-foreground">
-            {JSON.stringify({ api_key_id, prefix, name, env, hasSecret: Boolean(secret), alreadyRevealed }, null, 2)}
-          </pre>
-        ) : null}
       </CardContent>
       <CardFooter className="flex items-center gap-2 p-4 pt-0">
         <button
