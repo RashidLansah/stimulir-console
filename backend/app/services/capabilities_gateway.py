@@ -2441,21 +2441,27 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
         kind="action",
         title="Create workspace API key",
         description=(
-            "Mint a new Stimulir-issued API key for the active workspace. The plaintext "
-            "secret is revealed once via an api_key_created card; subsequent reads expose only the prefix. "
-            "Optional OpenRouter-style controls: `credit_limit_pence` caps per-key spend in pence (1/100 GBP); "
-            "`credit_limit_reset_period` (daily | weekly | monthly) is the rolling window for that cap, "
-            "omit it for a lifetime budget; `expires_in_days` sets an absolute expiration server-side "
-            "(`expires_at = now + days`)."
+            "Open a form card to mint a new Stimulir-issued API key for the active "
+            "workspace. The form pre-fills with the LLM's extracted intent — name, env, "
+            "and optional OpenRouter-style controls (credit_limit_pence, "
+            "credit_limit_reset_period in {daily,weekly,monthly}, expires_in_days 1-3650) — "
+            "and the user can edit every field before clicking 'Mint key'. The actual "
+            "DB write happens when the form POSTs to /api/v1/workspace/api-keys; the "
+            "plaintext is revealed exactly once in the response card. **Pass the args "
+            "you've extracted from the user's prompt — do not omit them to 'leave it "
+            "for the form'; the form shows them so the user can see and adjust them.**"
         ),
         domains=("engineering_ops",),
-        mutates=True,
-        requires_confirmation=True,
+        # The capability call itself is non-mutating — it just opens a form.
+        # The mutation happens at the REST endpoint when the user submits.
+        # Mirrors the add_byok_credential pattern (no confirmation chip).
+        mutates=False,
+        requires_confirmation=False,
         audit_level="high",
         ext_app_supported=True,
         input_schema=_object_schema(
             {
-                "name": {"type": "string", "minLength": 1, "maxLength": 255},
+                "name": {"type": "string", "maxLength": 255},
                 "env": {"type": "string", "enum": ["prod", "staging", "dev"]},
                 "ip_allowlist": {"type": "array", "items": {"type": "string"}},
                 "credit_limit_pence": {"type": "integer", "minimum": 0},
@@ -2465,21 +2471,15 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
                 },
                 "expires_in_days": {"type": "integer", "minimum": 1, "maximum": 3650},
             },
-            required=("name",),
+            # All fields optional — the LLM provides what it could extract from
+            # the user's prompt; the form fills in the rest with defaults that
+            # the user can edit before submitting.
+            required=(),
         ),
         output_schema=_object_schema(
             {
-                "id": {"type": "string"},
-                "name": {"type": "string"},
-                "env": {"type": "string"},
-                "prefix": {"type": "string"},
-                "key": {"type": "string"},
-                "created_at": {"type": "string"},
-                "ip_allowlist": {"type": "array"},
-                "credit_limit_pence": {"type": ["integer", "null"]},
-                "credit_limit_reset_period": {"type": ["string", "null"]},
-                "credit_period_start": {"type": ["string", "null"]},
-                "expires_at": {"type": ["string", "null"]},
+                "form_opened": {"type": "boolean"},
+                "defaults": {"type": "object"},
             }
         ),
     ),
@@ -12514,126 +12514,96 @@ async def _handle_stimulir_console_create_api_key(
     authorized_scope: BusinessScope | None,
     **_: Any,
 ) -> dict[str, Any]:
+    """Open a masked API-key minting form card.
+
+    **Non-mutating**: this handler does NOT write to the DB. It returns
+    an ``api_key_create_form`` card pre-filled with whatever the LLM
+    extracted from the user's prompt (name, env, credit limit, reset
+    period, expiration). The user can edit every field before clicking
+    "Mint key"; the form POSTs to ``/api/v1/workspace/api-keys`` which
+    runs the actual create + reveal-once flow.
+
+    Mirrors the ``add_byok_credential`` pattern (no confirmation chip;
+    the form's Submit button is the explicit confirmation gesture).
+    """
     tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.create_api_key")
+
+    # All fields are optional pre-fills — the form will use the values the
+    # LLM extracted from the user's prompt, with sensible defaults for
+    # anything missing. Validate cheaply (type-check + range) and pass
+    # through; don't raise on missing — the form handles defaults.
     name = str(args.get("name") or "").strip()
-    if not name:
-        raise CapabilityExecutionError("name is required to create an API key", status_code=422)
     env = str(args.get("env") or "prod").strip().lower()
     if env not in {"prod", "staging", "dev"}:
-        raise CapabilityExecutionError(
-            "env must be one of prod, staging, dev",
-            status_code=422,
-        )
+        env = "prod"
+
     raw_allowlist = args.get("ip_allowlist") or args.get("ipAllowlist") or []
     if not isinstance(raw_allowlist, list):
-        raise CapabilityExecutionError("ip_allowlist must be an array of strings", status_code=422)
+        raw_allowlist = []
     ip_allowlist = [str(entry).strip() for entry in raw_allowlist if str(entry or "").strip()]
 
-    # ── engcmpt003 passthroughs ────────────────────────────────────────────
-    # Each field is optional. Validate types at the boundary and surface a
-    # 422 to the LLM so it can self-correct on a retry.
-    raw_credit_limit = args.get("credit_limit_pence") if "credit_limit_pence" in args else args.get("creditLimitPence")
-    credit_limit_pence: int | None = None
-    if raw_credit_limit is not None:
-        if isinstance(raw_credit_limit, bool) or not isinstance(raw_credit_limit, int):
-            raise CapabilityExecutionError(
-                "credit_limit_pence must be a non-negative integer (or omitted)",
-                status_code=422,
-            )
-        if raw_credit_limit < 0:
-            raise CapabilityExecutionError(
-                "credit_limit_pence must be a non-negative integer",
-                status_code=422,
-            )
-        credit_limit_pence = int(raw_credit_limit)
+    # Validate optional OpenRouter-style controls. On bad input, drop the
+    # field rather than raise — the form will leave it blank for the user.
+    credit_limit_pence = args.get("credit_limit_pence")
+    if credit_limit_pence is not None:
+        try:
+            credit_limit_pence = max(int(credit_limit_pence), 0)
+        except (TypeError, ValueError):
+            credit_limit_pence = None
 
-    raw_reset = args.get("credit_limit_reset_period") or args.get("creditLimitResetPeriod")
-    credit_limit_reset_period: str | None = None
-    if raw_reset is not None:
-        reset_clean = str(raw_reset).strip().lower()
-        if reset_clean not in {"daily", "weekly", "monthly"}:
-            raise CapabilityExecutionError(
-                "credit_limit_reset_period must be one of daily, weekly, monthly",
-                status_code=422,
-            )
-        credit_limit_reset_period = reset_clean
+    credit_limit_reset_period = args.get("credit_limit_reset_period")
+    if credit_limit_reset_period is not None:
+        if str(credit_limit_reset_period).strip().lower() not in {"daily", "weekly", "monthly"}:
+            credit_limit_reset_period = None
 
-    raw_expires_days = args.get("expires_in_days") if "expires_in_days" in args else args.get("expiresInDays")
-    expires_in_days: int | None = None
-    if raw_expires_days is not None:
-        if isinstance(raw_expires_days, bool) or not isinstance(raw_expires_days, int):
-            raise CapabilityExecutionError(
-                "expires_in_days must be a positive integer (or omitted)",
-                status_code=422,
-            )
-        if raw_expires_days < 1 or raw_expires_days > 3650:
-            raise CapabilityExecutionError(
-                "expires_in_days must be between 1 and 3650",
-                status_code=422,
-            )
-        expires_in_days = int(raw_expires_days)
+    expires_in_days = args.get("expires_in_days")
+    if expires_in_days is not None:
+        try:
+            expires_in_days = int(expires_in_days)
+            if expires_in_days < 1 or expires_in_days > 3650:
+                expires_in_days = None
+        except (TypeError, ValueError):
+            expires_in_days = None
 
-    try:
-        response = await workspace_api_keys_api.create_api_key(
-            payload=workspace_api_keys_api.ApiKeyCreateIn(
-                name=name,
-                env=env,  # type: ignore[arg-type]
-                ip_allowlist=ip_allowlist,
-                credit_limit_pence=credit_limit_pence,
-                credit_limit_reset_period=credit_limit_reset_period,  # type: ignore[arg-type]
-                expires_in_days=expires_in_days,
-            ),
-            request=None,  # type: ignore[arg-type]
-            x_business_profile_id=str(tenant_scope.business_profile_id),
-            db=db,
-            current_user=current_user,
-        )
-    except HTTPException as exc:
-        raise CapabilityExecutionError(str(exc.detail), status_code=exc.status_code) from exc
-
-    created = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
-    api_key_id = str(created.get("id") or "")
-    plaintext = str(created.get("key") or "")
-    prefix = str(created.get("prefix") or "")
-    created_at = created.get("created_at")
-    # Renderer (AccessKeyRevealOnce) reads `api_key_id` + `secret`. The task
-    # contract also calls out `id` + `key` — emit both so either consumer wins.
-    card_payload = {
-        "api_key_id": api_key_id,
-        "id": api_key_id,
-        "name": created.get("name"),
-        "env": created.get("env"),
-        "prefix": prefix,
-        "secret": plaintext,
-        "key": plaintext,
-        "created_at": created_at,
-        "ip_allowlist": list(created.get("ip_allowlist") or []),
-        # engcmpt003 — included on the card so Settings UI can show next-reset
-        # + expiry chips without a follow-up GET.
-        "credit_limit_pence": created.get("credit_limit_pence"),
-        "credit_limit_reset_period": created.get("credit_limit_reset_period"),
-        "credit_period_start": created.get("credit_period_start"),
-        "expires_at": created.get("expires_at"),
+    form_payload: dict[str, Any] = {
+        "name": name or "production-default",
+        "env": env,
+        "ip_allowlist": ip_allowlist,
+        "credit_limit_pence": credit_limit_pence,
+        "credit_limit_reset_period": credit_limit_reset_period,
+        "expires_in_days": expires_in_days,
+        "endpoint": "/api/v1/workspace/api-keys",
+        "business_profile_id": str(tenant_scope.business_profile_id),
     }
     logger.info(
-        "stimulir_console.create_api_key minted business_profile_id=%s api_key_id=%s env=%s",
+        "stimulir_console.create_api_key opened form card business_profile_id=%s env=%s name_prefilled=%s",
         tenant_scope.business_profile_id,
-        api_key_id,
         env,
+        bool(name),
     )
     return {
         "success": True,
-        "data": created,
+        "data": {
+            "form_opened": True,
+            "defaults": {
+                "name": form_payload["name"],
+                "env": env,
+                "credit_limit_pence": credit_limit_pence,
+                "credit_limit_reset_period": credit_limit_reset_period,
+                "expires_in_days": expires_in_days,
+            },
+        },
         "cards": [
             {
-                "type": "api_key_created",
+                "type": "api_key_create_form",
                 "status": "complete",
-                "payload": card_payload,
-                "props": card_payload,
+                "payload": form_payload,
+                "props": form_payload,
             }
         ],
-        "uiActions": [_toast("success", f"API key '{name}' issued.")],
+        "uiActions": [],
     }
+
 
 
 async def _handle_stimulir_console_revoke_api_key(

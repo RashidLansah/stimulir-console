@@ -1,0 +1,422 @@
+import { useState, type FormEvent } from 'react';
+import { Eye, EyeOff, KeyRound, Loader2, ShieldCheck, Copy, Check } from 'lucide-react';
+
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { useToast } from '@/components/ui/toaster';
+import apiClient from '@/lib/api/client';
+import { cn } from '@/lib/utils';
+
+import { mask } from './CopyableInline';
+
+export type ApiKeyEnv = 'prod' | 'staging' | 'dev';
+export type ApiKeyResetPeriod = 'daily' | 'weekly' | 'monthly';
+
+export interface ApiKeyCreateFormProps {
+  /** LLM-extracted defaults — every field is editable in the form. */
+  name?: string;
+  env?: ApiKeyEnv;
+  ip_allowlist?: string[];
+  credit_limit_pence?: number | null;
+  credit_limit_reset_period?: ApiKeyResetPeriod | null;
+  expires_in_days?: number | null;
+  /** REST endpoint the form POSTs to. Always `/api/v1/workspace/api-keys`. */
+  endpoint?: string;
+  /** Active business profile id (forwarded as `x-business-profile-id` header). */
+  business_profile_id?: string;
+  /** Called when the key is minted successfully. */
+  onMinted?: (result: {
+    id: string;
+    name: string;
+    env: ApiKeyEnv;
+    prefix: string;
+    secret: string;
+  }) => void;
+  className?: string;
+}
+
+const ENV_LABELS: Record<ApiKeyEnv, string> = {
+  prod: 'Production',
+  staging: 'Staging',
+  dev: 'Development',
+};
+
+const RESET_LABELS: Record<ApiKeyResetPeriod, string> = {
+  daily: 'Daily',
+  weekly: 'Weekly',
+  monthly: 'Monthly',
+};
+
+const EXPIRY_PRESETS: { label: string; days: number | null }[] = [
+  { label: 'No expiration', days: null },
+  { label: '7 days', days: 7 },
+  { label: '30 days', days: 30 },
+  { label: '90 days', days: 90 },
+  { label: '365 days', days: 365 },
+];
+
+/**
+ * API key minting form card.
+ *
+ * Opened by the `stimulir_console.create_api_key` capability when the
+ * LLM extracts intent from the user's prompt. Mirrors the BYOK form
+ * pattern:
+ *
+ * 1. LLM emits the tool_intent with the args it could extract.
+ * 2. Backend opens this form pre-filled with those args.
+ * 3. User reviews / edits every field. Submit POSTs to
+ *    `/api/v1/workspace/api-keys` directly.
+ * 4. Response includes the plaintext — rendered inline via the
+ *    "minted" view with prominent Copy + Hide toggle (revealed once).
+ *
+ * The plaintext exists in exactly two places: the user's clipboard
+ * and the encrypted store. It never enters chat history, never enters
+ * the LLM context, never appears in tool-call telemetry.
+ */
+export function ApiKeyCreateForm({
+  name: initialName,
+  env: initialEnv,
+  credit_limit_pence: initialCreditPence,
+  credit_limit_reset_period: initialResetPeriod,
+  expires_in_days: initialExpiresInDays,
+  ip_allowlist = [],
+  endpoint = '/api/v1/workspace/api-keys',
+  business_profile_id,
+  onMinted,
+  className,
+}: ApiKeyCreateFormProps) {
+  const { addToast } = useToast();
+
+  const [name, setName] = useState(initialName?.trim() || 'production-default');
+  const [env, setEnv] = useState<ApiKeyEnv>(initialEnv ?? 'prod');
+  const [creditPence, setCreditPence] = useState<string>(
+    initialCreditPence != null ? String(initialCreditPence) : '',
+  );
+  const [resetPeriod, setResetPeriod] = useState<ApiKeyResetPeriod | ''>(
+    initialResetPeriod ?? '',
+  );
+  const [expiresInDays, setExpiresInDays] = useState<string>(
+    initialExpiresInDays != null ? String(initialExpiresInDays) : '',
+  );
+
+  const [submitting, setSubmitting] = useState(false);
+  const [minted, setMinted] = useState<{
+    id: string;
+    name: string;
+    env: ApiKeyEnv;
+    prefix: string;
+    secret: string;
+  } | null>(null);
+  const [revealSecret, setRevealSecret] = useState(true);
+  const [justCopied, setJustCopied] = useState(false);
+
+  const canSubmit = name.trim().length > 0 && !submitting && !minted;
+
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!canSubmit) return;
+    setSubmitting(true);
+    try {
+      const body: Record<string, unknown> = {
+        name: name.trim(),
+        env,
+        ip_allowlist,
+      };
+      const creditNum = creditPence.trim() ? Number(creditPence) : null;
+      if (Number.isFinite(creditNum) && creditNum != null && creditNum >= 0) {
+        body.credit_limit_pence = creditNum;
+      }
+      if (resetPeriod) {
+        body.credit_limit_reset_period = resetPeriod;
+      }
+      const expiresNum = expiresInDays.trim() ? Number(expiresInDays) : null;
+      if (Number.isFinite(expiresNum) && expiresNum != null && expiresNum >= 1 && expiresNum <= 3650) {
+        body.expires_in_days = expiresNum;
+      }
+
+      const headers: Record<string, string> = {};
+      if (business_profile_id) {
+        headers['x-business-profile-id'] = business_profile_id;
+      }
+      const response = await apiClient.post(endpoint, body, { headers });
+      const data = response?.data ?? {};
+      const result = {
+        id: String(data.id ?? ''),
+        name: String(data.name ?? name),
+        env: (data.env as ApiKeyEnv) ?? env,
+        prefix: String(data.prefix ?? ''),
+        secret: String(data.key ?? data.secret ?? ''),
+      };
+      setMinted(result);
+      addToast(`API key "${result.name}" issued.`, 'success', 5000);
+      onMinted?.(result);
+    } catch (err) {
+      const message = extractMessage(err) ?? 'Could not mint the API key. Try again.';
+      addToast(`Failed to mint API key: ${message}`, 'error', 6000);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCopyPlaintext = async () => {
+    if (!minted?.secret) return;
+    try {
+      await navigator.clipboard.writeText(minted.secret);
+      setJustCopied(true);
+      setTimeout(() => setJustCopied(false), 1500);
+    } catch {
+      addToast('Could not copy to clipboard.', 'error');
+    }
+  };
+
+  if (minted) {
+    const displayed = revealSecret ? minted.secret : mask(minted.secret);
+    return (
+      <Card className={cn('border-primary/30 bg-card text-card-foreground', className)}>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ShieldCheck className="h-4 w-4 text-primary" aria-hidden />
+            API key "{minted.name}" issued
+          </CardTitle>
+          <CardDescription>
+            This is the only time you can see the plaintext. Copy it now and store it in
+            your secret manager. Losing it means revoking + minting a new one.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="grid grid-cols-2 gap-2 text-[11px]">
+            <div className="rounded-md border border-border bg-secondary/30 p-2">
+              <div className="text-muted-foreground">Name</div>
+              <div className="font-medium text-foreground">{minted.name}</div>
+            </div>
+            <div className="rounded-md border border-border bg-secondary/30 p-2">
+              <div className="text-muted-foreground">Env</div>
+              <div className="font-medium uppercase text-foreground">{minted.env}</div>
+            </div>
+          </div>
+          <div className="grid gap-1">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-muted-foreground">Secret (revealed once)</span>
+              <button
+                type="button"
+                onClick={() => setRevealSecret((v) => !v)}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded text-xs text-muted-foreground hover:text-foreground',
+                )}
+                aria-label={revealSecret ? 'Hide secret' : 'Reveal secret'}
+              >
+                {revealSecret ? (
+                  <>
+                    <EyeOff className="h-3 w-3" aria-hidden /> Hide
+                  </>
+                ) : (
+                  <>
+                    <Eye className="h-3 w-3" aria-hidden /> Reveal
+                  </>
+                )}
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <code
+                className={cn(
+                  'min-w-0 flex-1 select-all rounded-md border border-border bg-background px-3 py-2 font-mono text-xs',
+                  revealSecret ? 'text-foreground' : 'text-muted-foreground',
+                )}
+              >
+                {displayed}
+              </code>
+              <button
+                type="button"
+                onClick={handleCopyPlaintext}
+                className={cn(
+                  'inline-flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3 py-2 text-xs font-medium text-primary-foreground',
+                  'hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                )}
+                aria-label="Copy API key to clipboard"
+              >
+                {justCopied ? (
+                  <>
+                    <Check className="h-3 w-3" aria-hidden /> Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" aria-hidden /> Copy
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            Prefix <code className="rounded bg-secondary/60 px-1">{minted.prefix}</code> stays
+            visible in listings; the rest is gone forever after dismissal.
+          </p>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  return (
+    <Card className={cn('border-border', className)} aria-label="Create workspace API key">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <KeyRound className="h-4 w-4 text-primary" aria-hidden />
+          Mint workspace API key
+        </CardTitle>
+        <CardDescription>
+          Review or edit any field below — the values pre-filled here are what the assistant
+          inferred from your prompt. Submitting opens the encrypted store and reveals the
+          plaintext exactly once.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form onSubmit={handleSubmit} className="grid gap-4">
+          <div className="grid gap-1">
+            <label htmlFor="apikey-name" className="text-xs font-medium text-muted-foreground">
+              Name <span className="text-destructive">*</span>
+            </label>
+            <input
+              id="apikey-name"
+              type="text"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              maxLength={255}
+              required
+              autoComplete="off"
+              className={cn(
+                'w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground',
+                'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              )}
+              placeholder='e.g. "chatbot-team", "production-default"'
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="grid gap-1">
+              <label htmlFor="apikey-env" className="text-xs font-medium text-muted-foreground">
+                Environment
+              </label>
+              <select
+                id="apikey-env"
+                value={env}
+                onChange={(event) => setEnv(event.target.value as ApiKeyEnv)}
+                className={cn(
+                  'w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground',
+                  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                )}
+              >
+                {(['prod', 'staging', 'dev'] as const).map((value) => (
+                  <option key={value} value={value}>
+                    {ENV_LABELS[value]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid gap-1">
+              <label
+                htmlFor="apikey-expires"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                Expires after
+              </label>
+              <select
+                id="apikey-expires"
+                value={expiresInDays || ''}
+                onChange={(event) => setExpiresInDays(event.target.value)}
+                className={cn(
+                  'w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground',
+                  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                )}
+              >
+                {EXPIRY_PRESETS.map((preset) => (
+                  <option key={preset.label} value={preset.days == null ? '' : String(preset.days)}>
+                    {preset.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="grid gap-1">
+              <label
+                htmlFor="apikey-credit"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                Credit limit (pence)
+              </label>
+              <input
+                id="apikey-credit"
+                type="number"
+                min={0}
+                step={1}
+                value={creditPence}
+                onChange={(event) => setCreditPence(event.target.value)}
+                className={cn(
+                  'w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground',
+                  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                )}
+                placeholder="Blank = unlimited"
+              />
+            </div>
+            <div className="grid gap-1">
+              <label
+                htmlFor="apikey-reset"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                Reset limit every…
+              </label>
+              <select
+                id="apikey-reset"
+                value={resetPeriod}
+                onChange={(event) => setResetPeriod(event.target.value as ApiKeyResetPeriod | '')}
+                className={cn(
+                  'w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground',
+                  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                )}
+              >
+                <option value="">N/A (lifetime budget)</option>
+                {(['daily', 'weekly', 'monthly'] as const).map((value) => (
+                  <option key={value} value={value}>
+                    {RESET_LABELS[value]}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="submit"
+              disabled={!canSubmit}
+              className={cn(
+                'inline-flex items-center gap-2 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground',
+                'hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                'disabled:cursor-not-allowed disabled:opacity-50',
+              )}
+            >
+              {submitting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Minting…
+                </>
+              ) : (
+                <>Mint key</>
+              )}
+            </button>
+          </div>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
+
+function extractMessage(err: unknown): string | null {
+  if (typeof err === 'object' && err !== null) {
+    const e = err as { response?: { data?: { detail?: unknown; message?: unknown } }; message?: unknown };
+    const detail = e.response?.data?.detail;
+    if (typeof detail === 'string' && detail.trim()) return detail;
+    if (typeof e.response?.data?.message === 'string' && e.response.data.message.trim()) {
+      return e.response.data.message;
+    }
+    if (typeof e.message === 'string' && e.message.trim()) return e.message;
+  }
+  return null;
+}

@@ -36,8 +36,18 @@ The five mutating capabilities require confirmation; the framework emits a
 
 ### Mutating capabilities (require confirmation)
 - `stimulir_console.create_api_key`
-  - Mints a new key, returns the plaintext exactly once via an `api_key_created` card.
-  - Args: `{name: string, env: 'prod'|'staging'|'dev', ip_allowlist?: string[]}`
+  - Opens an editable `api_key_create_form` card pre-filled with the args
+    you extract. The user reviews/edits and clicks "Mint key"; the form
+    POSTs to `/api/v1/workspace/api-keys` and the plaintext is revealed
+    exactly once via an `api_key_created` card.
+  - Pass every value you've extracted from the user's prompt — the form
+    is editable but the pre-fill is what the user sees first, so the
+    closer your args match their intent the better the UX.
+  - Args (ALL optional, but extract whatever the user supplied):
+    `{name?: string, env?: 'prod'|'staging'|'dev', ip_allowlist?: string[],
+       credit_limit_pence?: integer (per-key spend cap in pence),
+       credit_limit_reset_period?: 'daily'|'weekly'|'monthly',
+       expires_in_days?: integer (1-3650)}`
 - `stimulir_console.revoke_api_key`
   - Soft-revokes (sets `revoked_at = now()`). Idempotent.
   - Args: `{api_key_id: string (UUID)}`
@@ -101,7 +111,13 @@ This skill uses **tool_intents**.
 ### Create an API key (production)
 
 ```json
-{"tool_intents": [{"tool": "stimulir_console.create_api_key", "args": {"name": "production-default", "env": "prod", "ip_allowlist": []}}]}
+{"tool_intents": [{"tool": "stimulir_console.create_api_key", "args": {"name": "production-default", "env": "prod"}}]}
+```
+
+### Create a key with a credit cap + expiry (pre-fills the form for the user)
+
+```json
+{"tool_intents": [{"tool": "stimulir_console.create_api_key", "args": {"name": "chatbot-team", "env": "prod", "credit_limit_pence": 5000, "credit_limit_reset_period": "monthly", "expires_in_days": 90}}]}
 ```
 
 ### Revoke an API key

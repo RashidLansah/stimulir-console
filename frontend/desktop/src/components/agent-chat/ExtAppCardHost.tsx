@@ -57,6 +57,7 @@ import { CAPABILITY_REFRESH_EVENT } from '@/lib/business-context';
 import {
   AccessKeysTable,
   AccessKeyRevealOnce,
+  ApiKeyCreateForm,
   BYOKGrid,
   BYOKAddForm,
   DeploymentModesOverview,
@@ -64,6 +65,7 @@ import {
   UsageTable,
   type AccessKeysTableProps,
   type AccessKeyRevealOnceProps,
+  type ApiKeyCreateFormProps,
   type BYOKGridProps,
   type BYOKAddFormProps,
   type UsageChartProps,
@@ -120,6 +122,7 @@ function cardIcon(card: RuntimeExtAppCard) {
   if (card.type === 'growth_signal_grid') return FileText;
   if (card.type === 'api_keys_table') return KeyRound;
   if (card.type === 'api_key_created') return Eye;
+  if (card.type === 'api_key_create_form') return KeyRound;
   if (card.type === 'byok_grid') return Layers;
   if (card.type === 'byok_add_form') return KeyRound;
   if (card.type === 'deployment_modes_overview') return Cloud;
@@ -1521,6 +1524,9 @@ function EmbeddedCardBody({
       ) : null}
       {card.type === 'api_key_created' ? (
         <AccessKeyRevealOnce {...(card.payload as unknown as AccessKeyRevealOnceProps)} />
+      ) : null}
+      {card.type === 'api_key_create_form' ? (
+        <ApiKeyCreateForm {...(card.payload as unknown as ApiKeyCreateFormProps)} />
       ) : null}
       {card.type === 'byok_grid' ? (
         <BYOKGrid {...(card.payload as unknown as BYOKGridProps)} />

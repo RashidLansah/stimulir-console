@@ -181,10 +181,15 @@ def _patch_agent_action(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_create_api_key_pending_confirmation_envelope(monkeypatch):
-    _patch_invocation_creator(monkeypatch)
-    _patch_agent_action(monkeypatch)
+async def test_create_api_key_opens_form_card_without_confirmation():
+    """The capability is non-mutating — it returns an `api_key_create_form`
+    card pre-filled with the LLM's extracted args. The Mint button on the
+    form is the explicit confirmation; the form POSTs to
+    /api/v1/workspace/api-keys to actually create the key.
 
+    Matches the pattern established by add_byok_credential: no pre-step
+    confirmation chip, no opaque "requires confirmation" UI. The form is
+    the confirmation surface."""
     db = _FakeDB()
     invocation, result = await cg.execute_capability(
         db=db,
@@ -197,36 +202,26 @@ async def test_create_api_key_pending_confirmation_envelope(monkeypatch):
         confirmed=False,
     )
 
-    assert invocation.status == "pending_confirmation"
-    assert result["success"] is False
-    assert "requiresConfirmation" in result
+    # No confirmation pre-step — straight to completed + form card.
+    assert invocation.status == "completed"
+    assert result["success"] is True
     cards = result.get("cards") or []
-    assert any(card.get("type") == "pending_confirmation" for card in cards)
+    assert not any(c.get("type") == "pending_confirmation" for c in cards), cards
+    assert not any(c.get("type") == "api_key_created" for c in cards), (
+        "Capability call must NOT mint — only the form submit should."
+    )
+    form = next((c for c in cards if c.get("type") == "api_key_create_form"), None)
+    assert form is not None
+    payload = form.get("payload") or {}
+    assert payload["name"] == "ci-key"
+    assert payload["env"] == "prod"
+    assert payload["endpoint"] == "/api/v1/workspace/api-keys"
 
 
 @pytest.mark.asyncio
-async def test_create_api_key_confirmed_emits_api_key_created_card(monkeypatch):
-    _patch_invocation_creator(monkeypatch)
-
-    plaintext = "hyb_abcdefghijklmno"
-    api_key_id = uuid4()
-    created_at = datetime.now(timezone.utc)
-
-    async def _fake_create(payload, **kwargs):
-        return SimpleNamespace(
-            model_dump=lambda mode="json": {
-                "id": str(api_key_id),
-                "name": payload.name,
-                "env": payload.env,
-                "prefix": "hyb_abcdef",
-                "key": plaintext,
-                "ip_allowlist": list(payload.ip_allowlist or []),
-                "created_at": created_at.isoformat(),
-            }
-        )
-
-    monkeypatch.setattr(workspace_api_keys_api, "create_api_key", _fake_create)
-
+async def test_create_api_key_form_prefilled_with_credit_limit_and_expiry():
+    """The LLM passes whatever it could extract; the form pre-fill carries
+    every field through so the user sees and can adjust them."""
     db = _FakeDB()
     invocation, result = await cg.execute_capability(
         db=db,
@@ -234,26 +229,81 @@ async def test_create_api_key_confirmed_emits_api_key_created_card(monkeypatch):
         current_user={"id": TEST_USER_ID, "email": "test@example.com"},
         key="stimulir_console.create_api_key",
         scope={"businessProfileId": TEST_BP_ID},
-        args={"name": "ci-key", "env": "prod", "ip_allowlist": []},
+        args={
+            "name": "chatbot-team",
+            "env": "prod",
+            "credit_limit_pence": 5000,
+            "credit_limit_reset_period": "monthly",
+            "expires_in_days": 90,
+        },
         authorized_scope=_scope_for_test(),
-        confirmed=True,
+        confirmed=False,
     )
 
     assert invocation.status == "completed"
-    assert result["success"] is True
-    cards = result.get("cards") or []
-    assert len(cards) >= 1
-    api_key_card = next((c for c in cards if c.get("type") == "api_key_created"), None)
-    assert api_key_card is not None, f"Expected api_key_created card, got {cards}"
-    payload = api_key_card.get("payload") or {}
-    # Renderer prop names (AccessKeyRevealOnce)
-    assert payload.get("api_key_id") == str(api_key_id)
-    assert payload.get("secret") == plaintext
-    # Task spec keys
-    assert payload.get("id") == str(api_key_id)
-    assert payload.get("key") == plaintext
-    assert payload.get("prefix") == "hyb_abcdef"
-    assert payload.get("env") == "prod"
+    form = next(c for c in result["cards"] if c.get("type") == "api_key_create_form")
+    payload = form["payload"]
+    assert payload["name"] == "chatbot-team"
+    assert payload["credit_limit_pence"] == 5000
+    assert payload["credit_limit_reset_period"] == "monthly"
+    assert payload["expires_in_days"] == 90
+
+
+@pytest.mark.asyncio
+async def test_create_api_key_form_defaults_when_args_omitted():
+    """User says 'Mint me an API key' without specifying anything; the
+    form opens with sensible defaults (name='production-default', env='prod',
+    no credit limit, no expiration)."""
+    db = _FakeDB()
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID, "email": "test@example.com"},
+        key="stimulir_console.create_api_key",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={},
+        authorized_scope=_scope_for_test(),
+        confirmed=False,
+    )
+
+    assert invocation.status == "completed"
+    form = next(c for c in result["cards"] if c.get("type") == "api_key_create_form")
+    payload = form["payload"]
+    assert payload["name"] == "production-default"
+    assert payload["env"] == "prod"
+    assert payload["credit_limit_pence"] is None
+    assert payload["credit_limit_reset_period"] is None
+    assert payload["expires_in_days"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_api_key_form_drops_invalid_optional_fields():
+    """Defence-in-depth: garbage in optional fields is silently dropped
+    (form leaves them blank for the user to fill). Strict validation
+    lives at the REST endpoint when the form actually POSTs."""
+    db = _FakeDB()
+    invocation, result = await cg.execute_capability(
+        db=db,
+        request=SimpleNamespace(),
+        current_user={"id": TEST_USER_ID, "email": "test@example.com"},
+        key="stimulir_console.create_api_key",
+        scope={"businessProfileId": TEST_BP_ID},
+        args={
+            "name": "x",
+            "env": "garbage",  # → defaults to prod
+            "credit_limit_pence": "not-a-number",
+            "credit_limit_reset_period": "yearly",  # not in enum
+            "expires_in_days": 9999,  # out of range
+        },
+        authorized_scope=_scope_for_test(),
+        confirmed=False,
+    )
+    form = next(c for c in result["cards"] if c.get("type") == "api_key_create_form")
+    payload = form["payload"]
+    assert payload["env"] == "prod"
+    assert payload["credit_limit_pence"] is None
+    assert payload["credit_limit_reset_period"] is None
+    assert payload["expires_in_days"] is None
 
 
 # ===========================================================================
@@ -674,13 +724,12 @@ def test_all_five_capabilities_are_registered():
 
 def test_mutating_capabilities_require_confirmation():
     """Capabilities that mutate DB state on execution require an
-    explicit confirmation chip. ``add_byok_credential`` is excluded
-    because its capability call is non-mutating — it only opens a
-    form card; the actual write happens at /workspace/byok where the
-    form posts, and the Submit button is the user's explicit
-    confirmation gesture."""
+    explicit confirmation chip. ``add_byok_credential`` and
+    ``create_api_key`` are both excluded because their capability calls
+    are non-mutating — they only open form cards; the actual write
+    happens at the REST endpoint when the form submits, and the form's
+    Submit button is the user's explicit confirmation gesture."""
     mutating = (
-        "stimulir_console.create_api_key",
         "stimulir_console.revoke_api_key",
         "stimulir_console.disable_byok_credential",
     )
@@ -689,13 +738,14 @@ def test_mutating_capabilities_require_confirmation():
         assert definition.requires_confirmation is True, f"{key} should require confirmation"
         assert definition.mutates is True, f"{key} should be marked mutates=True"
 
-    # add_byok_credential is non-mutating + no-confirmation: the form
-    # card is the confirmation surface; the REST endpoint that the
-    # form POSTs to does its own audit logging.
-    add_def = cg.CAPABILITY_REGISTRY["stimulir_console.add_byok_credential"]
-    assert add_def.requires_confirmation is False
-    assert add_def.mutates is False
-    assert add_def.audit_level == "high", "form-open should still be a high-audit event"
+    # Form-opening capabilities — non-mutating + no-confirmation. The form
+    # card is the confirmation surface; the REST endpoint the form posts
+    # to does its own audit chain.
+    for form_open_key in ("stimulir_console.create_api_key", "stimulir_console.add_byok_credential"):
+        form_def = cg.CAPABILITY_REGISTRY[form_open_key]
+        assert form_def.requires_confirmation is False, f"{form_open_key} should not require confirmation"
+        assert form_def.mutates is False, f"{form_open_key} should be marked mutates=False"
+        assert form_def.audit_level == "high", f"{form_open_key} form-open should still be high-audit"
 
     list_def = cg.CAPABILITY_REGISTRY["stimulir_console.list_byok_credentials"]
     assert list_def.requires_confirmation is False
