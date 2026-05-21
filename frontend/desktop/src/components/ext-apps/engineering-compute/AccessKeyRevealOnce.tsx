@@ -23,16 +23,18 @@ export interface AccessKeyRevealOnceProps {
 }
 
 /**
- * Single-key reveal panel. P0 stub:
- *  - On first render with a secret, allows reveal + copy-to-clipboard once.
- *  - Uses sessionStorage keyed by api_key_id so the reveal flag survives component remount.
+ * Single-key reveal panel — shown exactly once when a key is minted.
+ *
+ *  - On first render with a `secret`, allows reveal + copy-to-clipboard once.
+ *  - Uses sessionStorage keyed by api_key_id so the reveal flag survives
+ *    a component remount within the same session.
  *  - Subsequent renders (after copy/reveal) only show the redacted prefix.
  *  - Copy button is visually primary; a "Hide" toggle flips between plaintext
- *    and a masked view (e.g. `hyb_XXXXXXXXwxyz`) so the user can hide it
+ *    and a masked view (`hyb_<prefix>············`) so the user can hide it
  *    again before copying.
  *
- * In real flow the backend should never return `secret` more than once. This component
- * defends in depth by gating on a client-side flag in addition.
+ * The backend never returns `secret` more than once. This component defends
+ * in depth by also gating on a client-side flag.
  */
 export function AccessKeyRevealOnce({
   api_key_id,

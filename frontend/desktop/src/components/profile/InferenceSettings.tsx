@@ -44,6 +44,7 @@ import {
 } from '@/components/ext-apps/engineering-compute';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
 import { useBusiness } from '@/lib/business-context';
 import apiClient from '@/lib/api/client';
 import { cn } from '@/lib/utils';
@@ -282,6 +283,7 @@ export function InferenceSettings({
 }: InferenceSettingsProps) {
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
+  const dialog = useAppDialog();
 
   // Allow standalone use: prefer the prop, but fall back to the active profile.
   const resolvedProfileId = useMemo(() => {
@@ -329,6 +331,46 @@ export function InferenceSettings({
       setApiKeysLoading(false);
     }
   }, [addToast]);
+
+  const handleRevokeApiKey = useCallback(
+    async (row: AccessKeyRow) => {
+      // Confirm first — revoke is permanent (idempotent on the server but
+      // the customer's apps using that key will start 401-ing immediately).
+      const confirmed = await dialog.confirm({
+        title: `Revoke API key "${row.name}"?`,
+        message: (
+          <div className="space-y-2 text-sm">
+            <p>
+              Once revoked, any clients still using this key will start receiving
+              <code className="ml-1 rounded bg-secondary/60 px-1 py-0.5">401 Unauthorized</code>.
+              This action is permanent — you cannot un-revoke; you'll need to mint a new key.
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Key prefix: <code className="rounded bg-secondary/60 px-1">{row.prefix}</code>
+              {' · '}env: <code className="rounded bg-secondary/60 px-1 uppercase">{row.env}</code>
+            </p>
+          </div>
+        ),
+        confirmText: 'Revoke key',
+        cancelText: 'Keep it',
+        tone: 'destructive',
+      });
+      if (!confirmed) return;
+
+      try {
+        await apiClient.delete(`/api/v1/workspace/api-keys/${row.id}`);
+        addToast(`API key "${row.name}" revoked.`, 'success', 3000);
+        await refreshApiKeys();
+      } catch (err) {
+        addToast(
+          `Could not revoke "${row.name}": ${extractErrorMessage(err)}`,
+          'error',
+          5000,
+        );
+      }
+    },
+    [addToast, dialog, refreshApiKeys],
+  );
 
   const refreshByok = useCallback(async () => {
     setByokLoading(true);
@@ -523,6 +565,7 @@ export function InferenceSettings({
           revealedKey={revealedKey}
           onDismissRevealedKey={handleDismissRevealedKey}
           onRefresh={refreshApiKeys}
+          onRevoke={handleRevokeApiKey}
           hasProfile={hasProfile}
         />
       ) : null}
@@ -573,6 +616,7 @@ interface InferenceApiKeysPanelProps {
   revealedKey: RevealedKey | null;
   onDismissRevealedKey: () => void;
   onRefresh: () => void;
+  onRevoke: (row: AccessKeyRow) => void | Promise<void>;
   hasProfile: boolean;
 }
 
@@ -589,6 +633,7 @@ function InferenceApiKeysPanel({
   revealedKey,
   onDismissRevealedKey,
   onRefresh,
+  onRevoke,
   hasProfile,
 }: InferenceApiKeysPanelProps) {
   return (
@@ -804,7 +849,7 @@ function InferenceApiKeysPanel({
         </div>
       ) : null}
 
-      <AccessKeysTable rows={rows} />
+      <AccessKeysTable rows={rows} onRevoke={onRevoke} />
     </div>
   );
 }

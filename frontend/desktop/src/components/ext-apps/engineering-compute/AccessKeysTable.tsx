@@ -22,6 +22,12 @@ export interface AccessKeysTableProps {
   description?: string;
   rows: AccessKeyRow[];
   className?: string;
+  /** Called when a row's Revoke button is clicked. Receives the row so
+   *  the parent can show a confirmation dialog and POST DELETE
+   *  `/api/v1/workspace/api-keys/{id}`. When omitted, the button shows
+   *  a P0 fallback toast so the component remains self-contained in
+   *  chat contexts where there's no parent to handle the click. */
+  onRevoke?: (row: AccessKeyRow) => void | Promise<void>;
 }
 
 function envBadgeClass(env: AccessKeyEnv): string {
@@ -48,12 +54,21 @@ export function AccessKeysTable({
   description = 'Workspace-scoped keys for HybrIE SDK and console use. The full plaintext is shown exactly once at issue time; only the prefix and a blake3 hash are kept server-side after that.',
   rows,
   className,
+  onRevoke,
 }: AccessKeysTableProps) {
   const { addToast } = useToast();
 
   const handleRevoke = (row: AccessKeyRow) => {
-    // P0 stub: wire to stimulir-platform.api_keys.revoke in next phase.
-    addToast(`Revoke requested for "${row.name}" (stub)`, 'info');
+    if (onRevoke) {
+      void onRevoke(row);
+      return;
+    }
+    // Chat-context fallback: no parent handler wired, so point the user
+    // to the Adaptive Inference tab where the action lives.
+    addToast(
+      `Open Business Profiles → Adaptive Inference to revoke "${row.name}".`,
+      'info',
+    );
   };
 
   return (

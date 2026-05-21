@@ -40,6 +40,18 @@ vi.mock('@/components/ui/toaster', () => ({
   useToast: () => ({ addToast: addToastMock }),
 }));
 
+// useAppDialog requires AppDialogProvider in the tree — easier to stub
+// the hook directly for these focused render tests.
+const confirmDialogMock = vi.fn(async () => true);
+vi.mock('@/components/ui/app-dialog', () => ({
+  useAppDialog: () => ({
+    confirm: confirmDialogMock,
+    alert: vi.fn(),
+    prompt: vi.fn(),
+    select: vi.fn(),
+  }),
+}));
+
 const useBusinessMock = vi.fn();
 vi.mock('@/lib/business-context', () => ({
   useBusiness: () => useBusinessMock(),
