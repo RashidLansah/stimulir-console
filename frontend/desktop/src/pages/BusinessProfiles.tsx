@@ -7,6 +7,7 @@ import {
   getProfileIntegrationDisplayName,
 } from '@/components/profile/BusinessProfileCard';
 import { BusinessProfileEditor } from '@/components/profile/BusinessProfileEditor';
+import { InferenceSettings } from '@/components/profile/InferenceSettings';
 import { UserProfile } from '@/components/auth/UserProfile';
 // MFASetup is now in BusinessProfileEditor Workflows tab
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
@@ -33,6 +34,7 @@ import {
   Brain,
   BriefcaseBusiness,
   Clock3,
+  Cpu,
   FileCheck2,
   Search,
   TrendingUp,
@@ -69,7 +71,7 @@ interface BrowserContextRequestItem {
 
 type EditorTab = 'general' | 'vendors' | 'workflows' | 'memory' | 'team' | 'integrations' | 'api-keys';
 type LegacyEditorTab = EditorTab | 'patterns';
-type ProfileViewTab = 'overview' | 'adaptive-memory' | 'billing';
+type ProfileViewTab = 'overview' | 'adaptive-memory' | 'adaptive-inference' | 'billing';
 
 export function BusinessProfiles() {
   const [profiles, setProfiles] = useState<BusinessProfile[]>([]);
@@ -195,7 +197,9 @@ export function BusinessProfiles() {
         ? 'billing'
         : tabParam === 'adaptive-memory'
           ? 'adaptive-memory'
-          : 'overview';
+          : tabParam === 'adaptive-inference'
+            ? 'adaptive-inference'
+            : 'overview';
     setProfileViewTab(requestedTab);
   }, [searchParams]);
 
@@ -413,12 +417,18 @@ export function BusinessProfiles() {
   const adaptiveComputeAccessPending = Boolean(selectedProfile && selectedAiAccessLoading && !selectedAiAccessData);
   const adaptiveMemoryVisible = adaptiveComputeAccessPending || Boolean(adaptiveComputeFeature?.accessible);
   const adaptiveMemoryPreview = adaptiveMemoryVisible && Boolean(adaptiveComputeFeature?.is_preview);
-  const profileTabs = [
-    { key: 'overview' as const, label: 'Overview', preview: false },
+  const profileTabs: Array<{
+    key: ProfileViewTab;
+    label: string;
+    preview: boolean;
+    icon?: React.ComponentType<{ className?: string }>;
+  }> = [
+    { key: 'overview', label: 'Overview', preview: false },
     ...(adaptiveMemoryVisible
       ? [{ key: 'adaptive-memory' as const, label: 'Adaptive Memory', preview: adaptiveMemoryPreview }]
       : []),
-    { key: 'billing' as const, label: 'Billing', preview: false },
+    { key: 'adaptive-inference', label: 'Adaptive Inference', preview: false, icon: Cpu },
+    { key: 'billing', label: 'Billing', preview: false },
   ];
 
   const setBusinessViewTab = (nextTab: ProfileViewTab) => {
@@ -428,6 +438,8 @@ export function BusinessProfiles() {
       nextParams.set('tab', 'billing');
     } else if (nextTab === 'adaptive-memory') {
       nextParams.set('tab', 'adaptive-memory');
+    } else if (nextTab === 'adaptive-inference') {
+      nextParams.set('tab', 'adaptive-inference');
     } else {
       nextParams.delete('tab');
     }
@@ -464,6 +476,15 @@ export function BusinessProfiles() {
       </div>
     );
   }
+
+  // On mobile, render the tab strip as either a 2-col, 3-col, or 2x2 grid so
+  // labels never overflow when 3 or 4 tabs are present.
+  const mobileTabsGridClass =
+    profileTabs.length === 2
+      ? 'grid grid-cols-2 gap-1'
+      : profileTabs.length === 3
+        ? 'grid grid-cols-3 gap-1'
+        : 'grid grid-cols-2 grid-rows-2 gap-1';
 
   return (
     <div className={cn('finance-ops-theme bg-background', isMobile ? 'h-[100dvh] flex flex-col overflow-hidden' : 'min-h-screen')}>
@@ -612,49 +633,55 @@ export function BusinessProfiles() {
                   <div
                     className={cn(
                       'rounded-xl border border-border bg-secondary/35 p-1',
-                      isMobile
-                        ? profileTabs.length === 2
-                          ? 'grid grid-cols-2 gap-1'
-                          : 'grid grid-cols-[1fr_1.3fr_1fr] gap-1'
-                        : 'inline-flex'
+                      isMobile ? mobileTabsGridClass : 'inline-flex'
                     )}
                   >
-                    {profileTabs.map((tab) => (
-                      <button
-                        key={tab.key}
-                        onClick={() => setBusinessViewTab(tab.key)}
-                        aria-label={tab.preview ? `${tab.label} preview` : tab.label}
-                        className={cn(
-                          'rounded-lg font-semibold transition-colors',
-                          isMobile
-                            ? 'min-h-[42px] min-w-0 overflow-hidden px-1.5 py-1.5 text-center text-[11px] leading-tight'
-                            : tab.key === 'adaptive-memory'
-                              ? 'min-w-[138px] px-3 py-2 text-sm'
-                              : 'min-w-[108px] px-3 py-2 text-sm',
-                          profileViewTab === tab.key
-                            ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
-                            : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
-                        )}
-                      >
-                        <span
+                    {profileTabs.map((tab) => {
+                      const TabIcon = tab.icon;
+                      return (
+                        <button
+                          key={tab.key}
+                          onClick={() => setBusinessViewTab(tab.key)}
+                          aria-label={tab.preview ? `${tab.label} preview` : tab.label}
                           className={cn(
-                            'min-w-0 items-center justify-center overflow-hidden',
-                            isMobile ? 'inline-flex w-full gap-1' : 'inline-flex gap-1.5'
+                            'rounded-lg font-semibold transition-colors',
+                            isMobile
+                              ? 'min-h-[42px] min-w-0 overflow-hidden px-1.5 py-1.5 text-center text-[11px] leading-tight'
+                              : tab.key === 'adaptive-memory'
+                                ? 'min-w-[138px] px-3 py-2 text-sm'
+                                : tab.key === 'adaptive-inference'
+                                  ? 'min-w-[150px] px-3 py-2 text-sm'
+                                  : 'min-w-[108px] px-3 py-2 text-sm',
+                            profileViewTab === tab.key
+                              ? 'bg-card text-foreground shadow-sm ring-1 ring-primary/20'
+                              : 'text-muted-foreground hover:bg-card/70 hover:text-foreground',
                           )}
                         >
-                          <span className={cn('min-w-0 text-center', isMobile ? 'max-w-full truncate' : 'truncate')}>
-                            {tab.label}
+                          <span
+                            className={cn(
+                              'min-w-0 items-center justify-center overflow-hidden',
+                              isMobile ? 'inline-flex w-full gap-1' : 'inline-flex gap-1.5'
+                            )}
+                          >
+                            {TabIcon ? (
+                              <TabIcon className={cn('shrink-0', isMobile ? 'h-3.5 w-3.5' : 'h-4 w-4')} />
+                            ) : null}
+                            <span className={cn('min-w-0 text-center', isMobile ? 'max-w-full truncate' : 'truncate')}>
+                              {tab.label}
+                            </span>
+                            {tab.preview ? (
+                              <PreviewIndicator iconOnly={isMobile} className={isMobile ? 'h-4 w-4' : undefined} />
+                            ) : null}
                           </span>
-                          {tab.preview ? (
-                            <PreviewIndicator iconOnly={isMobile} className={isMobile ? 'h-4 w-4' : undefined} />
-                          ) : null}
-                        </span>
-                      </button>
-                    ))}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
-                {profileViewTab === 'billing' ? (
+                {profileViewTab === 'adaptive-inference' ? (
+                  <InferenceSettings businessProfileId={selectedProfile?.id || ''} />
+                ) : profileViewTab === 'billing' ? (
                   <BillingPlansPanel
                     embedded
                     businessProfileId={selectedProfile.id}

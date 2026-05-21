@@ -434,6 +434,15 @@ const routes = [
         element: withSuspense(<RequireAuth><BusinessProfilesPage /></RequireAuth>),
       },
       {
+        // Inference settings now live as a tab inside the Business Profiles overview.
+        path: "settings",
+        element: <Navigate to="/profiles?tab=adaptive-inference" replace />,
+      },
+      {
+        path: "settings/inference",
+        element: <Navigate to="/profiles?tab=adaptive-inference" replace />,
+      },
+      {
         path: "billing",
         element: <Navigate to="/profiles?tab=billing" replace />,
       },
