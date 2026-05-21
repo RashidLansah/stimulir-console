@@ -35,6 +35,8 @@ from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
 from app.models.engineering_compute import ApiKey, UsageEvent
 from app.services import api_key_factory
+from app.services import hybrie_meter
+from app.services.autumn import AutumnError
 
 logger = logging.getLogger(__name__)
 
@@ -287,7 +289,8 @@ async def ingest_usage_events(
         .returning(UsageEvent.__table__.c.id)
     )
     result = await db.execute(stmt)
-    inserted_count = len(result.fetchall())
+    inserted_ids = [row[0] for row in result.fetchall()]
+    inserted_count = len(inserted_ids)
 
     # Bump last_used_at on the api key.
     await db.execute(
@@ -305,6 +308,39 @@ async def ingest_usage_events(
         inserted_count,
         deduplicated,
     )
+
+    # Meter the newly-inserted events into Autumn. Fire-and-forget pattern
+    # from tasks.py:683 — never block the SDK callback on Autumn
+    # availability. The meter helper sets metered_at/metered_error_at
+    # internally for idempotency and backfill resumability.
+    if inserted_ids:
+        try:
+            inserted_rows = (
+                await db.execute(
+                    select(UsageEvent).where(UsageEvent.id.in_(inserted_ids))
+                )
+            ).scalars().all()
+            meter_result = await hybrie_meter.track_hybrie_batch(db, inserted_rows)
+            await db.commit()
+            if meter_result.failed:
+                logger.warning(
+                    "usage_events meter partial failure business_profile_id=%s metered=%d failed=%d",
+                    api_key_row.business_profile_id,
+                    meter_result.metered,
+                    meter_result.failed,
+                )
+        except AutumnError as exc:
+            logger.warning(
+                "usage_events meter call failed business_profile_id=%s: %s",
+                api_key_row.business_profile_id,
+                exc.message,
+            )
+        except Exception:  # noqa: BLE001 — never bubble billing failures to the SDK
+            logger.exception(
+                "usage_events meter dispatch unexpectedly failed business_profile_id=%s",
+                api_key_row.business_profile_id,
+            )
+
     return UsageEventsBulkOut(accepted=inserted_count, deduplicated=deduplicated)
 
 

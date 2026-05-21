@@ -10,11 +10,16 @@ from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
+from datetime import datetime, timezone
+
 from app.api import deps
 from app.core.database import get_db
+from app.models.engineering_compute import UsageEvent
+from app.models.license import License
 from app.models.task import BusinessProfile
 from app.models.user import ProfileMember, UserRole
 from app.models.user import User
+from app.services import hybrie_meter
 from app.services.autumn import AutumnError, autumn_service
 from app.services.autumn_customer_provisioning import (
     DEFAULT_FREE_PRODUCT_ID,
@@ -128,6 +133,57 @@ class BillingAdminPortalRequest(BaseModel):
 class BillingAdminPortalResponse(BaseModel):
     customer_id: str
     url: str
+
+
+# ── Hybrie snapshot ────────────────────────────────────────────────────────
+
+class HybrieSnapshotMtdByMode(BaseModel):
+    mode: str
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_pence: int = 0
+
+
+class HybrieSnapshotMtdByProvider(BaseModel):
+    provider: str
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_pence: int = 0
+
+
+class HybrieSnapshotMtd(BaseModel):
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    voice_minutes: float = 0.0
+    cost_pence: int = 0
+    cost_gbp: float = 0.0
+    requests: int = 0
+    by_mode: list[HybrieSnapshotMtdByMode] = Field(default_factory=list)
+    by_provider: list[HybrieSnapshotMtdByProvider] = Field(default_factory=list)
+
+
+class HybrieSnapshotLicense(BaseModel):
+    id: str
+    tier: str
+    inference_mode: str
+    monthly_request_quota: int | None = None
+    byok_overage_pct: float = 0.0
+    free_tier_daily_requests: int = 0
+    mtd_request_count: int = 0
+    quota_used_pct: float | None = None
+
+
+class HybrieSnapshotResponse(BaseModel):
+    customer_id: str
+    period_start: str
+    period_end: str
+    mtd: HybrieSnapshotMtd = Field(default_factory=HybrieSnapshotMtd)
+    license: HybrieSnapshotLicense | None = None
+    autumn_events: list[dict[str, Any]] = Field(default_factory=list)
+    unmetered_event_count: int = 0
 
 
 class BillingAdminCreateCustomerRequest(BaseModel):
@@ -763,6 +819,187 @@ async def get_billing_customer(
         _raise_autumn_error(exc)
 
     return BillingCustomerResponse(customer_id=customer_id, customer=customer)
+
+
+def _current_month_window() -> tuple[datetime, datetime]:
+    now = datetime.now(timezone.utc)
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    # Next month start = end of this month's window (exclusive).
+    if start.month == 12:
+        end = start.replace(year=start.year + 1, month=1)
+    else:
+        end = start.replace(month=start.month + 1)
+    return start, end
+
+
+@router.get("/hybrie/snapshot", response_model=HybrieSnapshotResponse)
+async def get_hybrie_snapshot(
+    business_profile_id: str | None = Query(default=None),
+    current_user: dict = Depends(deps.get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> HybrieSnapshotResponse:
+    """Per-workspace HybrIE inference billing snapshot for the current month.
+
+    Aggregates from ``usage_events`` (the source of truth — these are the
+    same rows the hybrie meter reports to Autumn) and cross-references
+    Autumn's recorded events for reconciliation. Includes the active
+    License (if any) so the UI can render quota progress + tier.
+    """
+    customer_id, customer_data = await _resolve_customer_context(
+        current_user=current_user,
+        db=db,
+        business_profile_id=business_profile_id,
+        require_manage_role=False,
+    )
+    profile_uuid = uuid.UUID(customer_id)
+    period_start, period_end = _current_month_window()
+
+    # ── usage_events aggregates (MTD) ────────────────────────────────
+    base_filter = [
+        UsageEvent.business_profile_id == profile_uuid,
+        UsageEvent.ts >= period_start,
+        UsageEvent.ts < period_end,
+    ]
+
+    totals_row = (
+        await db.execute(
+            select(
+                func.coalesce(func.sum(UsageEvent.input_tokens), 0).label("input_tokens"),
+                func.coalesce(func.sum(UsageEvent.output_tokens), 0).label("output_tokens"),
+                func.coalesce(func.sum(UsageEvent.cached_tokens), 0).label("cached_tokens"),
+                func.coalesce(func.sum(UsageEvent.minutes_voice), 0).label("voice_minutes"),
+                func.coalesce(func.sum(UsageEvent.cost_gbp), 0).label("cost_gbp"),
+                func.count(UsageEvent.id).label("requests"),
+            ).where(*base_filter)
+        )
+    ).one()
+
+    by_mode_rows = (
+        await db.execute(
+            select(
+                UsageEvent.mode,
+                func.count(UsageEvent.id).label("requests"),
+                func.coalesce(func.sum(UsageEvent.input_tokens), 0).label("input_tokens"),
+                func.coalesce(func.sum(UsageEvent.output_tokens), 0).label("output_tokens"),
+                func.coalesce(func.sum(UsageEvent.cost_gbp), 0).label("cost_gbp"),
+            )
+            .where(*base_filter)
+            .group_by(UsageEvent.mode)
+        )
+    ).all()
+
+    by_provider_rows = (
+        await db.execute(
+            select(
+                UsageEvent.provider,
+                func.count(UsageEvent.id).label("requests"),
+                func.coalesce(func.sum(UsageEvent.input_tokens), 0).label("input_tokens"),
+                func.coalesce(func.sum(UsageEvent.output_tokens), 0).label("output_tokens"),
+                func.coalesce(func.sum(UsageEvent.cost_gbp), 0).label("cost_gbp"),
+            )
+            .where(*base_filter)
+            .group_by(UsageEvent.provider)
+            .order_by(func.coalesce(func.sum(UsageEvent.cost_gbp), 0).desc())
+        )
+    ).all()
+
+    unmetered_count = (
+        await db.execute(
+            select(func.count(UsageEvent.id)).where(
+                *base_filter, UsageEvent.metered_at.is_(None)
+            )
+        )
+    ).scalar_one() or 0
+
+    cost_gbp_total = float(totals_row.cost_gbp or 0)
+    mtd = HybrieSnapshotMtd(
+        input_tokens=int(totals_row.input_tokens or 0),
+        output_tokens=int(totals_row.output_tokens or 0),
+        cached_tokens=int(totals_row.cached_tokens or 0),
+        voice_minutes=float(totals_row.voice_minutes or 0),
+        cost_pence=int(round(cost_gbp_total * 100)),
+        cost_gbp=cost_gbp_total,
+        requests=int(totals_row.requests or 0),
+        by_mode=[
+            HybrieSnapshotMtdByMode(
+                mode=row.mode,
+                requests=int(row.requests or 0),
+                input_tokens=int(row.input_tokens or 0),
+                output_tokens=int(row.output_tokens or 0),
+                cost_pence=int(round(float(row.cost_gbp or 0) * 100)),
+            )
+            for row in by_mode_rows
+        ],
+        by_provider=[
+            HybrieSnapshotMtdByProvider(
+                provider=row.provider,
+                requests=int(row.requests or 0),
+                input_tokens=int(row.input_tokens or 0),
+                output_tokens=int(row.output_tokens or 0),
+                cost_pence=int(round(float(row.cost_gbp or 0) * 100)),
+            )
+            for row in by_provider_rows
+        ],
+    )
+
+    # ── Active License (tier, quota) ─────────────────────────────────
+    license_row: License | None = (
+        await db.execute(
+            select(License)
+            .where(
+                License.business_profile_id == profile_uuid,
+                License.status == "active",
+            )
+            .order_by(License.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    license_payload: HybrieSnapshotLicense | None = None
+    if license_row is not None:
+        quota_used_pct: float | None = None
+        if license_row.monthly_request_quota and license_row.monthly_request_quota > 0:
+            quota_used_pct = round(
+                100.0 * mtd.requests / float(license_row.monthly_request_quota),
+                2,
+            )
+        license_payload = HybrieSnapshotLicense(
+            id=str(license_row.id),
+            tier=str(license_row.tier),
+            inference_mode=str(license_row.inference_mode),
+            monthly_request_quota=license_row.monthly_request_quota,
+            byok_overage_pct=float(license_row.byok_overage_pct or 0),
+            free_tier_daily_requests=int(license_row.free_tier_daily_requests or 0),
+            mtd_request_count=mtd.requests,
+            quota_used_pct=quota_used_pct,
+        )
+
+    # ── Autumn reconciliation (best-effort) ──────────────────────────
+    autumn_events: list[dict[str, Any]] = []
+    try:
+        autumn_response = await autumn_service.list_events(
+            customer_id=customer_id,
+            feature_ids=list(hybrie_meter.ALL_FEATURE_IDS),
+            limit=50,
+            offset=0,
+            name=customer_data.get("name"),
+            email=customer_data.get("email"),
+            bootstrap_missing=False,
+        )
+        autumn_events = autumn_response.get("events", []) or []
+    except AutumnError:
+        # Reconciliation is best-effort — never block the dashboard.
+        autumn_events = []
+
+    return HybrieSnapshotResponse(
+        customer_id=customer_id,
+        period_start=period_start.isoformat(),
+        period_end=period_end.isoformat(),
+        mtd=mtd,
+        license=license_payload,
+        autumn_events=autumn_events,
+        unmetered_event_count=int(unmetered_count),
+    )
 
 
 @router.post("/portal", response_model=BillingPortalResponse)

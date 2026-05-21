@@ -165,6 +165,64 @@ export interface BillingAdminCreateCustomerResponse extends BillingAdminCustomer
   created: boolean;
 }
 
+// ---------- HybrIE inference billing snapshot (P0.6) ----------
+//
+// Backend: GET /api/v1/billing/hybrie/snapshot?business_profile_id=<UUID>
+// Returns MTD aggregated inference usage + active HybrIE license context.
+
+export type HybrieInferenceMode = 'byo_keys' | 'byo_cloud' | 'hybrie_cloud';
+export type HybrieLicenseTier = 'starter' | 'pro' | 'enterprise';
+export type HybrieUsageMode = 'mi' | 'byok' | 'byoc';
+
+export interface HybrieSnapshotByModeRow {
+  mode: HybrieUsageMode;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_pence: number;
+}
+
+export interface HybrieSnapshotByProviderRow {
+  provider: string;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_pence: number;
+}
+
+export interface HybrieSnapshotMTD {
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  voice_minutes: number;
+  cost_pence: number;
+  cost_gbp: number;
+  requests: number;
+  by_mode: HybrieSnapshotByModeRow[];
+  by_provider: HybrieSnapshotByProviderRow[];
+}
+
+export interface HybrieSnapshotLicense {
+  id: string;
+  tier: HybrieLicenseTier;
+  inference_mode: HybrieInferenceMode;
+  monthly_request_quota: number | null;
+  byok_overage_pct: number;
+  free_tier_daily_requests: number;
+  mtd_request_count: number;
+  quota_used_pct: number | null;
+}
+
+export interface HybrieSnapshot {
+  customer_id: string;
+  period_start: string;
+  period_end: string;
+  mtd: HybrieSnapshotMTD;
+  license: HybrieSnapshotLicense | null;
+  autumn_events: Array<Record<string, unknown>>;
+  unmetered_event_count: number;
+}
+
 export const billingApi = {
   listProducts: async (params?: { business_profile_id?: string }): Promise<BillingProduct[]> => {
     const res = await apiClient.get('/api/v1/billing/products', { params });
@@ -175,6 +233,13 @@ export const billingApi = {
   getCustomer: async (params?: { business_profile_id?: string }): Promise<BillingCustomerResponse> => {
     const res = await apiClient.get('/api/v1/billing/customer', { params });
     return res.data as BillingCustomerResponse;
+  },
+
+  getHybrieSnapshot: async (businessProfileId: string): Promise<HybrieSnapshot> => {
+    const res = await apiClient.get('/api/v1/billing/hybrie/snapshot', {
+      params: { business_profile_id: businessProfileId },
+    });
+    return res.data as HybrieSnapshot;
   },
 
   checkout: async (request: BillingCheckoutRequest): Promise<BillingActionResponse> => {
