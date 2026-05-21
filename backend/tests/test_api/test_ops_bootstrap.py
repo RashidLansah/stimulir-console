@@ -117,11 +117,14 @@ def test_build_empty_state_prompts_returns_up_to_nine_domain_examples_for_active
     labels = [prompt.label for prompt in prompts]
 
     assert len(prompts) <= 9
-    # P0.7 engineering chips: HybrIE compute admin starters prepended (5),
-    # followed by the most-relevant original engineering chips. The defaults[:9]
-    # cap silently drops the tail (sync-linear, review-blockers, task-status).
+    # P0.8 engineering chips: "Compare deployment modes" prepended for the
+    # BYOC coming-soon surface (visible-but-disabled), followed by the
+    # P0.7 HybrIE compute admin starters (5), then the most-relevant
+    # original engineering chips. The defaults[:9] cap silently drops the
+    # tail (sync-linear, review-blockers, task-status, integration-status).
     assert len(prompts) == 9
     assert labels == [
+        "Compare deployment modes",
         "Issue HybrIE API key",
         "Add OpenAI key",
         "List API keys",
@@ -130,7 +133,6 @@ def test_build_empty_state_prompts_returns_up_to_nine_domain_examples_for_active
         "PR review queue",
         "Deploy status",
         "Engineering overview",
-        "Integration status",
     ]
 
 
