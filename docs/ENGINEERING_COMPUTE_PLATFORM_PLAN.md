@@ -447,6 +447,73 @@ Two options:
 - Send `X-Hybrie-Mode: byok` on the request (per-call override).
 - Revoke the License (`POST /api/v1/licenses/{id}/revoke`) -> mode resolution falls through to BYOK.
 
+## 13. Security posture — audit log
+
+Verified against the live local Postgres (2026-05-21).
+
+### Secret storage
+
+| Surface | What's stored | Algorithm | Where the plaintext exists |
+|---|---|---|---|
+| Workspace API keys (`api_keys` table) | `api_key_hash` (one-way) + `prefix` (first 12 chars) | blake3 (fallback: BLAKE2b-256) — see `app/services/api_key_factory.py` | Returned exactly once at mint via `AccessKeyRevealOnce`; never persisted in plaintext anywhere |
+| BYOK vendor credentials (`byok_credentials.encrypted_secret`) | base64(nonce ‖ AES-256-GCM ciphertext) | AES-256-GCM, 12-byte random nonce per write — see `app/services/integration_crypto.py` | In RAM for the duration of an inference request; decrypted via `decrypt_secret()` only inside `_handle_*` proxy handlers; never logged, never echoed to chat |
+| Autumn webhook signing | `AUTUMN_WEBHOOK_SECRET` env var | Svix HMAC verification — see `app/services/autumn_webhook_verifier.py` | Env-injected at process start; never lands in the DB |
+
+### Database access control
+
+All five engineering-compute tables (`api_keys`, `byok_credentials`, `usage_events`, `licenses`, `license_events`) have:
+
+- `relrowsecurity = true` (RLS enabled)
+- `relforcerowsecurity = true` (RLS forced — applies even to table owners)
+- `service_role_bypass` policy granting full access to the Supabase `service_role`
+- `postgres_bypass` policy granting full access to the `postgres` superuser
+
+This is the canonical pattern from `CLAUDE.md` § "Database Security Rules" and is enforced by the `_create_policy_if_missing` helper used in every engineering-compute migration (`engcmpt001`/`002`/`003`).
+
+### Encryption key management
+
+- **`INTEGRATION_ENCRYPTION_KEY`** (32 bytes base64) — required env var for `encrypt_secret`/`decrypt_secret`. Validated at load: `_load_key()` raises if it's missing or not 32 bytes.
+- **Rotation**: there is currently no programmatic rotation path. To rotate, the operator: (1) decrypts every `byok_credentials.encrypted_secret` with the old key, (2) re-encrypts with the new key, (3) writes back, (4) swaps the env var. This is a deferred slice — out of scope for the P0–P1.x cycle.
+- **HSM/KMS**: keys are stored as env vars on the host (Render / Fly / ECS task definition). A future hardening pass should plumb AWS KMS / GCP KMS for at-rest envelope encryption on the keys themselves.
+
+### Transport
+
+- Backend ↔ Postgres uses TLS via asyncpg `ssl="require"` (translated from the `sslmode=require` URL by `_strip_sslmode_for_asyncpg` in `scripts/start.sh`).
+- Backend ↔ external vendors (OpenAI / Anthropic / Gemini / Mistral / Autumn / HybrIE engine) use HTTPS (`httpx` default certificate verification).
+- Webhook ingress from Autumn requires Svix signature verification on every request; `STIMULIR_AUTUMN_WEBHOOK_INSECURE=1` env override exists for dev only and logs a loud warning per request.
+
+### What never reaches the LLM context
+
+These invariants are pinned by tests (failure-closed):
+
+1. **BYOK plaintext secret** — `stimulir_console.add_byok_credential` refuses any `secret`/`api_key`/`token`/`credential`/`key` field in args with a 400 (see `capabilities_gateway.py`); the form posts directly to `/workspace/byok` from the browser. Test: `test_add_byok_credential_rejects_secret_in_args`.
+2. **Workspace API key plaintext** — the create flow opens a form card; the form posts directly to `/workspace/api-keys` and the reveal-once card lives entirely client-side. Test: `test_create_api_key_opens_form_card_without_confirmation`.
+3. **Persistence-to-chat-history** — when the form persists the mint marker to `/capabilities/ui-events`, the payload is built from an explicit allowlist (`{id, name, env, prefix, created_at}` for API keys; `{id, provider, label, status, created_at}` for BYOK). Tests serialize the entire POST body to JSON and assert the literal plaintext + the substrings `"secret"`/`"key"` never appear.
+
+### Audit log
+
+`license_events` is the append-only audit trail for License-lifecycle events (`approved`, `revoked`, `rotated`, `byok_stored`, `byok_deleted`, `denied`, `heartbeat`). RLS-forced + bypass policies as above.
+
+`audit_level="high"` is set on every mutating capability (`create_api_key`, `revoke_api_key`, `add_byok_credential`, `disable_byok_credential`) — opens a follow-up audit trail via the capability gateway's existing audit chain. The actual mutation runs at the REST endpoint where workspace_api_keys / workspace_byok log structured events at INFO level.
+
+### Hard rules (preserved by tests)
+
+- **No plaintext secret column** exists on any engineering-compute table. Audit query against `information_schema.columns` confirms only `api_key_hash` (hash) and `encrypted_secret` (ciphertext) variants are present.
+- **No bare except blocks** in any touched module (CLAUDE.md project rule). Ruff enforces this.
+- **No `print()` in production code**. All logging via `logger = logging.getLogger(__name__)`.
+- **Datetime columns are timezone-aware** — every model uses `DateTime(timezone=True)` + `datetime.now(timezone.utc)`.
+- **Cost values are `Decimal(str(x))`** when written to `usage_events.cost_gbp` (Numeric(12, 6)).
+
+### Open hardening
+
+Deferred but tracked:
+
+- KMS-backed envelope encryption for `INTEGRATION_ENCRYPTION_KEY` rotation
+- Per-row encryption-key versioning for backwards-compatible rotation
+- IP allowlist enforcement on the inference proxy (column exists; enforcement is open)
+- Rate limiting on `/workspace/api-keys` create + `/workspace/byok` create endpoints
+- Anomaly detection on usage_events spikes (separate observability slice)
+
 ## Review
 
 (populated after each phase ships)

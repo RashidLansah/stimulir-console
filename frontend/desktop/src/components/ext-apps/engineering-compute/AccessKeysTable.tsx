@@ -91,8 +91,8 @@ export function AccessKeysTable({
               <tr>
                 <th className="px-4 py-2 font-medium">Name</th>
                 <th className="px-4 py-2 font-medium">Env</th>
-                <th className="px-4 py-2 font-medium" title="The full plaintext key is shown only once when issued. After that, only the prefix is stored server-side.">
-                  Key prefix
+                <th className="px-4 py-2 font-medium" title="Partial reveal of the actual key (first 12 chars). The remainder was shown exactly once at issue time; server-side we keep only this prefix + a blake3 hash.">
+                  Key
                 </th>
                 <th className="px-4 py-2 font-medium">Created by</th>
                 <th className="px-4 py-2 font-medium">Last used</th>
@@ -117,18 +117,21 @@ export function AccessKeysTable({
                     </span>
                   </td>
                   <td className="px-4 py-2">
-                    {/* Prefix is the only identifier we keep server-side after
-                        the key is issued — the full plaintext is shown once at
-                        creation and then dropped. We wrap it in CopyableInline
-                        so users can grab the prefix for support tickets / log
-                        searches, with a clarifying toast so they understand
-                        they're NOT copying the full key (the full key is gone). */}
+                    {/* Prefix IS the first 12 chars of the actual minted key
+                        (see backend `_derive_prefix`). The blake3-hashed tail
+                        is gone, so we render the prefix anchored on filler
+                        dots — `hyb_yqeyn3ij············` — so the user
+                        instantly recognises this as a partial reveal of their
+                        secret rather than a separate "prefix" identifier.
+                        Click copies the 12-char prefix (all we have); the
+                        toast spells out why that's not the full key. */}
                     <CopyableInline
                       value={row.prefix}
-                      revealed={true}
+                      maskedDisplay={`${row.prefix}${'·'.repeat(16)}`}
+                      revealed={false}
                       toggleable={false}
-                      ariaLabel={`Copy key prefix ${row.prefix}`}
-                      toastMessage="Copied prefix — the full plaintext is only shown once when the key is issued."
+                      ariaLabel={`Copy partial key ${row.prefix}`}
+                      toastMessage="Copied the first 12 chars of the key — the rest was shown only once when the key was issued."
                     />
                   </td>
                   <td className="px-4 py-2 text-xs text-muted-foreground">{row.created_by}</td>
