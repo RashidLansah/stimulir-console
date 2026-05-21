@@ -2,8 +2,6 @@ import { KeyRound, Ban } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/components/ui/toaster';
 import { cn } from '@/lib/utils';
-import { CopyableInline } from './CopyableInline';
-
 export type AccessKeyEnv = 'prod' | 'staging' | 'dev';
 export type AccessKeyStatus = 'active' | 'revoked' | 'expired';
 
@@ -119,20 +117,21 @@ export function AccessKeysTable({
                   <td className="px-4 py-2">
                     {/* Prefix IS the first 12 chars of the actual minted key
                         (see backend `_derive_prefix`). The blake3-hashed tail
-                        is gone, so we render the prefix anchored on filler
-                        dots — `hyb_yqeyn3ij············` — so the user
-                        instantly recognises this as a partial reveal of their
-                        secret rather than a separate "prefix" identifier.
-                        Click copies the 12-char prefix (all we have); the
-                        toast spells out why that's not the full key. */}
-                    <CopyableInline
-                      value={row.prefix}
-                      maskedDisplay={`${row.prefix}${'·'.repeat(16)}`}
-                      revealed={false}
-                      toggleable={false}
-                      ariaLabel={`Copy partial key ${row.prefix}`}
-                      toastMessage="Copied the first 12 chars of the key — the rest was shown only once when the key was issued."
-                    />
+                        is gone after issue time. We deliberately do NOT
+                        expose a copy button here — the prefix isn't a valid
+                        API key for auth, and users kept expecting "Copy" to
+                        give them their full key (which is irretrievable).
+                        Stripe Dashboard / OpenRouter take the same approach:
+                        masked listing for visual identification only, copy
+                        only at the reveal-once mint view. Text is still
+                        user-selectable for the rare support-ticket case. */}
+                    <code
+                      className="select-all font-mono text-xs text-muted-foreground"
+                      title="First 12 chars of the actual key — the remainder was shown once at issue time and is not recoverable."
+                    >
+                      {row.prefix}
+                      <span className="text-muted-foreground/60">{'·'.repeat(16)}</span>
+                    </code>
                   </td>
                   <td className="px-4 py-2 text-xs text-muted-foreground">{row.created_by}</td>
                   <td className="px-4 py-2 text-xs text-muted-foreground">{formatTimestamp(row.last_used_at)}</td>
