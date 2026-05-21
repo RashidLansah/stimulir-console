@@ -45,7 +45,7 @@ function formatTimestamp(value: string | null): string {
 
 export function AccessKeysTable({
   title = 'API access keys',
-  description = 'Workspace-scoped keys for HybrIE SDK and console use.',
+  description = 'Workspace-scoped keys for HybrIE SDK and console use. The full plaintext is shown exactly once at issue time; only the prefix and a blake3 hash are kept server-side after that.',
   rows,
   className,
 }: AccessKeysTableProps) {
@@ -76,7 +76,9 @@ export function AccessKeysTable({
               <tr>
                 <th className="px-4 py-2 font-medium">Name</th>
                 <th className="px-4 py-2 font-medium">Env</th>
-                <th className="px-4 py-2 font-medium">Prefix</th>
+                <th className="px-4 py-2 font-medium" title="The full plaintext key is shown only once when issued. After that, only the prefix is stored server-side.">
+                  Key prefix
+                </th>
                 <th className="px-4 py-2 font-medium">Created by</th>
                 <th className="px-4 py-2 font-medium">Last used</th>
                 <th className="px-4 py-2 font-medium">Status</th>
@@ -100,15 +102,18 @@ export function AccessKeysTable({
                     </span>
                   </td>
                   <td className="px-4 py-2">
-                    {/* Prefix is already a non-sensitive identifier (~10 chars,
-                        returned by listKeys). We render it plaintext so users
-                        can still scan-identify keys, but wrap it in
-                        CopyableInline to make it click-to-copy. */}
+                    {/* Prefix is the only identifier we keep server-side after
+                        the key is issued — the full plaintext is shown once at
+                        creation and then dropped. We wrap it in CopyableInline
+                        so users can grab the prefix for support tickets / log
+                        searches, with a clarifying toast so they understand
+                        they're NOT copying the full key (the full key is gone). */}
                     <CopyableInline
                       value={row.prefix}
                       revealed={true}
                       toggleable={false}
-                      ariaLabel={`Copy prefix ${row.prefix}`}
+                      ariaLabel={`Copy key prefix ${row.prefix}`}
+                      toastMessage="Copied prefix — the full plaintext is only shown once when the key is issued."
                     />
                   </td>
                   <td className="px-4 py-2 text-xs text-muted-foreground">{row.created_by}</td>

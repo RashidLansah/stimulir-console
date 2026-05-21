@@ -20,6 +20,11 @@ export interface CopyableInlineProps {
   className?: string;
   /** Optional aria-label override (defaults to "Copy {maskedDisplay}"). */
   ariaLabel?: string;
+  /** Toast text shown on successful copy. Defaults to "Copied to clipboard".
+   *  Pass a more specific string when the value being copied isn't the
+   *  full secret (e.g. "Copied prefix — the full key was only shown
+   *  once when issued"). */
+  toastMessage?: string;
 }
 
 /**
@@ -62,6 +67,7 @@ export function CopyableInline({
   toggleable = true,
   className,
   ariaLabel,
+  toastMessage,
 }: CopyableInlineProps) {
   const { addToast } = useToast();
 
@@ -83,12 +89,12 @@ export function CopyableInline({
     try {
       await navigator.clipboard.writeText(value);
       setCopied(true);
-      addToast('Copied to clipboard', 'success', 1500);
+      addToast(toastMessage ?? 'Copied to clipboard', 'success', 3000);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
       addToast('Copy failed -- select the value and copy manually', 'error');
     }
-  }, [value, addToast]);
+  }, [value, addToast, toastMessage]);
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLButtonElement>) => {
