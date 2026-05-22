@@ -65,6 +65,10 @@ const ContextStudioPage = lazy(async () => {
   const module = await import('./pages/ContextStudio');
   return { default: module.ContextStudio };
 });
+const OnboardingSetupPage = lazy(async () => {
+  const module = await import('./pages/OnboardingSetupPage');
+  return { default: module.OnboardingSetupPage };
+});
 const ChoreoPlanProgressPage = lazy(async () => {
   const module = await import('./pages/ChoreoPlanProgress');
   return { default: module.ChoreoPlanProgress };
@@ -212,6 +216,11 @@ const routes = [
         path: "/login",
         element: withSuspense(<LoginPage />),
       },
+      // Dev-only preview route — no auth required
+      ...(import.meta.env.DEV ? [{
+        path: "/dev/onboarding",
+        element: withSuspense(<OnboardingSetupPage />),
+      }] : []),
       {
         path: "/signup/status",
         element: withSuspense(<RequireAuth><SignupStatusPage /></RequireAuth>),
@@ -246,7 +255,7 @@ const routes = [
         element: withSuspense(
           <RequireAuth>
             <ErrorBoundary name="Setup Chat">
-              <ContextStudioPage defaultThreadType="setup" />
+              <OnboardingSetupPage />
             </ErrorBoundary>
           </RequireAuth>
         ),

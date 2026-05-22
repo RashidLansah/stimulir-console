@@ -1702,7 +1702,7 @@ function ChatInputArea({
   useLayoutEffect(() => {
     const textarea = composerTextareaRef.current;
     if (!textarea) return;
-    const minHeight = 40;
+    const minHeight = layoutStyle === 'floating' ? 80 : 40;
     const maxHeight = 160;
     textarea.style.height = '0px';
     const nextHeight = Math.max(minHeight, Math.min(textarea.scrollHeight, maxHeight));
@@ -2945,8 +2945,8 @@ function ChatInputArea({
               }}
               rows={1}
               placeholder={scheduleFlag ? "e.g. Chase the team for missing invoices every month on the 1st..." : "Message Stimulir..."}
-              className="max-h-40 min-h-[40px] flex-1 resize-none overflow-y-auto bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-[hsl(var(--chat-muted,30_10%_55%))]/50"
-              style={{ fontFamily: 'var(--font-sans)', height: '40px' }}
+              className={cn("max-h-40 flex-1 resize-none overflow-y-auto bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-[hsl(var(--chat-muted,30_10%_55%))]/50", layoutStyle === 'floating' ? 'min-h-[80px]' : 'min-h-[40px]')}
+              style={{ fontFamily: 'var(--font-sans)', height: layoutStyle === 'floating' ? '80px' : '40px' }}
             />
             <HoverTooltip
               content={scheduleFlag ? "Remove schedule" : "Schedule"}
@@ -3348,7 +3348,48 @@ export function ContextStudio({
   layout = { variant: 'fullpage', defaultMode: 'chat_only' },
 }: ContextStudioProps) {
   const { user, session: authSession } = useAuth();
-  const { activeProfile, emptyStatePrompts = [] } = useBusiness();
+  const { activeProfile, emptyStatePrompts: apiEmptyStatePrompts = [] } = useBusiness();
+
+  // Fallback suggested prompts shown before the backend returns workspace-specific ones
+  // icon: lucide icon name (resolved in SuggestedPrompts)
+  const FALLBACK_PROMPTS: Record<string, import('@/lib/api/ops-bootstrap').OpsEmptyStatePrompt[]> = {
+    finance: [
+      { key: 'reconcile', icon: 'receipt', label: 'Reconcile', prompt: 'Reconcile all transactions for this month and flag any discrepancies.',
+        sub_prompts: ['Reconcile all transactions for this month', 'Flag unmatched bank transactions', 'Show reconciliation discrepancies', 'Auto-reconcile and generate a report'] },
+      { key: 'chase', icon: 'send', label: 'Chase invoices', prompt: 'Show me all overdue invoices and draft a chase email for the oldest ones.',
+        sub_prompts: ['Show all overdue invoices', 'Draft a chase email for the oldest invoice', 'Which clients owe the most?', 'Send reminders to all overdue clients'] },
+      { key: 'pl', icon: 'trending-up', label: 'Financials', prompt: 'Generate a profit and loss summary for this month.',
+        sub_prompts: ['Generate a P&L for this month', 'Compare revenue vs last month', 'What are my biggest expenses?', 'Show cash flow this quarter'] },
+      { key: 'review', icon: 'search', label: 'Review', prompt: 'Show me uncategorised transactions that need review.',
+        sub_prompts: ['Show uncategorised transactions', 'Review transactions over £1,000', 'Flag duplicate entries', 'Summarise card spend by category'] },
+    ],
+    engineering: [
+      { key: 'prs', icon: 'git-pull-request', label: 'Pull requests', prompt: 'Summarise all open pull requests and flag anything blocked or stale.',
+        sub_prompts: ['Summarise open pull requests', 'Which PRs are blocked or stale?', 'Show PRs waiting for review', 'List merged PRs this week'] },
+      { key: 'triage', icon: 'triangle-alert', label: 'Triage issues', prompt: 'Triage the latest open issues and suggest priorities.',
+        sub_prompts: ['Triage the latest open issues', 'What should we fix first?', 'Group issues by severity', 'Show unassigned bugs'] },
+      { key: 'deploy', icon: 'rocket', label: 'Deploy status', prompt: 'What is the current deploy status and are there any failing checks?',
+        sub_prompts: ['What is the current deploy status?', 'Are there any failing CI checks?', 'Show recent deployment history', 'What changed in the last release?'] },
+      { key: 'standup', icon: 'clipboard-list', label: 'Standup', prompt: 'Generate a standup summary from recent activity.',
+        sub_prompts: ['Generate today\'s standup summary', 'What did the team ship this week?', 'List blockers across all projects', 'Draft sprint retrospective notes'] },
+    ],
+    growth: [
+      { key: 'pipeline', icon: 'kanban', label: 'Pipeline', prompt: 'Give me a summary of where leads are in the pipeline and what needs action.',
+        sub_prompts: ['Summarise the current pipeline', 'Which deals need follow-up?', 'Show leads stuck for 7+ days', 'What moved stages this week?'] },
+      { key: 'signals', icon: 'zap', label: 'Signals', prompt: 'What are the strongest growth signals from the last 7 days?',
+        sub_prompts: ['Show growth signals from the last 7 days', 'Which leads showed buying intent?', 'Surface high-fit accounts to target', 'What content is driving engagement?'] },
+      { key: 'outreach', icon: 'mail', label: 'Outreach', prompt: 'Draft outreach messages for the top 3 uncontacted leads.',
+        sub_prompts: ['Draft outreach for the top 3 leads', 'Write a follow-up for a cold lead', 'Generate a re-engagement sequence', 'Personalise outreach using company data'] },
+      { key: 'revenue', icon: 'trending-up', label: 'Revenue', prompt: 'Summarise revenue and MRR movement this month.',
+        sub_prompts: ['Summarise MRR this month', 'Show churn and expansion revenue', 'Which accounts are at risk?', 'Forecast next month\'s revenue'] },
+    ],
+  };
+
+  // Use fallbacks until BE returns prompts with sub_prompts + icons
+  const emptyStatePrompts =
+    apiEmptyStatePrompts.some((p) => p.sub_prompts && p.sub_prompts.length > 0)
+      ? apiEmptyStatePrompts
+      : (FALLBACK_PROMPTS[chat.transport] ?? []);
   const location = useLocation();
   const navigate = useNavigate();
   const { addToast } = useToast();
@@ -5222,19 +5263,36 @@ export function ContextStudio({
     }
   }, [activeArtifactSessionId, clearArtifactsForScope, closeArtifact, openArtifactId, publishBusinessProfileId, scopeKey]);
 
+  // Track session keys that already returned a non-recoverable error (e.g. 404).
+  // Prevents the loadSession useEffects below from looping forever when the backend
+  // returns 404 for a locally-generated key that hasn't been persisted yet.
+  const failedSessionKeysRef = useRef<Set<string>>(new Set());
+  // Track session keys that have already been attempted (regardless of outcome).
+  // In simple-mode, loadSession resolves without throwing even on a 404 (the error
+  // is silently swallowed internally), so failedSessionKeysRef never gets populated.
+  // This ref ensures we never fire more than one load attempt per session key.
+  const attemptedSessionKeysRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     if (chat.sessionId) return;
     if (!autoResumeSessionId) return;
+    if (failedSessionKeysRef.current.has(autoResumeSessionId)) return;
+    if (attemptedSessionKeysRef.current.has(autoResumeSessionId)) return;
+    attemptedSessionKeysRef.current.add(autoResumeSessionId);
     loadSession(autoResumeSessionId).catch(() => {
-      // ignore; user can start a new session
+      failedSessionKeysRef.current.add(autoResumeSessionId);
     });
   }, [autoResumeSessionId, chat.sessionId, loadSession]);
 
   useEffect(() => {
     if (!chat.sessionId) return;
     if (session?.id && session.id === chat.sessionId) return;
-    loadSession(chat.sessionId).catch(() => {
-      // ignore; user can start a new session
+    const sessionId = chat.sessionId as string;
+    if (failedSessionKeysRef.current.has(sessionId)) return;
+    if (attemptedSessionKeysRef.current.has(sessionId)) return;
+    attemptedSessionKeysRef.current.add(sessionId);
+    loadSession(sessionId).catch(() => {
+      failedSessionKeysRef.current.add(sessionId);
     });
   }, [chat.sessionId, loadSession, session?.id]);
 
@@ -6149,13 +6207,25 @@ export function ContextStudio({
     !voiceConversationActive &&
     !chatError &&
     chatInputRequests.length === 0;
+
+  // ── Home screen greeting ─────────────────────────────────────────────────
+  const homeGreeting = (() => {
+    const md = (user?.user_metadata || {}) as Record<string, unknown>;
+    const fullName = typeof md.full_name === 'string' ? md.full_name.trim() : '';
+    const raw = fullName || (typeof user?.email === 'string' ? user.email.split('@')[0] : '') || '';
+    const firstName = raw.split(/[\s._-]+/)[0] ?? '';
+    const hour = new Date().getHours();
+    const tod = hour < 12 ? 'morning' : hour < 17 ? 'afternoon' : 'evening';
+    return firstName ? `Good ${tod}, ${firstName.charAt(0).toUpperCase() + firstName.slice(1)}` : `Good ${tod}`;
+  })();
+
   const floatingSuggestedPromptsBlock = (
     <SuggestedPrompts
       prompts={emptyStatePrompts}
       hasMessages={messages.length > 0}
       onSelectPrompt={handleSuggestedPrompt}
       resolveTutorTargetId={(prompt) => workspaceTutorPromptTargetId(prompt.key)}
-      className="mt-3 px-4 pb-2"
+      className="mt-4 px-4 pb-2"
     />
   );
 
@@ -6665,8 +6735,23 @@ export function ContextStudio({
           ) : (
             <div ref={tutorSurfaceContainerRef} className="relative flex h-full min-h-0 flex-col">
               {shouldFloatComposer ? (
-                <div className="flex min-h-0 flex-1 justify-center overflow-y-auto px-4 pt-10 sm:px-6 sm:pt-14">
-                  <div className="w-full max-w-3xl">
+                <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-4 sm:px-6">
+                  <div className="w-full max-w-2xl -mt-16">
+                    {/* ── Home screen greeting ── */}
+                    <motion.div
+                      key="home-greeting"
+                      className="mb-8 flex flex-col items-center gap-1 text-center"
+                      initial={{ opacity: 0, y: 16 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.45, ease: 'easeOut' }}
+                    >
+                      <div className="mb-1 flex items-center justify-center gap-2.5">
+                        <img src="/icon-48.png" alt="" className="h-8 w-8 opacity-80" />
+                        <h1 className="text-3xl font-semibold tracking-tight text-foreground">
+                          {homeGreeting}
+                        </h1>
+                      </div>
+                    </motion.div>
                     <div data-tutor-target-id={WORKSPACE_TUTOR_TARGET_IDS.composer}>
                       <ChatInputArea
                       pinnedItems={mergedPinnedItems}

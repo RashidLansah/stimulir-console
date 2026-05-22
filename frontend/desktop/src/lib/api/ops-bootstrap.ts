@@ -44,6 +44,10 @@ export interface OpsEmptyStatePrompt {
   prompt: string;
   variant?: 'default' | 'accent';
   action_type?: 'prefill_prompt';
+  /** Optional emoji or single character shown before the label */
+  icon?: string;
+  /** Sub-prompts shown in the expanded card when the pill is clicked */
+  sub_prompts?: string[];
 }
 
 export interface OpsBootstrapResponse {
