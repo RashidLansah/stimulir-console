@@ -79,6 +79,7 @@ from app.services.context_studio_artifacts import (
 )
 from app.services.financial_model_workbook import has_material_financial_model_assumptions
 from app.services.workspace_runtime_identity import build_workspace_runtime_identity_block
+from app.services.workspace_runtime_skill_override import build_workspace_runtime_skill_override
 from app.services.llm_runtime import (
     CanonicalEventType,
     CanonicalStreamEvent,
@@ -4890,6 +4891,13 @@ async def finance_chat_stream(
                     "Keep any visible preview clean and human-readable, then output the tool_intents block with no raw JSON leakage after it.\n"
                     "</forced_tool_intent_instruction>"
                 )
+            _local_workspace_mode = _finance_workspace_mode(ctx)
+            _runtime_override = build_workspace_runtime_skill_override(
+                workspace_mode=_local_workspace_mode,
+                active_skill_meta=_active_skill_meta,
+            )
+            if _runtime_override:
+                chat_system_prompt = f"{chat_system_prompt}\n\n{_runtime_override}"
             logger.info("[skill] Matched: %s for message: %s", _active_skill_meta.get("skill_id"), last_user_message[:60])
             # Record skill execution for the feedback loop
             try:

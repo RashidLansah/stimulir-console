@@ -62,6 +62,7 @@ from app.services.workspace_runtime_identity import (
     is_engineering_advisory_skill,
     resolve_engineering_chat_mode,
 )
+from app.services.workspace_runtime_skill_override import build_workspace_runtime_skill_override
 from app.services.context_studio_run_store import persist_context_studio_stream
 from app.services.credit_meter import (
     guard_cloud_query_credits,
@@ -1993,6 +1994,12 @@ async def engineering_chat_stream(
                     "Keep any visible preview clean and human-readable, then output the tool_intents block with no raw JSON leakage after it.\n"
                     "</forced_tool_intent_instruction>"
                 )
+            _runtime_override = build_workspace_runtime_skill_override(
+                workspace_mode=workspace_mode,
+                active_skill_meta=_active_skill_meta,
+            )
+            if _runtime_override:
+                assembled_system = f"{assembled_system}\n\n{_runtime_override}"
             logger.info(
                 "[skill] Matched: %s for message: %s",
                 _active_skill_meta.get("skill_id") if _active_skill_meta else "?",
@@ -2336,6 +2343,12 @@ async def _engineering_chat_stream_impl(
                     "If you include prose, keep it brief and surround the widget exactly as the skill requires.\n"
                     "</matched_skill_inline_widget_instruction>"
                 )
+            _runtime_override = build_workspace_runtime_skill_override(
+                workspace_mode=workspace_mode,
+                active_skill_meta=_active_skill_meta,
+            )
+            if _runtime_override:
+                assembled_system = f"{assembled_system}\n\n{_runtime_override}"
             logger.info("[skill] Matched: %s for message: %s",
                         _active_skill_meta.get("skill_id") if _active_skill_meta else "?",
                         last_user_message[:60])

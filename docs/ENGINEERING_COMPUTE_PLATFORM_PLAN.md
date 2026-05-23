@@ -514,6 +514,49 @@ Deferred but tracked:
 - Rate limiting on `/workspace/api-keys` create + `/workspace/byok` create endpoints
 - Anomaly detection on usage_events spikes (separate observability slice)
 
+## 14. Workspace runtime contract override (P1.x)
+
+### Failure mode
+
+In `?thread=workspace` mode the three chat handlers (`finance_chat.py`,
+`engineering_chat.py`, `growth.py`) inject a workspace runtime contract /
+runtime identity block into the system prompt. That block biases the model
+toward `bash` / code-runtime execution for code and file-transformation turns.
+
+When an inline-widget skill (e.g. `finance_task_status`,
+`engineering_task_status`, `growth_task_status`) or a tool-intents skill is
+also matched on the same turn, the model sees two conflicting directives.
+The earlier "prefer programmatic tool execution" wins over the softer
+`<matched_skill_inline_widget_instruction>`. The observed symptom: the model
+runs a bash command (which has no DB access), gets nothing useful, and trails
+off mid-sentence instead of rendering the queue-summary widget.
+
+### Fix
+
+A new helper, `app.services.workspace_runtime_skill_override`, emits a
+`<workspace_runtime_skill_override>` block when (1) workspace mode is active
+and (2) the matched skill's `output_format` is `inline_widget` or
+`tool_intents`. The override is appended AFTER the matched-skill output
+instructions in each handler, so it is the last directive the model sees and
+explicitly nullifies the runtime contract for that single turn. The block
+forbids bash/code-runtime, requires the skill's widget HTML or tool_intents
+JSON, and instructs the model to ask in prose if data is missing rather than
+scripting around it.
+
+When no qualifying skill matched, the helper returns an empty string and
+the prompt is unchanged — code-runtime turns remain unaffected.
+
+### Wiring
+
+| File | Site | `workspace_mode` source |
+|---|---|---|
+| `backend/app/api/v1/finance_chat.py` | post `_forced_skill_id` block in `finance_chat_stream` | `_finance_workspace_mode(ctx)` |
+| `backend/app/api/v1/engineering_chat.py` | both skill-injection sites (stream + non-stream) | already-local `workspace_mode` |
+| `backend/app/api/v1/growth.py` | post `_forced_skill_id` block in `chat_completion_stream` | derived from `billing_context.chat_mode` |
+
+Tests: `backend/tests/test_services/test_workspace_runtime_skill_override.py`
+(unit + per-handler structural regression).
+
 ## Review
 
 (populated after each phase ships)

@@ -69,6 +69,7 @@ from app.services.response_quality_gate import (
     enforce_quality,
 )
 from app.services.workspace_runtime_identity import build_workspace_runtime_identity_block
+from app.services.workspace_runtime_skill_override import build_workspace_runtime_skill_override
 from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
 from app.services.context_studio_run_store import persist_context_studio_stream
 from app.services.credit_meter import (
@@ -10427,6 +10428,17 @@ async def chat_completion_stream(
                     "Keep any visible preview clean and human-readable, then output the tool_intents block with no raw JSON leakage after it.\n"
                     "</forced_tool_intent_instruction>"
                 )
+            _local_workspace_mode = str(
+                (billing_context or {}).get("chat_mode")
+                or (billing_context or {}).get("chatMode")
+                or ""
+            ).strip().lower() == "workspace"
+            _runtime_override = build_workspace_runtime_skill_override(
+                workspace_mode=_local_workspace_mode,
+                active_skill_meta=_active_skill_meta,
+            )
+            if _runtime_override:
+                chat_system_prompt = f"{chat_system_prompt}\n\n{_runtime_override}"
             logger.info("[skill] Matched: %s for message: %s", _active_skill_meta.get("skill_id") if _active_skill_meta else "?", last_user_message[:60])
             try:
                 from app.services.skill_feedback import record_skill_execution
