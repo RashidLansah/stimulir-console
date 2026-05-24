@@ -190,6 +190,31 @@ export interface HybrieSnapshotByProviderRow {
   cost_pence: number;
 }
 
+/** One day of MTD usage. The chart fills in zero gaps between sparse points
+ *  using `period_start`/`period_end` on the parent snapshot. */
+export interface HybrieSnapshotDailyPoint {
+  /** ISO-8601 `YYYY-MM-DD`. Days with zero usage are omitted by the backend. */
+  date: string;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_pence: number;
+}
+
+/** MI adapter coverage — distribution of MI requests across the public
+ *  size buckets (`hybrie-small` / `-mid` / `-large` / `-vision`). Computed
+ *  from `usage_events.model` filtered to MI rows only, so BYOK traffic
+ *  doesn't dilute the percentage. */
+export interface HybrieSnapshotAdapterCoverage {
+  total_mi_requests: number;
+  small_pct: number;
+  mid_pct: number;
+  large_pct: number;
+  vision_pct: number;
+  /** Highest-share tier, or `null` if there's no MI traffic this period. */
+  dominant_tier: 'small' | 'mid' | 'large' | 'vision' | null;
+}
+
 export interface HybrieSnapshotMTD {
   input_tokens: number;
   output_tokens: number;
@@ -200,6 +225,10 @@ export interface HybrieSnapshotMTD {
   requests: number;
   by_mode: HybrieSnapshotByModeRow[];
   by_provider: HybrieSnapshotByProviderRow[];
+  /** Daily breakdown for the "Usage over time" chart. */
+  daily: HybrieSnapshotDailyPoint[];
+  /** MI tier mix. Headline tile shows the dominant tier; sub-line shows the rest. */
+  adapter_coverage: HybrieSnapshotAdapterCoverage;
 }
 
 export interface HybrieSnapshotLicense {

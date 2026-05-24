@@ -112,15 +112,34 @@ def _make_execute_seq(
     by_provider,
     unmetered_count,
     license_row,
+    daily=None,
+    mi_models=None,
 ):
-    """Build a ``db.execute`` side-effect that walks the 5 calls the
+    """Build a ``db.execute`` side-effect that walks the 7 calls the
     handler makes, returning each shape in turn.
+
+    Sequence pinned by the snapshot endpoint
+    (``app.api.v1.billing.get_hybrie_snapshot``):
+
+      1. totals row              -> _OneResult (single row)
+      2. by_mode rows            -> _AllResult
+      3. by_provider rows        -> _AllResult
+      4. unmetered count         -> _ScalarOneResult
+      5. daily breakdown         -> _AllResult        (P1 — daily time-series)
+      6. mi model breakdown      -> _AllResult        (P1 — adapter coverage)
+      7. active license          -> _ScalarOneResult
+
+    Tests that don't care about the new daily/mi-models data can omit
+    those kwargs — they default to empty lists, which yields an empty
+    chart and a zeroed adapter coverage card on the client.
 
     Using a counter (not a ``side_effect=[a, b, ...]`` list) because
     AsyncMock's side_effect=list semantics are awkward when the
     return values need to be the wrappers (``_OneResult`` / ``_AllResult``).
     """
     counter = {"n": 0}
+    daily_rows = list(daily or [])
+    mi_model_rows = list(mi_models or [])
 
     async def _execute(_stmt):
         counter["n"] += 1
@@ -134,6 +153,10 @@ def _make_execute_seq(
         if n == 4:
             return _ScalarOneResult(unmetered_count)
         if n == 5:
+            return _AllResult(daily_rows)
+        if n == 6:
+            return _AllResult(mi_model_rows)
+        if n == 7:
             return _ScalarOneResult(license_row)
         raise AssertionError(f"unexpected db.execute call #{n}")
 

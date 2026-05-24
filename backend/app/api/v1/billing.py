@@ -162,6 +162,42 @@ class HybrieSnapshotMtdByProvider(BaseModel):
     cost_pence: int = 0
 
 
+class HybrieSnapshotDailyPoint(BaseModel):
+    """One day of MTD usage. The frontend renders these as the x-axis of the
+    "Usage over time" chart. Days with no usage are NOT included — the
+    chart-rendering layer fills in zero gaps when it has the full date
+    range (period_start/period_end on the parent payload).
+    """
+    date: str  # ISO-8601 date (YYYY-MM-DD)
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_pence: int = 0
+
+
+class HybrieSnapshotAdapterCoverage(BaseModel):
+    """Distribution of MI requests across the public size buckets
+    (``hybrie-small`` / ``-mid`` / ``-large`` / ``-vision``). Surfaces in
+    the "Adapter coverage" KPI tile so operators see the mix their
+    workspace is actually using — the dominant tier appears as the
+    headline value, the rest as a sub-line.
+
+    Percentages are out of ``total_mi_requests`` (not out of all
+    requests) so BYOK traffic doesn't dilute the MI mix.
+
+    Computed by stripping any vendor-native upstream names back to the
+    customer-visible bucket via the rate-card model dimension on
+    usage_events (already populated by ``_handle_mi`` to keep billing
+    consistent — see ``inference_proxy._MI_SIZE_BUCKET_TO_UPSTREAM_MODEL``).
+    """
+    total_mi_requests: int = 0
+    small_pct: float = 0.0
+    mid_pct: float = 0.0
+    large_pct: float = 0.0
+    vision_pct: float = 0.0
+    dominant_tier: str | None = None  # "small" | "mid" | "large" | "vision" | None
+
+
 class HybrieSnapshotMtd(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
@@ -172,6 +208,10 @@ class HybrieSnapshotMtd(BaseModel):
     requests: int = 0
     by_mode: list[HybrieSnapshotMtdByMode] = Field(default_factory=list)
     by_provider: list[HybrieSnapshotMtdByProvider] = Field(default_factory=list)
+    daily: list[HybrieSnapshotDailyPoint] = Field(default_factory=list)
+    adapter_coverage: HybrieSnapshotAdapterCoverage = Field(
+        default_factory=HybrieSnapshotAdapterCoverage
+    )
 
 
 class HybrieSnapshotLicense(BaseModel):
@@ -193,6 +233,94 @@ class HybrieSnapshotResponse(BaseModel):
     license: HybrieSnapshotLicense | None = None
     autumn_events: list[dict[str, Any]] = Field(default_factory=list)
     unmetered_event_count: int = 0
+
+
+# Mapping from model string (stored on usage_events) → adapter-coverage
+# bucket. Keys mirror ``inference_proxy._MI_SIZE_BUCKET_TO_UPSTREAM_MODEL``
+# AND the canonical upstream names that arrive via the
+# upstream-native-passthrough branch in ``_derive_provider``.
+#
+# A "tier" here is the public MI customer-visible bucket. Anything we
+# don't recognise falls into the ``mid`` tier (matches the rate-card
+# fallback in ``_DEFAULT_MODEL_FOR_PROVIDER``).
+_MODEL_TO_ADAPTER_TIER: dict[str, str] = {
+    # Customer-visible MI size buckets — written when customers send these
+    # directly via /api/v1/inference.
+    "hybrie-small": "small",
+    "hybrie-mid": "mid",
+    "hybrie-large": "large",
+    "hybrie-vision": "vision",
+    # Upstream-native pass-through names (workspace chat sends these via
+    # Pi → HybrIE → cloud upstream = our MI proxy).
+    "Qwen/Qwen3-4B-Instruct-2507": "small",
+    "MiniMaxAI/MiniMax-M2.5": "mid",
+    "Qwen/Qwen2.5-VL-72B-Instruct": "vision",
+}
+
+
+def _adapter_tier_for_model(model: str | None) -> str:
+    """Best-effort: which adapter tier does ``model`` represent?
+
+    Lookup order:
+      1. Exact match (covers ``hybrie-mid`` AND ``MiniMaxAI/MiniMax-M2.5``).
+      2. Lowercased exact match (covers a casing drift in stored rows).
+      3. Default: ``mid`` (matches the rate-card fallback so the headline
+         tier we surface won't disagree with what we billed).
+    """
+    if not model:
+        return "mid"
+    if model in _MODEL_TO_ADAPTER_TIER:
+        return _MODEL_TO_ADAPTER_TIER[model]
+    lowered = model.lower()
+    for known_model, tier in _MODEL_TO_ADAPTER_TIER.items():
+        if known_model.lower() == lowered:
+            return tier
+    return "mid"
+
+
+def _compute_adapter_coverage(
+    mi_model_rows: list[Any],
+) -> HybrieSnapshotAdapterCoverage:
+    """Aggregate MI request counts by tier and return percentages.
+
+    Args:
+        mi_model_rows: Sequence of row-like objects with ``model`` (str)
+            and ``requests`` (int) attributes — the result of the
+            ``GROUP BY usage_events.model WHERE mode='mi'`` query above.
+
+    Returns:
+        Coverage with per-tier percentages summing to 100 (rounded to one
+        decimal place), ``total_mi_requests``, and a ``dominant_tier``
+        label (the highest-share tier, or ``None`` if there's no MI
+        traffic this period).
+    """
+    tier_counts: dict[str, int] = {"small": 0, "mid": 0, "large": 0, "vision": 0}
+    total = 0
+    for row in mi_model_rows:
+        model = getattr(row, "model", None)
+        requests = int(getattr(row, "requests", 0) or 0)
+        if requests <= 0:
+            continue
+        tier = _adapter_tier_for_model(model)
+        tier_counts[tier] = tier_counts.get(tier, 0) + requests
+        total += requests
+
+    if total == 0:
+        # No MI usage this period — return an empty coverage rather than
+        # a divide-by-zero or a 25/25/25/25 default.
+        return HybrieSnapshotAdapterCoverage()
+
+    def pct(n: int) -> float:
+        return round(n * 100.0 / total, 1)
+
+    return HybrieSnapshotAdapterCoverage(
+        total_mi_requests=total,
+        small_pct=pct(tier_counts["small"]),
+        mid_pct=pct(tier_counts["mid"]),
+        large_pct=pct(tier_counts["large"]),
+        vision_pct=pct(tier_counts["vision"]),
+        dominant_tier=max(tier_counts, key=tier_counts.get) if total else None,
+    )
 
 
 class BillingAdminCreateCustomerRequest(BaseModel):
@@ -920,6 +1048,49 @@ async def get_hybrie_snapshot(
         )
     ).scalar_one() or 0
 
+    # ── Daily time-series (P1 — "Usage over time" chart) ─────────────
+    #
+    # Group by calendar day on the workspace's tz-naive ``ts`` column.
+    # ``func.date(...)`` works across sqlite + postgres dialects:
+    #   - sqlite returns a ``YYYY-MM-DD`` string
+    #   - postgres returns a ``date`` object
+    # Both serialise cleanly to the ISO string the frontend chart expects.
+    # Days with zero usage are omitted — the chart's rendering layer is
+    # responsible for filling gaps using ``period_start`` / ``period_end``.
+    daily_rows = (
+        await db.execute(
+            select(
+                func.date(UsageEvent.ts).label("day"),
+                func.count(UsageEvent.id).label("requests"),
+                func.coalesce(func.sum(UsageEvent.input_tokens), 0).label("input_tokens"),
+                func.coalesce(func.sum(UsageEvent.output_tokens), 0).label("output_tokens"),
+                func.coalesce(func.sum(UsageEvent.cost_gbp), 0).label("cost_gbp"),
+            )
+            .where(*base_filter)
+            .group_by(func.date(UsageEvent.ts))
+            .order_by(func.date(UsageEvent.ts))
+        )
+    ).all()
+
+    # ── Adapter coverage — MI size-bucket distribution ───────────────
+    #
+    # Only MI rows count toward the coverage mix (BYOK has its own
+    # provider tiering — diluting it would mis-represent how MI is
+    # being used). We GROUP BY ``model`` then bucket the result post-hoc
+    # so the rate-card model strings stay in one place
+    # (``inference_proxy._MI_SIZE_BUCKET_TO_UPSTREAM_MODEL``).
+    mi_model_rows = (
+        await db.execute(
+            select(
+                UsageEvent.model,
+                func.count(UsageEvent.id).label("requests"),
+            )
+            .where(*base_filter, UsageEvent.mode == "mi")
+            .group_by(UsageEvent.model)
+        )
+    ).all()
+    adapter_coverage = _compute_adapter_coverage(mi_model_rows)
+
     cost_gbp_total = float(totals_row.cost_gbp or 0)
     mtd = HybrieSnapshotMtd(
         input_tokens=int(totals_row.input_tokens or 0),
@@ -949,6 +1120,19 @@ async def get_hybrie_snapshot(
             )
             for row in by_provider_rows
         ],
+        daily=[
+            HybrieSnapshotDailyPoint(
+                # Both sqlite (str) and postgres (date) values stringify
+                # to the ISO ``YYYY-MM-DD`` format the chart expects.
+                date=str(row.day),
+                requests=int(row.requests or 0),
+                input_tokens=int(row.input_tokens or 0),
+                output_tokens=int(row.output_tokens or 0),
+                cost_pence=int(round(float(row.cost_gbp or 0) * 100)),
+            )
+            for row in daily_rows
+        ],
+        adapter_coverage=adapter_coverage,
     )
 
     # ── Active License (tier, quota) ─────────────────────────────────
