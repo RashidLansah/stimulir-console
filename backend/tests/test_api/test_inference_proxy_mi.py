@@ -345,12 +345,19 @@ def test_mi_non_streaming_happy_path_writes_billable_usage_event(monkeypatch):
     # actual upstream model name before forwarding to Nebius (or whichever
     # provider is configured in platform_inference_config). Customers send
     # our public abstraction; the upstream sees its own native namespace.
-    # See `_MI_SIZE_BUCKET_TO_UPSTREAM_MODEL` in inference_proxy.py — the
-    # rate-card lookup still uses the customer-visible string so billing
-    # stays consistent regardless of which upstream adapter we route to.
+    #
+    # ``hybrie-mid`` must route to ``MiniMaxAI/MiniMax-M2.5`` — the
+    # canonical text LLM across the whole Stimulir stack
+    # (CODE_RUNTIME_DEFAULT_MODEL, AGENT_OS_RUNTIME_MODEL,
+    # DEFAULT_AGENT_MODEL, BOOKKEEPER_AGENT_*_MODEL all default to this).
+    # If MI ever diverges from those defaults, the customer's local-dev
+    # tools and their MI API calls will silently disagree on outputs —
+    # exactly the kind of silent breakage this assertion is here to
+    # prevent. Update both this assertion and the broader defaults
+    # together if you ever swap the canonical text LLM.
     assert client_mock.await_count == 1
     call_kwargs = client_mock.await_args.kwargs
-    assert call_kwargs["model"] == "meta-llama/Llama-3.3-70B-Instruct"
+    assert call_kwargs["model"] == "MiniMaxAI/MiniMax-M2.5"
     assert call_kwargs["max_tokens"] == 512
     assert call_kwargs["temperature"] == 0.3
     assert call_kwargs["stream"] is False

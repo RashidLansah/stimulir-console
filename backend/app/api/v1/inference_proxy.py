@@ -137,6 +137,11 @@ MODEL_RATES: dict[str, dict[str, dict[str, float]]] = {
         "hybrie-small": {"input_per_1m_usd": 0.30, "output_per_1m_usd": 1.20},
         "hybrie-mid": {"input_per_1m_usd": 1.20, "output_per_1m_usd": 4.80},
         "hybrie-large": {"input_per_1m_usd": 5.00, "output_per_1m_usd": 20.00},
+        # Vision-language tier — separate cost class from text-only.
+        # Routes to Qwen2.5-VL-72B-Instruct (matches DOCCLI_VISION_MODEL).
+        # VLM input pricing reflects the higher per-token cost of image
+        # patches mixed with text tokens.
+        "hybrie-vision": {"input_per_1m_usd": 2.50, "output_per_1m_usd": 8.00},
     },
 }
 
@@ -162,25 +167,44 @@ USD_TO_GBP: float = 0.79
 # Managed Inference size-bucket → upstream model translation.
 #
 # Customers send our public MI model strings (``hybrie-small`` / ``-mid`` /
-# ``-large``). Those are PRICING tiers, not real model names. The upstream
-# provider (currently Nebius, swappable via ``platform_inference_config``)
-# expects its own native model namespace, e.g.
-# ``meta-llama/Llama-3.3-70B-Instruct``.
+# ``-large`` / ``-vision``). Those are PRICING tiers, not real model names.
+# The upstream provider (currently Nebius, swappable via
+# ``platform_inference_config``) expects its own native model namespace.
 #
-# This map is the translation. Adding a new size bucket is a 1-line change.
-# The pricing rate card above stays the source of truth for billing — the
-# customer is billed at the ``hybrie-mid`` rate regardless of which native
-# adapter we route to. Swapping the underlying adapter is an operations
-# decision we can make without disturbing customer-visible pricing.
+# Sources of truth for the canonical Stimulir model choices:
+#   - ``CODE_RUNTIME_DEFAULT_MODEL``    = MiniMaxAI/MiniMax-M2.5 (text LLM)
+#   - ``AGENT_OS_RUNTIME_MODEL``        = MiniMaxAI/MiniMax-M2.5 (text LLM)
+#   - ``DEFAULT_AGENT_MODEL``           = MiniMaxAI/MiniMax-M2.5 (text LLM)
+#   - ``ADAPTIVE_EXECUTION_BASE_MODEL_ID`` = Qwen/Qwen3-4B-Instruct-2507
+#     (small adaptive base, matches HybrIE_Pricing_Analysis_v1.md §5.3
+#     "small" tier)
+#   - ``DOCCLI_VISION_MODEL``           = Qwen/Qwen2.5-VL-72B-Instruct
+#     (vision-language for OCR / doc parsing)
 #
-# Lookups for unknown ``hybrie-*`` strings fall through to ``hybrie-mid``
-# so a typo doesn't 404 — same neutral fallback as the rate card.
+# These are the stack-wide defaults — MI must route to the same models or
+# the customer's local-dev tools and the customer's MI API calls give
+# divergent results.
+#
+# Pricing stays on the customer-visible string. Swapping the underlying
+# adapter is an operations decision (e.g. when Nebius advertises a newer
+# MiniMax SKU) — billing rates from the rate card above don't change.
+#
+# Lookups for unknown ``hybrie-*`` strings pass through unchanged so the
+# upstream's own 404 is the cleanest signal back to the customer.
 _MI_SIZE_BUCKET_TO_UPSTREAM_MODEL: dict[str, str] = {
-    "hybrie-small": "meta-llama/Llama-3.3-8B-Instruct",
-    "hybrie-mid": "meta-llama/Llama-3.3-70B-Instruct",
-    "hybrie-large": "meta-llama/Llama-3.3-70B-Instruct",
-    # When the spec lands a frontier-tier model on Nebius (e.g.
-    # ``Qwen/Qwen3-405B-A35B-Instruct``), replace the -large entry here.
+    # Small tier — Stimulir's adaptive base model.
+    "hybrie-small": "Qwen/Qwen3-4B-Instruct-2507",
+    # Mid tier — canonical text LLM across the entire Stimulir stack.
+    "hybrie-mid": "MiniMaxAI/MiniMax-M2.5",
+    # Large tier — same canonical MiniMax for now (the rate card carries
+    # the "premium adapter pool" pricing). Promote to a frontier-tier
+    # model here when one lands on Nebius (e.g. a future MiniMax XL or
+    # Qwen 3.5 405B).
+    "hybrie-large": "MiniMaxAI/MiniMax-M2.5",
+    # Vision-language — separate from the text-only size tiers. Used by
+    # doccli (OCR/document parsing). Customers send ``hybrie-vision``
+    # to get the same VLM the platform uses for its own document tools.
+    "hybrie-vision": "Qwen/Qwen2.5-VL-72B-Instruct",
 }
 
 
