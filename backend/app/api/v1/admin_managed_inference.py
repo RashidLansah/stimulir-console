@@ -518,16 +518,57 @@ async def verify_managed_inference_config(
 @router.delete("/{config_id}", response_model=ManagedInferenceDeleteOut)
 async def delete_managed_inference_config(
     config_id: UUID = Path(...),
+    hard: bool = Query(
+        default=False,
+        description="When true, hard-delete (DROP row). Requires status='disabled' first. "
+                    "Default false → soft-delete (flip status to 'disabled', preserve audit trail).",
+    ),
     db: AsyncSession = Depends(get_db),
     superadmin: User = Depends(superadmin_only),
 ) -> ManagedInferenceDeleteOut:
-    """Soft-delete by flipping status to 'disabled'. Never hard-delete —
-    preserves the audit trail of past upstream credentials.
+    """Two-mode delete:
+
+    - ``hard=false`` (default): soft-delete by flipping ``status`` to
+      ``'disabled'``. Preserves the audit trail of past upstream credentials.
+    - ``hard=true``: hard-delete the row from the table. Refuses if the
+      row is currently ``'active'`` — operator must disable first. This is
+      the "remove a stale bootstrap row" path; it's irreversible.
     """
     row = await db.get(PlatformInferenceConfig, config_id)
     if row is None:
         raise HTTPException(status_code=404, detail="MI config not found")
 
+    if hard:
+        if row.status == "active":
+            raise HTTPException(
+                status_code=400,
+                detail="Refusing to hard-delete an active credential. "
+                       "Disable it first (or activate a different row), then retry with hard=true.",
+            )
+        captured_provider = row.provider
+        captured_id = row.id
+        try:
+            await db.delete(row)
+            await db.commit()
+        except SQLAlchemyError as exc:
+            await db.rollback()
+            logger.error(
+                "MI config hard-delete failed row_id=%s err=%s", config_id, exc
+            )
+            raise HTTPException(
+                status_code=500, detail="Failed to remove MI config"
+            ) from exc
+        # Cache invalidation here is defensive — a disabled row shouldn't be
+        # cached as the active credential, but if it was (race window during
+        # rotation), the next request must miss and re-resolve.
+        platform_inference_resolver.invalidate_cache(captured_provider)
+        logger.info(
+            "MI config hard-deleted row_id=%s provider=%s by=%s",
+            captured_id, captured_provider, superadmin.email if superadmin else "?",
+        )
+        return ManagedInferenceDeleteOut(id=captured_id, status="deleted")
+
+    # Soft-delete path (default).
     row.status = "disabled"
     row.updated_at = _now_utc()
     row.updated_by = _parse_superadmin_uuid(superadmin)

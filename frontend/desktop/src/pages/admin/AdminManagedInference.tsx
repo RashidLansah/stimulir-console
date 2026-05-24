@@ -14,6 +14,7 @@ import {
   Power,
   PowerOff,
   RefreshCw,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 
@@ -198,6 +199,7 @@ export function AdminManagedInference({ className }: AdminManagedInferenceProps)
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [activatingId, setActivatingId] = useState<string | null>(null);
   const [disablingId, setDisablingId] = useState<string | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
 
   // -------------------------------------------------------------------------
   // Fetchers
@@ -407,6 +409,45 @@ export function AdminManagedInference({ className }: AdminManagedInferenceProps)
       }
     },
     [activatingId, addToast, fetchRows],
+  );
+
+  const handleRemove = useCallback(
+    async (row: ManagedInferenceRow) => {
+      if (removingId) return;
+      // Safety belt: the backend will refuse with 400 if the row is active,
+      // but we don't even let the user reach the confirm dialog in that case.
+      if (row.status === 'active') {
+        addToast(
+          'Cannot remove an active credential. Disable it first (or activate a different row).',
+          'error',
+          5000,
+        );
+        return;
+      }
+      const ok = await confirm({
+        title: `Permanently remove this ${providerLabel(row.provider)} credential?`,
+        message:
+          'This DROPS the row from the database. The masked secret, last-verified timestamp, ' +
+          'and audit fields are all destroyed. This is irreversible — use it only to clean up ' +
+          'stale or bootstrapped rows. To re-add the credential later you would have to paste it again.',
+        confirmText: 'Remove permanently',
+        cancelText: 'Cancel',
+        destructive: true,
+      });
+      if (!ok) return;
+      setRemovingId(row.id);
+      try {
+        await apiClient.delete(`/api/v1/admin/managed-inference/${row.id}?hard=true`);
+        addToast(`Removed ${providerLabel(row.provider)} credential`, 'success', 4000);
+        await fetchRows();
+      } catch (err) {
+        const message = extractErrorMessage(err) ?? 'Failed to remove credential.';
+        addToast(`Remove failed: ${message}`, 'error', 6000);
+      } finally {
+        setRemovingId(null);
+      }
+    },
+    [addToast, confirm, removingId, fetchRows],
   );
 
   const handleDisable = useCallback(
@@ -907,6 +948,26 @@ export function AdminManagedInference({ className }: AdminManagedInferenceProps)
                                 <PowerOff className="h-3 w-3" aria-hidden />
                               )}
                               Disable
+                            </button>
+                          ) : null}
+                          {!isActive ? (
+                            <button
+                              type="button"
+                              onClick={() => handleRemove(row)}
+                              disabled={removingId === row.id}
+                              title="Permanently delete this row (irreversible)"
+                              className={cn(
+                                'inline-flex items-center gap-1 rounded-md border border-destructive/30 bg-background px-2 py-1 text-xs font-medium text-destructive transition-colors',
+                                'hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                                'disabled:cursor-not-allowed disabled:opacity-50',
+                              )}
+                            >
+                              {removingId === row.id ? (
+                                <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                              ) : (
+                                <Trash2 className="h-3 w-3" aria-hidden />
+                              )}
+                              Remove
                             </button>
                           ) : null}
                         </div>

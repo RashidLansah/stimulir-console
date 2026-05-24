@@ -218,6 +218,13 @@ class FakeMIStore:
                 return r
         return None
 
+    async def delete(self, row):
+        """Mirror SQLAlchemy AsyncSession.delete — schedules the row
+        for removal on commit. For this fake we drop it from the list
+        immediately so the next read reflects it."""
+        if row in self.rows:
+            self.rows.remove(row)
+
 
 # ---------------------------------------------------------------------------
 # App builder
@@ -499,6 +506,47 @@ def test_delete_soft_deletes_and_preserves_row():
     # Row remains in the store; only status changed
     assert row in store.rows
     assert row.status == "disabled"
+
+
+def test_delete_hard_true_removes_disabled_row():
+    """Hard delete drops the row entirely. The cleanup path for stale
+    bootstrapped rows that have no operational value."""
+    store = FakeMIStore()
+    row = _make_row(secret_plaintext=PLAINTEXT_SECRET, status="disabled")
+    store.rows.append(row)
+
+    app = _build_app(store, superadmin=_superadmin_user())
+    with TestClient(app) as client:
+        resp = client.delete(
+            f"/api/v1/admin/managed-inference/{row.id}?hard=true"
+        )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "deleted"
+    # Row is GONE from the store.
+    assert row not in store.rows
+
+
+def test_delete_hard_true_refuses_active_row():
+    """Hard-deleting an active credential would silently break MI for
+    every customer — refuse with 400 and tell the operator to disable
+    it first."""
+    store = FakeMIStore()
+    row = _make_row(secret_plaintext=PLAINTEXT_SECRET, status="active")
+    store.rows.append(row)
+
+    app = _build_app(store, superadmin=_superadmin_user())
+    with TestClient(app) as client:
+        resp = client.delete(
+            f"/api/v1/admin/managed-inference/{row.id}?hard=true"
+        )
+
+    assert resp.status_code == 400
+    assert "Disable it first" in str(resp.json().get("detail", ""))
+    # Row is still there and still active.
+    assert row in store.rows
+    assert row.status == "active"
 
 
 # ===========================================================================
