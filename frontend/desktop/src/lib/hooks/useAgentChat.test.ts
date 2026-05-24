@@ -1016,7 +1016,8 @@ describe('useAgentChat pinned attachments', () => {
   it('rehydrates a local simple-mode session from backend traces when available', async () => {
     const sessionId = 'local-restore-1';
     localStorage.setItem(
-      'stimulir_chat_sessions',
+      // Namespace resolves to "anon" without an auth session in tests.
+      'stimulir_chat_sessions:anon',
       JSON.stringify([
         {
           id: sessionId,
@@ -1033,7 +1034,7 @@ describe('useAgentChat pinned attachments', () => {
       ]),
     );
     localStorage.setItem(
-      `stimulir_chat_messages_${sessionId}`,
+      `stimulir_chat_messages:anon:${sessionId}`,
       JSON.stringify([
         {
           id: 'user-1',

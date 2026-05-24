@@ -166,7 +166,13 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
   useEffect(() => {
     const handleHistoryChanged = () => refreshSessions();
     const handleStorage = (event: StorageEvent) => {
-      if (event.key === 'stimulir_chat_sessions' || event.key?.startsWith('stimulir_chat_messages_')) {
+      const key = event.key || '';
+      if (
+        key === 'stimulir_chat_sessions' ||
+        key.startsWith('stimulir_chat_sessions:') ||
+        key.startsWith('stimulir_chat_messages_') ||
+        key.startsWith('stimulir_chat_messages:')
+      ) {
         refreshSessions();
       }
     };

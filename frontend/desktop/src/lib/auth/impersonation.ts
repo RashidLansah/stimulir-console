@@ -1,4 +1,9 @@
 import { queryClient, clearPersistedQueryCache } from '@/lib/query/client';
+import {
+  chatStorageNamespaceForImpersonation,
+  clearChatStorageForNamespace,
+  purgeLegacyChatStorage,
+} from '@/lib/agent-chat/chat-storage';
 
 export interface ImpersonationSession {
   adminUserId: string;
@@ -106,6 +111,15 @@ export function setImpersonationSession(session: ImpersonationSession): void {
     ...session,
     previousProfileId: normalizeString(session.previousProfileId) || null,
   };
+  // Drop any stale chats from a previous impersonation cycle of the same target
+  // before switching the active namespace. This keeps each support session
+  // isolated from the next and prevents cross-tenant content lingering.
+  purgeLegacyChatStorage();
+  const impersonationNamespace = chatStorageNamespaceForImpersonation(
+    normalizedSession.adminUserId,
+    normalizedSession.userId,
+  );
+  clearChatStorageForNamespace(impersonationNamespace);
   clearCachedBusinessContext(normalizedSession.adminUserId);
   clearCachedBusinessContext(normalizedSession.userId);
   clearImpersonationRuntimeCaches();
@@ -118,6 +132,15 @@ export function clearImpersonationSession(options?: { restoreProfile?: boolean }
   const session = readImpersonationSession();
   if (options?.restoreProfile) {
     writeActiveProfileId(session?.previousProfileId ?? null);
+  }
+  // Wipe chats accumulated under this impersonation namespace so they don't
+  // resurface if the staff member impersonates the same target again.
+  if (session?.adminUserId && session?.userId) {
+    const impersonationNamespace = chatStorageNamespaceForImpersonation(
+      session.adminUserId,
+      session.userId,
+    );
+    clearChatStorageForNamespace(impersonationNamespace);
   }
   clearCachedBusinessContext(session?.adminUserId);
   clearCachedBusinessContext(session?.userId);

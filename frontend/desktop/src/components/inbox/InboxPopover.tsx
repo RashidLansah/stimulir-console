@@ -245,14 +245,16 @@ export function InboxPopover({
   }, [localSessions, backendSessions]);
 
   const filteredHistorySessions = useMemo(() => {
-    // Scope to the active workspace. Legacy sessions without a businessProfileId
-    // tag remain visible so users don't lose access to pre-scoping conversations.
+    // Scope to the active workspace. An untagged session is never shown — that
+    // was the legacy escape hatch that surfaced other tenants' chats in the
+    // inbox. Storage is also partitioned per (user, impersonation-target), so
+    // we should never see untagged sessions here from the current namespace.
     const workspaceScoped = activeProfile?.id
       ? historySessions.filter((s) => {
           const sessionProfileId = String(s.metadata?.businessProfileId || '').trim();
-          return !sessionProfileId || sessionProfileId === activeProfile.id;
+          return sessionProfileId === activeProfile.id;
         })
-      : historySessions;
+      : [];
 
     const domainScoped = workspaceScoped.filter(
       (s) => s.metadata?.domain === historyDomainFilter
@@ -723,7 +725,13 @@ export function InboxPopover({
   useEffect(() => {
     const handleHistoryChanged = () => refreshHistorySessions();
     const handleStorage = (event: StorageEvent) => {
-      if (event.key === 'stimulir_chat_sessions' || event.key?.startsWith('stimulir_chat_messages_')) {
+      const key = event.key || '';
+      if (
+        key === 'stimulir_chat_sessions' ||
+        key.startsWith('stimulir_chat_sessions:') ||
+        key.startsWith('stimulir_chat_messages_') ||
+        key.startsWith('stimulir_chat_messages:')
+      ) {
         refreshHistorySessions();
       }
     };

@@ -197,7 +197,31 @@ class StimulirPiAgent {
 
     this.session = result.session;
     this.sessionId = result.session.sessionId;
-    this.session.subscribe((event) => this.handlePiEvent(event));
+    // Diagnostic logging (borrowed from rl-env's vendored adapter).
+    // Writes EVERY Pi SDK event to /tmp/pi-adapter.log so we can see what
+    // the SDK actually emits inside the V8 isolate vs what survives the
+    // ACP translation layer back to the host. Append-only; cheap; no
+    // production impact when the path doesn't exist.
+    try {
+      const fs = await import("node:fs");
+      fs.appendFileSync(
+        "/tmp/pi-adapter.log",
+        `[${new Date().toISOString()}] session created ${this.sessionId} model=${model.provider}/${model.id}\n`,
+      );
+    } catch {}
+    this.session.subscribe((event) => {
+      try {
+        const fs2 = require("node:fs");
+        const summary = event && typeof event === "object"
+          ? `type=${event.type} keys=${Object.keys(event).slice(0, 6).join(",")}`
+          : `raw=${String(event).slice(0, 80)}`;
+        fs2.appendFileSync(
+          "/tmp/pi-adapter.log",
+          `[${new Date().toISOString()}] pi event ${summary}\n`,
+        );
+      } catch {}
+      this.handlePiEvent(event);
+    });
 
     const thinkingLevels = this.session.getAvailableThinkingLevels();
     return {
@@ -223,6 +247,18 @@ class StimulirPiAgent {
 
   async prompt(params) {
     if (!this.session) throw new Error("No Pi session created");
+    try {
+      const fs = require("node:fs");
+      const promptParts = params.prompt || [];
+      const promptText = promptParts
+        .map((p) => (typeof p === "string" ? p : (p && p.text) || ""))
+        .join("")
+        .slice(0, 200);
+      fs.appendFileSync(
+        "/tmp/pi-adapter.log",
+        `[${new Date().toISOString()}] prompt() called parts=${promptParts.length} preview=${JSON.stringify(promptText)}\n`,
+      );
+    } catch {}
 
     this.cancelRequested = false;
     this.textEmittedInTurn = false;

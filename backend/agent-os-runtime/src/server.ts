@@ -1141,6 +1141,17 @@ function handleAgentOsEvent(session: RuntimeSession, notification: JsonObject): 
     : {}) as JsonObject;
   const update = (params.update && typeof params.update === "object" ? params.update : {}) as JsonObject;
   const kind = String(update.sessionUpdate || update.type || "");
+  // Diagnostic: every sessionUpdate notification we receive from the Pi
+  // adapter via ACP. If `kind` is empty here, the notification didn't
+  // carry a session update — the V8 sandbox or ACP transport stripped
+  // the payload. Writing to stderr so it lands in `docker-compose logs`
+  // alongside the request log.
+  try {
+    const keysSample = Object.keys(update).slice(0, 8).join(",");
+    console.error(
+      `[agent-os-event] session=${session.externalId} kind=${kind || "<empty>"} updateKeys=[${keysSample}]`,
+    );
+  } catch {}
 
   if (kind === "agent_message_chunk") {
     const content = (update.content && typeof update.content === "object" ? update.content : {}) as JsonObject;
@@ -1312,7 +1323,16 @@ async function handlePrompt(session: RuntimeSession, body: JsonObject): Promise<
 
   void (async () => {
     try {
+      console.error(
+        `[agent-os-prompt] starting session=${session.externalId} agentSession=${session.agentSessionId} model=${session.metadata.model} msgLen=${message.length}`,
+      );
       const result = await session.vm.prompt(session.agentSessionId, message);
+      console.error(
+        `[agent-os-prompt] returned session=${session.externalId} textEmitted=${session.textEmitted} ` +
+        `resultTextLen=${(result?.text || "").length} ` +
+        `toolCallCount=${session.turnToolCalls.length} ` +
+        `resultKeys=${Object.keys(result || {}).join(",")}`,
+      );
       if (!session.textEmitted && result.text) {
         emit(session, "item.delta", {
           item_id: `assistant-${session.externalId}`,

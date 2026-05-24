@@ -50,6 +50,18 @@ function buildSnapshot(overrides: Partial<HybrieSnapshot> = {}): HybrieSnapshot 
       requests: 42,
       by_mode: [],
       by_provider: [],
+      // P1 fields — added once the snapshot endpoint started emitting
+      // daily breakdown + adapter coverage. Default to empty / zeroed so
+      // the existing tests don't have to opt in.
+      daily: [],
+      adapter_coverage: {
+        total_mi_requests: 0,
+        small_pct: 0,
+        mid_pct: 0,
+        large_pct: 0,
+        vision_pct: 0,
+        dominant_tier: null,
+      },
     },
     license: null,
     autumn_events: [],

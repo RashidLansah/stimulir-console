@@ -264,13 +264,20 @@ function ByProviderTable({ rows }: { rows: HybrieSnapshotByProviderRow[] }) {
 // together). When `daily` is empty (no usage yet) we render the same
 // empty-state shell as before for layout consistency.
 function fillZeroGaps(
-  points: HybrieSnapshotDailyPoint[],
+  points: HybrieSnapshotDailyPoint[] | undefined | null,
   periodStart: string,
   periodEnd: string,
 ): HybrieSnapshotDailyPoint[] {
+  // Defensive against snapshots that predate the `mtd.daily` field (older
+  // backend versions or test fixtures built before P1). Without this guard
+  // the for-of below throws ``TypeError: points is not iterable``.
+  const safePoints: HybrieSnapshotDailyPoint[] = Array.isArray(points)
+    ? points
+    : [];
+
   // Build a lookup keyed by ISO date.
   const byDate = new Map<string, HybrieSnapshotDailyPoint>();
-  for (const point of points) byDate.set(point.date, point);
+  for (const point of safePoints) byDate.set(point.date, point);
 
   // Iterate from periodStart up to (but not including) periodEnd.
   // The backend stores period_end as the start of the next month, so
@@ -278,7 +285,7 @@ function fillZeroGaps(
   const start = new Date(periodStart);
   const end = new Date(periodEnd);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
-    return points; // Defensive — fall back to sparse points.
+    return safePoints; // Defensive — fall back to sparse points.
   }
 
   // Today as a hard cap. Don't render future zero-points (looks weird in

@@ -32,7 +32,8 @@ describe('chat history helpers', () => {
 
   it('sorts sessions by updated date descending', () => {
     localStorage.setItem(
-      'stimulir_chat_sessions',
+      // The namespace resolves to "anon" when there's no auth session in tests.
+      'stimulir_chat_sessions:anon',
       JSON.stringify([
         {
           id: '1',
@@ -80,7 +81,8 @@ describe('chat history helpers', () => {
 
   it('keeps all chat sessions visible before workspace access resolves', () => {
     localStorage.setItem(
-      'stimulir_chat_sessions',
+      // The namespace resolves to "anon" when there's no auth session in tests.
+      'stimulir_chat_sessions:anon',
       JSON.stringify([
         {
           id: 'finance',
@@ -110,7 +112,8 @@ describe('chat history helpers', () => {
 
   it('allows engineering ops sessions only when explicitly permitted', () => {
     localStorage.setItem(
-      'stimulir_chat_sessions',
+      // The namespace resolves to "anon" when there's no auth session in tests.
+      'stimulir_chat_sessions:anon',
       JSON.stringify([
         {
           id: 'finance',
@@ -150,7 +153,8 @@ describe('chat history helpers', () => {
 
   it('retains finance session summaries in metadata', () => {
     localStorage.setItem(
-      'stimulir_chat_sessions',
+      // The namespace resolves to "anon" when there's no auth session in tests.
+      'stimulir_chat_sessions:anon',
       JSON.stringify([
         {
           id: 'finance-summary',
@@ -174,7 +178,8 @@ describe('chat history helpers', () => {
 
   it('filters scoped sessions by topic and business profile', () => {
     localStorage.setItem(
-      'stimulir_chat_sessions',
+      // The namespace resolves to "anon" when there's no auth session in tests.
+      'stimulir_chat_sessions:anon',
       JSON.stringify([
         {
           id: 'matching',
@@ -234,7 +239,8 @@ describe('chat history helpers', () => {
 
   it('returns the latest scoped session using business profile and platform model mode', () => {
     localStorage.setItem(
-      'stimulir_chat_sessions',
+      // The namespace resolves to "anon" when there's no auth session in tests.
+      'stimulir_chat_sessions:anon',
       JSON.stringify([
         {
           id: 'older-match',
@@ -317,7 +323,8 @@ describe('chat history helpers', () => {
 
   it('finds a specific local session by id', () => {
     localStorage.setItem(
-      'stimulir_chat_sessions',
+      // The namespace resolves to "anon" when there's no auth session in tests.
+      'stimulir_chat_sessions:anon',
       JSON.stringify([
         {
           id: 'session-1',
@@ -366,19 +373,20 @@ describe('chat history helpers', () => {
 
   it('deletes a local history session and its messages', () => {
     localStorage.setItem(
-      'stimulir_chat_sessions',
+      // The namespace resolves to "anon" when there's no auth session in tests.
+      'stimulir_chat_sessions:anon',
       JSON.stringify([
         { id: 's1', mode: 'chat', title: 'Session 1', createdAt: '2026-01-01', updatedAt: '2026-01-02', messageCount: 2 },
         { id: 's2', mode: 'chat', title: 'Session 2', createdAt: '2026-01-01', updatedAt: '2026-01-03', messageCount: 3 },
       ])
     );
-    localStorage.setItem('stimulir_chat_messages_s1', '[{"id":"m1"}]');
+    localStorage.setItem('stimulir_chat_messages:anon:s1', '[{"id":"m1"}]');
 
     deleteLocalChatHistorySession('s1');
 
-    const sessions = JSON.parse(localStorage.getItem('stimulir_chat_sessions') || '[]');
+    const sessions = JSON.parse(localStorage.getItem('stimulir_chat_sessions:anon') || '[]');
     expect(sessions).toHaveLength(1);
     expect(sessions[0].id).toBe('s2');
-    expect(localStorage.getItem('stimulir_chat_messages_s1')).toBeNull();
+    expect(localStorage.getItem('stimulir_chat_messages:anon:s1')).toBeNull();
   });
 });

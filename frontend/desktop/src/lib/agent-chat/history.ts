@@ -1,3 +1,9 @@
+import {
+  getChatMessagesKey,
+  getChatSessionsKey,
+  purgeLegacyChatStorage,
+} from './chat-storage';
+
 export interface ChatHistoryMeta {
   domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops' | 'legal_ops' | 'setup' | string;
   threadType?: 'task_thread' | 'month_workspace' | 'setup_thread';
@@ -21,9 +27,6 @@ export interface LocalChatHistorySession {
   messageCount: number;
   metadata?: ChatHistoryMeta;
 }
-
-const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
-const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
 const FINANCE_DOMAIN = 'finance_ops';
 const ENGINEERING_DOMAIN = 'engineering_ops';
 const GROWTH_DOMAIN = 'growth_ops';
@@ -59,8 +62,9 @@ export function getAllowedChatDomains(input?: boolean | Array<'finance' | 'engin
 }
 
 export function getLocalChatHistorySessions(options?: { allowedDomains?: string[] }): LocalChatHistorySession[] {
+  purgeLegacyChatStorage();
   try {
-    const raw = localStorage.getItem(CHAT_SESSIONS_KEY);
+    const raw = localStorage.getItem(getChatSessionsKey());
     const parsed = raw ? (JSON.parse(raw) as LocalChatHistorySession[]) : [];
     const allowed = new Set(options?.allowedDomains?.length ? options.allowedDomains : [...ALL_CHAT_DOMAINS]);
 
@@ -182,13 +186,15 @@ export function getHistoryTagClass(tag: string): string {
 
 export function deleteLocalChatHistorySession(sessionId: string): void {
   try {
-    const raw = localStorage.getItem(CHAT_SESSIONS_KEY);
+    const sessionsKey = getChatSessionsKey();
+    const raw = localStorage.getItem(sessionsKey);
     const sessions = raw ? (JSON.parse(raw) as LocalChatHistorySession[]) : [];
     const nextSessions = sessions.filter((session) => session.id !== sessionId);
-    localStorage.setItem(CHAT_SESSIONS_KEY, JSON.stringify(nextSessions));
-    localStorage.removeItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
+    localStorage.setItem(sessionsKey, JSON.stringify(nextSessions));
+    const messagesKey = getChatMessagesKey(sessionId);
+    localStorage.removeItem(messagesKey);
     try {
-      sessionStorage.removeItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
+      sessionStorage.removeItem(messagesKey);
     } catch {
       // noop
     }
