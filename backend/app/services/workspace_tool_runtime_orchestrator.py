@@ -4879,34 +4879,6 @@ class WorkspaceToolRuntimeOrchestrator:
         if adaptive_direct_lane:
             use_workspace_coding_runtime = False
 
-        # If the matched skill emits an inline widget or tool_intents JSON
-        # block (e.g. `hybrie_compute_admin` → `stimulir_console.create_api_key`
-        # → `api_key_create_form` ext-app card), force this turn onto the
-        # direct LLM lane — never code-runtime. Pi has no way to render the
-        # widget and no API surface to invoke the capability, so any
-        # workspace-mode routing through Pi for these skills ends in
-        # "Pi completed without visible output" and the user sees the chat
-        # error card instead of the form/widget the skill was designed to
-        # produce.
-        if (
-            use_workspace_coding_runtime
-            and _skill_bypasses_choreo_supervisor(context)
-        ):
-            logger.info(
-                "[skill-flow] forcing direct lane — matched skill output_format=%s skill=%s domain=%s",
-                _active_skill_output_format(context),
-                _active_skill_id or "?",
-                str(domain or "").strip().lower() or "?",
-            )
-            use_workspace_coding_runtime = False
-            # Mark the context so the prompt-assembly path knows this turn
-            # is a widget/tool_intent turn even though chat_mode is still
-            # "workspace" (we don't mutate chat_mode — other consumers
-            # expect it stable).
-            if isinstance(context, dict):
-                context["_workspace_runtime_bypassed"] = True
-                context["_workspace_runtime_bypass_reason"] = "inline_widget_or_tool_intents_skill"
-
         def _build_skill_event(event_type: str) -> Optional[str]:
             if _active_skill and isinstance(_active_skill, dict):
                 return self._sse({"type": event_type, **_active_skill})
