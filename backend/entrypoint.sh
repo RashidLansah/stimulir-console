@@ -35,8 +35,12 @@ if [ "${AGENT_OS_RUNTIME_ENABLED:-true}" != "false" ] \
     && { [ "$APP_ROLE" = "api" ] || [ "$APP_ROLE" = "all" ]; } \
     && [ -d /app/agent-os-runtime ] \
     && [ ! -d /app/agent-os-runtime/node_modules ]; then
-    echo "[backend] installing embedded Agent OS runtime dependencies..."
-    npm --prefix /app/agent-os-runtime ci
+    if command -v npm >/dev/null 2>&1; then
+        echo "[backend] installing embedded Agent OS runtime dependencies..."
+        npm --prefix /app/agent-os-runtime ci
+    else
+        echo "[backend] npm not found, skipping embedded Agent OS runtime dependencies installation."
+    fi
 fi
 
 if [ "$APP_ROLE" != "api" ] && [ "$APP_ROLE" != "all" ]; then

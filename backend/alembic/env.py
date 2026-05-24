@@ -1,6 +1,7 @@
 import asyncio
 import os
 from logging.config import fileConfig
+from urllib.parse import urlsplit, parse_qsl, urlencode, urlunsplit
 
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
@@ -34,7 +35,19 @@ if database_url.startswith("postgres://"):
     database_url = database_url.replace("postgres://", "postgresql+asyncpg://", 1)
 elif database_url.startswith("postgresql://"):
     database_url = database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+
 if database_url:
+    parsed_url = urlsplit(database_url)
+    query_params = parse_qsl(parsed_url.query, keep_blank_values=True)
+    filtered_query_params = [(k, v) for k, v in query_params if k != "sslmode"]
+    database_url = urlunsplit((
+        parsed_url.scheme,
+        parsed_url.netloc,
+        parsed_url.path,
+        urlencode(filtered_query_params),
+        parsed_url.fragment,
+    ))
+
     # Alembic uses ConfigParser interpolation, so `%` must be escaped as `%%`.
     config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 

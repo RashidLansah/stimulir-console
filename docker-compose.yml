@@ -253,11 +253,39 @@ services:
     networks:
       - stimulir-network
 
+  # Dedicated Agent OS runtime service
+  agent-os:
+    build:
+      context: ./backend/agent-os-runtime
+      dockerfile: Dockerfile
+    environment:
+      - AGENT_OS_RUNTIME_HOST=0.0.0.0
+      - AGENT_OS_RUNTIME_PORT=2478
+      - AGENT_OS_RUNTIME_PROVIDER=${AGENT_OS_RUNTIME_PROVIDER:-hybrie}
+      - AGENT_OS_RUNTIME_MODEL=${AGENT_OS_RUNTIME_MODEL:-MiniMaxAI/MiniMax-M2.5}
+      - AGENT_OS_RUNTIME_THINKING_LEVEL=${AGENT_OS_RUNTIME_THINKING_LEVEL:-off}
+      - AGENT_OS_RUNTIME_HYBRIE_BASE_URL=${AGENT_OS_RUNTIME_HYBRIE_BASE_URL:-${HYBRIE_INTERNAL_URL:-http://hybrie:8080}}
+      - AGENT_OS_RUNTIME_HYBRIE_API_KEY=${AGENT_OS_RUNTIME_HYBRIE_API_KEY:-${HYBRIE_API_KEY:-hybrie}}
+      - AGENT_OS_RUNTIME_HYBRIE_EXECUTION_MODE=${AGENT_OS_RUNTIME_HYBRIE_EXECUTION_MODE:-}
+      - STIMULIR_AGENT_OS_S3_BUCKET=${STIMULIR_AGENT_OS_S3_BUCKET:-stimulir-agent-os-231127565109-eu-west-2}
+      - STIMULIR_AGENT_OS_S3_PREFIX=${STIMULIR_AGENT_OS_S3_PREFIX:-agent-os}
+      - STIMULIR_AGENT_OS_S3_REGION=${STIMULIR_AGENT_OS_S3_REGION:-eu-west-2}
+      - CODE_RUNTIME_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
+      - CODE_RUNTIME_DEFAULT_MODEL=${CODE_RUNTIME_DEFAULT_MODEL:-hybrie-token-factory/MiniMaxAI/MiniMax-M2.5}
+      - DEFAULT_AGENT_MODEL=${EXECUTION_ENGINE_DEFAULT_AGENT_MODEL:-MiniMaxAI/MiniMax-M2.5}
+    ports:
+      - "2478:2478"
+    volumes:
+      - ./backend/agent-os-runtime:/app
+      - agent-os-runtime-node-modules:/app/node_modules
+    networks:
+      - stimulir-network
+
   # Backend API server
   backend:
     build:
       context: ./backend
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.api
     ports:
       - "8000:8000"
     environment:
@@ -272,7 +300,7 @@ services:
       - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-10}
       # pool_pre_ping adds a SELECT 1 RTT per acquire. Off by default; rely on
       # pool_recycle + asyncpg's own dead-conn detection.
-      - DB_POOL_PRE_PING=${DB_POOL_PRE_PING:-false}
+      - DB_POOL_PRE_PING=${DB_POOL_PRE_PING:-true}
       - SUPABASE_URL=${SUPABASE_URL:-}
       - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY:-}
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
@@ -363,8 +391,8 @@ services:
       - GROWTH_WORKER_ENABLED=${GROWTH_WORKER_ENABLED:-false}
       - APP_ROLE=${BACKEND_APP_ROLE:-api}
       - AGENT_OS_RUNTIME_ENABLED=${AGENT_OS_RUNTIME_ENABLED:-true}
-      - AGENT_OS_RUNTIME_AUTOSTART=${AGENT_OS_RUNTIME_AUTOSTART:-true}
-      - AGENT_OS_RUNTIME_HOST=127.0.0.1
+      - AGENT_OS_RUNTIME_AUTOSTART=${AGENT_OS_RUNTIME_AUTOSTART:-false}
+      - AGENT_OS_RUNTIME_HOST=agent-os
       - AGENT_OS_RUNTIME_PORT=${AGENT_OS_RUNTIME_PORT:-2478}
       - AGENT_OS_RUNTIME_PROVIDER=${AGENT_OS_RUNTIME_PROVIDER:-hybrie}
       - AGENT_OS_RUNTIME_MODEL=${AGENT_OS_RUNTIME_MODEL:-MiniMaxAI/MiniMax-M2.5}
@@ -375,7 +403,7 @@ services:
       - STIMULIR_AGENT_OS_S3_BUCKET=${STIMULIR_AGENT_OS_S3_BUCKET:-stimulir-agent-os-231127565109-eu-west-2}
       - STIMULIR_AGENT_OS_S3_PREFIX=${STIMULIR_AGENT_OS_S3_PREFIX:-agent-os}
       - STIMULIR_AGENT_OS_S3_REGION=${STIMULIR_AGENT_OS_S3_REGION:-eu-west-2}
-      - CODE_RUNTIME_BASE_URL=${BACKEND_CODE_RUNTIME_BASE_URL:-http://127.0.0.1:2478}
+      - CODE_RUNTIME_BASE_URL=${BACKEND_CODE_RUNTIME_BASE_URL:-http://agent-os:2478}
       - CODE_RUNTIME_API_KEY=${CODE_RUNTIME_API_KEY:-code-runtime-dev-token}
       - CODE_RUNTIME_DEFAULT_AGENT=pi
       - CODE_RUNTIME_DEFAULT_MODEL=${CODE_RUNTIME_DEFAULT_MODEL:-hybrie-token-factory/MiniMaxAI/MiniMax-M2.5}
@@ -414,7 +442,7 @@ services:
   backend-scheduler:
     build:
       context: ./backend
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.scheduler
     environment:
       - DATABASE_URL=${DATABASE_URL:-}
       - SUPABASE_URL=${SUPABASE_URL:-}
@@ -497,7 +525,7 @@ services:
   backend-growth-worker:
     build:
       context: ./backend
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.worker
     environment:
       - DATABASE_URL=${DATABASE_URL:-}
       - SUPABASE_URL=${SUPABASE_URL:-}

@@ -335,6 +335,27 @@ if [ "${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}" = "true" ]; then
     export MAILCLI_DATABASE_URL="${MAILCLI_DATABASE_URL:-${TOOL_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/mailcli.db}}"
     export ACCOUNTINGCLI_DATABASE_URL="${ACCOUNTINGCLI_DATABASE_URL:-${TOOL_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/accountingcli.db}}"
     export DOCCLI_DATABASE_URL="${DOCCLI_DATABASE_URL:-${TOOL_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/doccli.db}}"
+    
+    strip_sslmode() {
+        local url="$1"
+        if [ -z "$url" ]; then echo ""; return 0; fi
+        URL_TO_STRIP="$url" python3 <<'EOF'
+import os
+from urllib.parse import urlsplit, parse_qsl, urlencode, urlunsplit
+url = (os.getenv("URL_TO_STRIP", "") or "").strip()
+if (url.startswith('"') and url.endswith('"')) or (url.startswith("'") and url.endswith("'")):
+    url = url[1:-1]
+parsed = urlsplit(url)
+q = parse_qsl(parsed.query, keep_blank_values=True)
+q = [(k, v) for k, v in q if k != "sslmode"]
+print(urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(q), parsed.fragment)), end="")
+EOF
+    }
+
+    export MAILCLI_DATABASE_URL="$(strip_sslmode "$MAILCLI_DATABASE_URL")"
+    export ACCOUNTINGCLI_DATABASE_URL="$(strip_sslmode "$ACCOUNTINGCLI_DATABASE_URL")"
+    export DOCCLI_DATABASE_URL="$(strip_sslmode "$DOCCLI_DATABASE_URL")"
+
     if [ -z "${HYBRIE_API_URL:-}" ] && [ -n "${AGENT_MODEL_BASE_URL:-}" ]; then
         export HYBRIE_API_URL="${AGENT_MODEL_BASE_URL%/v1}"
     fi
