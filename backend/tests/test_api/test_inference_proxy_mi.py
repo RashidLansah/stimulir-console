@@ -294,7 +294,7 @@ def test_mi_non_streaming_happy_path_writes_billable_usage_event(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "hybrie-mid",
@@ -389,7 +389,7 @@ def test_mi_handler_overrides_provider_to_hybrie_mi_for_vendor_model_name(monkey
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "gpt-4o",  # vendor name; MI handles internally
@@ -439,7 +439,7 @@ def test_mi_engine_unreachable_returns_502_and_persists_error_event(monkeypatch)
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "hybrie-mid",
@@ -494,7 +494,7 @@ def test_mi_streaming_returns_503_when_no_managed_credential(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "hybrie-mid",
@@ -531,7 +531,7 @@ def test_byoc_license_short_circuits_to_501(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "gpt-4o-mini",
@@ -631,7 +631,7 @@ def test_byok_header_override_uses_byok_path_despite_hybrie_cloud_license(monkey
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={
                 "Authorization": "Bearer hyb_test",
                 "X-Hybrie-Mode": "byok",

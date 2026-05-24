@@ -1,10 +1,17 @@
 """OpenAI-compatible inference proxy — the OpenRouter-equivalent surface.
 
 Customers point their existing OpenAI client at
-``https://api.stimulir.com/api/v1/inference/v1`` with a Stimulir-issued
-``hyb_*`` key. We authenticate the bearer against ``api_keys.api_key_hash``,
-look up the workspace's BYOK credential for the derived provider, decrypt
-it, and forward the request to the vendor with the customer's secret.
+``https://api.stimulir.com/api/v1/inference`` with a Stimulir-issued
+``hyb_*`` key. The SDK appends ``/chat/completions`` to that base URL,
+which lands on our ``@router.post("/chat/completions")`` route.
+
+(The duplicate ``/v1/v1/`` shape we used to ship was vestigial — copied
+from OpenAI's URL pattern but redundant once we already have ``/api/v1/``
+upstream of the proxy. Dropped in favour of a single ``/v1/``.)
+
+We authenticate the bearer against ``api_keys.api_key_hash``, look up the
+workspace's BYOK credential for the derived provider, decrypt it, and
+forward the request to the vendor with the customer's secret.
 
 Per ``docs/ENGINEERING_COMPUTE_PLATFORM_PLAN.md`` §4 the routing decision
 is revised in P0.7 to proxy through us rather than direct from the customer
@@ -62,7 +69,7 @@ from app.services.platform_inference_resolver import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/inference/v1", tags=["inference-proxy"])
+router = APIRouter(prefix="/inference", tags=["inference-proxy"])
 
 
 # ---------------------------------------------------------------------------

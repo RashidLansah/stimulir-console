@@ -154,7 +154,7 @@ def test_chat_completions_rejects_missing_bearer():
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             json={"model": "gpt-4o-mini", "messages": []},
         )
     assert resp.status_code == 401
@@ -175,7 +175,7 @@ def test_chat_completions_rejects_invalid_bearer(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_wrong"},
             json={"model": "gpt-4o-mini", "messages": []},
         )
@@ -206,7 +206,7 @@ def test_chat_completions_400_on_unknown_model_prefix(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={"model": "llama-99-ultra", "messages": []},
         )
@@ -238,7 +238,7 @@ def test_chat_completions_402_when_no_byok_credential(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={"model": "gpt-4o-mini", "messages": []},
         )
@@ -265,7 +265,7 @@ def test_chat_completions_501_for_anthropic_tools_plus_streaming(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "claude-haiku-4.5",
@@ -394,7 +394,7 @@ def test_chat_completions_non_streaming_happy_path(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={
                 "Authorization": "Bearer hyb_test",
                 "Openai-Organization": "org-test",
@@ -473,7 +473,7 @@ def test_chat_completions_streaming_happy_path(monkeypatch):
     with TestClient(app) as client:
         with client.stream(
             "POST",
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "gpt-4o-mini",
@@ -544,7 +544,7 @@ def test_chat_completions_anthropic_non_streaming_happy_path(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "claude-haiku-4.5",
@@ -657,7 +657,7 @@ def test_chat_completions_anthropic_streaming_happy_path(monkeypatch):
     with TestClient(app) as client:
         with client.stream(
             "POST",
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "claude-haiku-4.5",
@@ -735,7 +735,7 @@ def test_anthropic_model_dispatches_to_anthropic_handler(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "claude-sonnet-4.5",
@@ -799,7 +799,7 @@ def test_chat_completions_gemini_non_streaming_happy_path(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "gemini-2.5-flash",
@@ -915,7 +915,7 @@ def test_chat_completions_gemini_streaming_happy_path(monkeypatch):
     with TestClient(app) as client:
         with client.stream(
             "POST",
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "gemini-2.5-flash",
@@ -990,7 +990,7 @@ def test_gemini_model_dispatches_to_gemini_handler(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "gemini-2.5-pro",
@@ -1052,7 +1052,7 @@ def test_chat_completions_mistral_non_streaming_happy_path(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "mistral-small-3.2",
@@ -1133,7 +1133,7 @@ def test_chat_completions_mistral_streaming_happy_path(monkeypatch):
     with TestClient(app) as client:
         with client.stream(
             "POST",
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "mistral-small-3.2",
@@ -1207,7 +1207,7 @@ def test_mistral_model_dispatches_to_mistral_handler(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_test"},
             json={
                 "model": "codestral-2.5",
@@ -1248,7 +1248,7 @@ def test_list_models_filters_by_active_byok_creds(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.get(
-            "/api/v1/inference/v1/models",
+            "/api/v1/inference/models",
             headers={"Authorization": "Bearer hyb_test"},
         )
 
@@ -1288,7 +1288,7 @@ def test_list_models_includes_multiple_active_providers(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.get(
-            "/api/v1/inference/v1/models",
+            "/api/v1/inference/models",
             headers={"Authorization": "Bearer hyb_test"},
         )
 

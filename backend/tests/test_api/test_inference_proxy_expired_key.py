@@ -74,7 +74,7 @@ def test_expired_api_key_is_rejected_with_401(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_expired"},
             json={"model": "gpt-4o-mini", "messages": []},
         )
@@ -101,7 +101,7 @@ def test_null_expires_at_preserves_existing_behavior(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_alive"},
             json={"model": "totally-unknown-model", "messages": []},
         )
@@ -128,7 +128,7 @@ def test_future_expires_at_passes_auth(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_future"},
             json={"model": "totally-unknown-model", "messages": []},
         )
@@ -154,7 +154,7 @@ def test_just_expired_at_boundary_is_rejected(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_just_expired"},
             json={"model": "gpt-4o-mini", "messages": []},
         )
@@ -205,7 +205,7 @@ def test_revoked_path_still_invalid_or_revoked_message(monkeypatch):
     app = _build_app(fake_db)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/inference/v1/chat/completions",
+            "/api/v1/inference/chat/completions",
             headers={"Authorization": "Bearer hyb_revoked"},
             json={"model": "gpt-4o-mini", "messages": []},
         )
