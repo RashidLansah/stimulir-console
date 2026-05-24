@@ -16,6 +16,7 @@ from uuid import uuid4
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from app.api.v1 import billing as billing_api
 from app.core.database import get_db
@@ -53,6 +54,25 @@ def _fake_db():
     db.commit = AsyncMock()
     db.rollback = AsyncMock()
     return db
+
+
+def test_webhook_insecure_override_rejected_in_production(monkeypatch):
+    from app.core.config import settings as live_settings
+
+    monkeypatch.setattr(live_settings, "ENVIRONMENT", "production")
+    monkeypatch.setenv(autumn_webhook_verifier._INSECURE_ENV, "1")
+
+    with pytest.raises(RuntimeError, match="STIMULIR_AUTUMN_WEBHOOK_INSECURE"):
+        autumn_webhook_verifier.assert_secure_webhook_configuration()
+
+
+def test_webhook_insecure_override_allowed_outside_production(monkeypatch):
+    from app.core.config import settings as live_settings
+
+    monkeypatch.setattr(live_settings, "ENVIRONMENT", "development")
+    monkeypatch.setenv(autumn_webhook_verifier._INSECURE_ENV, "1")
+
+    autumn_webhook_verifier.assert_secure_webhook_configuration()
 
 
 @pytest.fixture
@@ -440,7 +460,7 @@ def test_webhook_verifies_real_svix_signature(monkeypatch):
 
     # Point the verifier at our test secret.
     from app.core.config import settings as live_settings
-    monkeypatch.setattr(live_settings, "AUTUMN_WEBHOOK_SECRET", secret)
+    monkeypatch.setattr(live_settings, "AUTUMN_WEBHOOK_SECRET", SecretStr(secret))
     # Force the insecure override OFF so we exercise the real signature path.
     monkeypatch.delenv(autumn_webhook_verifier._INSECURE_ENV, raising=False)
 
@@ -505,7 +525,9 @@ def test_webhook_real_svix_rejects_bad_signature(monkeypatch):
     wrong_secret = "whsec_" + base64.b64encode(_os.urandom(24)).decode("ascii")
 
     from app.core.config import settings as live_settings
-    monkeypatch.setattr(live_settings, "AUTUMN_WEBHOOK_SECRET", wrong_secret)
+    monkeypatch.setattr(
+        live_settings, "AUTUMN_WEBHOOK_SECRET", SecretStr(wrong_secret)
+    )
     monkeypatch.delenv(autumn_webhook_verifier._INSECURE_ENV, raising=False)
 
     bp_id = uuid4()

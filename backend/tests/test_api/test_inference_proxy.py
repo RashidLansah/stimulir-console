@@ -16,6 +16,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -845,6 +846,46 @@ def test_chat_completions_gemini_non_streaming_happy_path(monkeypatch):
     assert usage_event.status == "success"
 
     assert meter_mock.await_count == 1
+
+
+def test_chat_completions_gemini_http_error_does_not_leak_key(monkeypatch, caplog):
+    api_key_row = _fake_api_key_row()
+    byok_row = _fake_byok_row(provider="google_gemini")
+    fake_db = _build_byok_fake_db(api_key_row, byok_row)
+
+    monkeypatch.setattr(
+        inference_proxy_api.api_key_factory,
+        "hash_api_key",
+        lambda key: "fixed-hash",
+    )
+    _stub_decrypt(monkeypatch, "gemini-real-key")
+    _stub_meter(monkeypatch)
+
+    async def _fake_post(*, url, body, headers):
+        request = httpx.Request("POST", url)
+        raise httpx.ConnectError(f"boom contacting {url}", request=request)
+
+    monkeypatch.setattr(inference_proxy_api, "_post_gemini_chat", _fake_post)
+    caplog.set_level(logging.WARNING, logger="app.api.v1.inference_proxy")
+
+    app = _build_app(fake_db)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/inference/chat/completions",
+            headers={"Authorization": "Bearer hyb_test"},
+            json={
+                "model": "gemini-2.5-flash",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+
+    assert resp.status_code == 502, resp.text
+    body = resp.json()
+    assert body["error"]["type"] == "upstream_error"
+    assert "gemini-real-key" not in body["error"]["message"]
+    assert "?key=" not in body["error"]["message"]
+    assert "gemini-real-key" not in caplog.text
+    assert "?key=" not in caplog.text
 
 
 # ===========================================================================

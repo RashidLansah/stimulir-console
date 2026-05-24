@@ -97,6 +97,7 @@ ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION_HEADER = "2023-06-01"
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 MISTRAL_BASE_URL = "https://api.mistral.ai/v1/chat/completions"
+_SENSITIVE_QUERY_PARAM_RE = re.compile(r"([?&])key=[^\s&\"'<>]+")
 
 # Anthropic requires max_tokens; the spec defaults to 4096 if absent.
 ANTHROPIC_DEFAULT_MAX_TOKENS = 4096
@@ -294,6 +295,16 @@ def _derive_provider(model: str) -> Optional[str]:
     # HybrIE is configured to forward its cloud upstream at our proxy, the
     # request lands here with that native name. Without this branch we'd
     # return ``unknown_model`` and the workspace chat would 502.
+    #
+    # OpenRouter-style pass-through: any namespaced ``vendor/model`` string
+    # routes to MI by default. The MI handler + ``_resolve_mi_upstream_model``
+    # forward the name verbatim to Nebius; if Nebius doesn't host it the
+    # upstream returns its own 404, which is a cleaner signal back to the
+    # customer than us pre-rejecting at the gate. Matches how OpenRouter
+    # behaves with its aggregated model catalog — no per-provider allowlist
+    # to maintain here. The explicit ``minimaxai/`` / ``qwen/`` / ``meta-
+    # llama/`` branch above stays for backwards-compat with code that
+    # special-cases the canonical Stimulir-platform models.
     if m.startswith("minimaxai/") or m.startswith("qwen/") or m.startswith("meta-llama/"):
         return MI_PROVIDER_SLUG
     return None
@@ -595,6 +606,11 @@ def _gemini_log_url(model: str, *, stream: bool) -> str:
     return f"{GEMINI_BASE_URL}/{model}:{op}"
 
 
+def _scrub_sensitive_text(value: object) -> str:
+    """Remove Gemini query-string API keys from arbitrary exception text."""
+    return _SENSITIVE_QUERY_PARAM_RE.sub("", str(value))
+
+
 # ---------------------------------------------------------------------------
 # Usage event persistence + Autumn meter dispatch
 # ---------------------------------------------------------------------------
@@ -653,16 +669,34 @@ async def _persist_usage_event(db: AsyncSession, outcome: _UsageOutcome) -> None
         # The meter helper already swallows individual AutumnErrors and stamps
         # metered_error_at — this catch is belt-and-braces for the unexpected
         # bulk-update path.
-        logger.warning(
-            "inference_proxy meter call failed business_profile_id=%s: %s",
+        logger.error(
+            "inference_proxy meter call failed event_id=%s workspace_id=%s "
+            "provider=%s model=%s mode=%s input_tokens=%s output_tokens=%s "
+            "request_id=%s: %s",
+            row.id,
             outcome.business_profile_id,
+            outcome.provider,
+            outcome.model,
+            outcome.mode,
+            outcome.prompt_tokens,
+            outcome.completion_tokens,
+            outcome.request_id,
             exc.message,
         )
         await db.commit()
     except Exception:  # noqa: BLE001 — never bubble billing failures to the customer
         logger.exception(
-            "inference_proxy meter dispatch unexpectedly failed business_profile_id=%s",
+            "inference_proxy meter dispatch unexpectedly failed event_id=%s "
+            "workspace_id=%s provider=%s model=%s mode=%s input_tokens=%s "
+            "output_tokens=%s request_id=%s",
+            row.id,
             outcome.business_profile_id,
+            outcome.provider,
+            outcome.model,
+            outcome.mode,
+            outcome.prompt_tokens,
+            outcome.completion_tokens,
+            outcome.request_id,
         )
         # The row insert + flush succeeded; commit the row so the usage is
         # at least recorded in the DB even if the meter blew up.
@@ -1790,7 +1824,12 @@ async def _proxy_gemini_non_streaming(
         upstream = await _post_gemini_chat(url=url, body=body, headers=headers)
     except httpx.HTTPError as exc:
         latency_ms = int((time.monotonic() - start) * 1000)
-        logger.warning("inference_proxy gemini HTTP error path=%s: %s", safe_url, exc)
+        detail = _scrub_sensitive_text(exc)
+        logger.warning(
+            "inference_proxy gemini HTTP error path=%s: %s",
+            safe_url,
+            detail,
+        )
         await _persist_usage_event(
             db,
             _UsageOutcome(
@@ -1809,7 +1848,7 @@ async def _proxy_gemini_non_streaming(
         )
         await _bump_last_used(db, api_key_row.id)
         await db.commit()
-        return _openai_error(502, str(exc), "upstream_error")
+        return _openai_error(502, detail, "upstream_error")
 
     latency_ms = int((time.monotonic() - start) * 1000)
     try:
@@ -1953,8 +1992,15 @@ async def _proxy_gemini_streaming(
             yield b"data: [DONE]\n\n"
         except httpx.HTTPError as exc:
             state["status"] = "error"
-            logger.warning("inference_proxy gemini stream error path=%s: %s", safe_url, exc)
-            err = json.dumps({"error": {"message": str(exc), "type": "upstream_error"}})
+            detail = _scrub_sensitive_text(exc)
+            logger.warning(
+                "inference_proxy gemini stream error path=%s: %s",
+                safe_url,
+                detail,
+            )
+            err = json.dumps(
+                {"error": {"message": detail, "type": "upstream_error"}}
+            )
             yield f"data: {err}\n\n".encode("utf-8")
         finally:
             latency_ms = int((time.monotonic() - start) * 1000)

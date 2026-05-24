@@ -172,6 +172,31 @@ async def test_google_gemini_invalid_400_does_not_leak_key(monkeypatch, caplog):
     assert "?key=" not in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_google_gemini_network_error_does_not_leak_key(monkeypatch, caplog):
+    secret = "leaky-network-key"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            f"boom contacting {request.url}",
+            request=request,
+        )
+
+    _install_mock_transport(monkeypatch, handler)
+    caplog.set_level(logging.INFO, logger="app.services.byok_validator")
+
+    result = await validate_byok_key(
+        provider="google_gemini", plaintext_secret=secret
+    )
+
+    assert result.valid is False
+    assert result.detail is not None
+    assert secret not in result.detail
+    assert "?key=" not in result.detail
+    assert secret not in caplog.text
+    assert "?key=" not in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # Mistral
 # ---------------------------------------------------------------------------

@@ -175,6 +175,19 @@ def build_customer_data(
     return out
 
 
+def _event_log_context(event: UsageEvent) -> dict[str, Any]:
+    """Best-effort meter context; tests may pass partial event shims."""
+    return {
+        "workspace_id": getattr(event, "business_profile_id", None),
+        "event_id": getattr(event, "id", None),
+        "provider": getattr(event, "provider", None),
+        "model": getattr(event, "model", None),
+        "mode": getattr(event, "mode", None),
+        "input_tokens": getattr(event, "input_tokens", None),
+        "output_tokens": getattr(event, "output_tokens", None),
+    }
+
+
 async def track_hybrie_usage(
     event: UsageEvent,
     *,
@@ -187,7 +200,7 @@ async def track_hybrie_usage(
     ``metered_at`` / ``metered_error_at`` (this helper does not touch the
     DB — keeps it composable with the bulk path).
 
-    Raises nothing; logs warnings on Autumn failure.
+    Raises nothing; logs errors on Autumn failure.
     """
     if event.metered_at is not None:
         return False
@@ -214,12 +227,20 @@ async def track_hybrie_usage(
         try:
             await autumn_service.track_feature(payload)
         except AutumnError as exc:
-            logger.warning(
-                "hybrie_meter: track_feature failed customer_id=%s feature=%s value=%s event=%s: %s",
-                customer_id,
+            context = _event_log_context(event)
+            logger.error(
+                "hybrie_meter: track_feature failed workspace_id=%s event_id=%s "
+                "provider=%s model=%s mode=%s input_tokens=%s output_tokens=%s "
+                "feature=%s value=%s: %s",
+                context["workspace_id"],
+                context["event_id"],
+                context["provider"],
+                context["model"],
+                context["mode"],
+                context["input_tokens"],
+                context["output_tokens"],
                 feature_id,
                 value,
-                event.id,
                 exc.message,
             )
             return False
@@ -255,7 +276,19 @@ async def track_hybrie_batch(
         try:
             ok = await track_hybrie_usage(event, customer_data=customer_data)
         except Exception as exc:  # safety net — track_hybrie_usage should not raise
-            logger.exception("hybrie_meter: unexpected error metering event %s", event.id)
+            context = _event_log_context(event)
+            logger.exception(
+                "hybrie_meter: unexpected error metering event_id=%s "
+                "workspace_id=%s provider=%s model=%s mode=%s input_tokens=%s "
+                "output_tokens=%s",
+                context["event_id"],
+                context["workspace_id"],
+                context["provider"],
+                context["model"],
+                context["mode"],
+                context["input_tokens"],
+                context["output_tokens"],
+            )
             result.failed += 1
             result.last_error = str(exc)
             failed_ids.append(event.id)

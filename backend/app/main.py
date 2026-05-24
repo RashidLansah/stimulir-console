@@ -46,6 +46,13 @@ async def lifespan(app: FastAPI):
     """Manage application lifespan for API and role-driven background workers."""
     global runtime_tasks
     logger.info("Application startup with APP_ROLE=%s", APP_ROLE)
+    from app.services import autumn_webhook_verifier
+
+    try:
+        autumn_webhook_verifier.assert_secure_webhook_configuration()
+    except RuntimeError as exc:
+        logger.critical("Refusing startup: %s", exc)
+        raise
 
     # Startup gate: probe the database before accepting traffic. A pod
     # that can't reach Postgres (bad env, VPC routing flake, pooler at

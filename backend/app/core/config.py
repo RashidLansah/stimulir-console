@@ -1,5 +1,5 @@
 import os
-from pydantic import field_validator, model_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.secrets_loader import preload_secrets_into_env
@@ -150,7 +150,7 @@ class Settings(BaseSettings):
     # ``/api/v1/billing/webhooks/autumn`` URL. ``None`` means no secret
     # configured; the verifier rejects requests unless the
     # ``STIMULIR_AUTUMN_WEBHOOK_INSECURE`` dev override is set.
-    AUTUMN_WEBHOOK_SECRET: str | None = None
+    AUTUMN_WEBHOOK_SECRET: SecretStr | None = None
 
     # ============================================
     # Tool-Services (internal microservices)

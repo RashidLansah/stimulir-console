@@ -115,11 +115,14 @@ async def _check_one(
         )
         return
 
-    result = await validate_byok_key(
-        provider=row.provider,
-        plaintext_secret=plaintext,
-        timeout_seconds=timeout_seconds,
-    )
+    try:
+        result = await validate_byok_key(
+            provider=row.provider,
+            plaintext_secret=plaintext,
+            timeout_seconds=timeout_seconds,
+        )
+    finally:
+        del plaintext
     stats.checked += 1
 
     previous_status = row.status

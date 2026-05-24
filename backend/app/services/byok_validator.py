@@ -24,6 +24,7 @@ Implementation notes:
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final, Optional
@@ -69,6 +70,9 @@ _OPENAI_MODELS_URL: Final[str] = "https://api.openai.com/v1/models"
 _ANTHROPIC_MODELS_URL: Final[str] = "https://api.anthropic.com/v1/models"
 _GEMINI_MODELS_URL: Final[str] = "https://generativelanguage.googleapis.com/v1beta/models"
 _MISTRAL_MODELS_URL: Final[str] = "https://api.mistral.ai/v1/models"
+_SENSITIVE_QUERY_PARAM_RE: Final[re.Pattern[str]] = re.compile(
+    r"([?&])key=[^\s&\"'<>]+"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +93,16 @@ def _scrub_url(url: str) -> str:
     # is cheaper and equally safe (query string always starts with `?`).
     qmark = url.find("?")
     return url if qmark == -1 else url[:qmark]
+
+
+def _scrub_sensitive_text(value: object) -> str:
+    """Remove provider secrets from arbitrary exception text."""
+    return _SENSITIVE_QUERY_PARAM_RE.sub("", str(value))
+
+
+def scrub_provider_error_detail(value: object) -> str:
+    """Return exception text safe for logs, API responses, and DB fields."""
+    return _scrub_sensitive_text(value)
 
 
 def _classify_status(status_code: int) -> tuple[bool, Optional[str]]:
@@ -227,34 +241,37 @@ async def validate_byok_key(
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
             valid, detail = await check_func(client, plaintext_secret)
     except httpx.TimeoutException as exc:
+        detail = _scrub_sensitive_text(exc)
         logger.info(
             "byok_validator %s timeout: %s",
             normalised,
-            exc,
+            detail,
             stacklevel=2,
         )
         return ValidationResult(
-            valid=False, detail=f"timeout: {exc}", checked_at=_now_utc()
+            valid=False, detail=f"timeout: {detail}", checked_at=_now_utc()
         )
     except httpx.HTTPError as exc:
+        detail = _scrub_sensitive_text(exc)
         logger.info(
             "byok_validator %s network error: %s",
             normalised,
-            exc,
+            detail,
             stacklevel=2,
         )
         return ValidationResult(
-            valid=False, detail=str(exc), checked_at=_now_utc()
+            valid=False, detail=detail, checked_at=_now_utc()
         )
     except Exception as exc:  # noqa: BLE001 - last-line safety net
+        detail = _scrub_sensitive_text(exc)
         logger.warning(
             "byok_validator %s unexpected error: %s",
             normalised,
-            exc,
+            detail,
             stacklevel=2,
         )
         return ValidationResult(
-            valid=False, detail=str(exc), checked_at=_now_utc()
+            valid=False, detail=detail, checked_at=_now_utc()
         )
 
     return ValidationResult(valid=valid, detail=detail, checked_at=_now_utc())

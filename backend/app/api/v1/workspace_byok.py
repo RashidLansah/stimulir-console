@@ -32,7 +32,11 @@ from app.api import deps
 from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
 from app.models.engineering_compute import ByokCredential
-from app.services.byok_validator import ValidationResult, validate_byok_key
+from app.services.byok_validator import (
+    ValidationResult,
+    scrub_provider_error_detail,
+    validate_byok_key,
+)
 from app.services.integration_crypto import decrypt_secret, encrypt_secret
 
 logger = logging.getLogger(__name__)
@@ -178,14 +182,15 @@ async def _safe_validate(
             provider=provider, plaintext_secret=plaintext_secret
         )
     except Exception as exc:  # noqa: BLE001 - last-line safety net
+        detail = scrub_provider_error_detail(exc)
         logger.warning(
             "byok validator raised unexpectedly provider=%s err=%s",
             provider,
-            exc,
+            detail,
             stacklevel=2,
         )
         return ValidationResult(
-            valid=False, detail=str(exc), checked_at=_now_utc()
+            valid=False, detail=detail, checked_at=_now_utc()
         )
 
 
@@ -357,9 +362,12 @@ async def verify_byok_credential(
         await _apply_validation_result(db, row, validation)
         return _to_out(row)
 
-    validation = await _safe_validate(
-        provider=row.provider, plaintext_secret=plaintext
-    )
+    try:
+        validation = await _safe_validate(
+            provider=row.provider, plaintext_secret=plaintext
+        )
+    finally:
+        del plaintext
     await _apply_validation_result(db, row, validation)
 
     logger.info(

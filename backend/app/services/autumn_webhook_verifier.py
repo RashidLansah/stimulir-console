@@ -36,6 +36,7 @@ _INSECURE_ENV = "STIMULIR_AUTUMN_WEBHOOK_INSECURE"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 _REQUIRED_HEADERS = ("svix-id", "svix-timestamp", "svix-signature")
+_PRODUCTION_ENVIRONMENTS = frozenset({"prod", "production"})
 
 
 class WebhookVerificationError(Exception):
@@ -51,6 +52,28 @@ class WebhookVerificationError(Exception):
 def _is_insecure_override() -> bool:
     raw = os.environ.get(_INSECURE_ENV, "")
     return raw.strip().lower() in _TRUTHY
+
+
+def _is_production_environment() -> bool:
+    raw = str(getattr(settings, "ENVIRONMENT", "") or "")
+    return raw.strip().lower() in _PRODUCTION_ENVIRONMENTS
+
+
+def _secret_value(value: object) -> str:
+    if value is None:
+        return ""
+    get_secret_value = getattr(value, "get_secret_value", None)
+    if callable(get_secret_value):
+        return str(get_secret_value() or "").strip()
+    return str(value or "").strip()
+
+
+def assert_secure_webhook_configuration() -> None:
+    """Fail startup if the dev-only webhook bypass is enabled in prod."""
+    if _is_production_environment() and _is_insecure_override():
+        raise RuntimeError(
+            f"{_INSECURE_ENV} cannot be enabled when ENVIRONMENT=production"
+        )
 
 
 def _normalize_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -89,8 +112,14 @@ async def verify_and_parse(
     normalized = _normalize_headers(headers or {})
     missing = [name for name in _REQUIRED_HEADERS if not normalized.get(name)]
 
+    try:
+        assert_secure_webhook_configuration()
+    except RuntimeError as exc:
+        logger.critical("autumn_webhook: %s", exc)
+        raise WebhookVerificationError("insecure webhook override forbidden") from exc
+
     insecure = _is_insecure_override()
-    secret = (settings.AUTUMN_WEBHOOK_SECRET or "").strip()
+    secret = _secret_value(settings.AUTUMN_WEBHOOK_SECRET)
 
     if not secret:
         if not insecure:
