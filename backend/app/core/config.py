@@ -712,6 +712,14 @@ class Settings(BaseSettings):
     CODE_RUNTIME_DEFAULT_AGENT_MODE: str = "build"
     CODE_RUNTIME_TIMEOUT_SECONDS: int = 90
     CODE_RUNTIME_STREAM_TIMEOUT_SECONDS: int = 900
+    # Per-line idle-gap timeout for the code-runtime SSE stream.
+    # Borrows tradewatch's pattern: if the TCP socket stays open but the
+    # runtime stops emitting events for this many seconds, surface a
+    # "stream idle" error instead of waiting for the outer total timeout.
+    # Catches the "Pi completed the Agent OS turn without visible
+    # output" failure mode in ~60s instead of ~15min. Set to 0 to
+    # disable (legacy behaviour where only the outer total applies).
+    CODE_RUNTIME_STREAM_IDLE_SECONDS: int = 60
 
     # Per-event idle guard for chat streaming. Set > 0 to enable, 0 to disable.
     SANDBOX_CHAT_STREAM_IDLE_TIMEOUT_SECONDS: int = 0

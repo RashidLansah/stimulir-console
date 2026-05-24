@@ -35,10 +35,16 @@ import { hydrateMessageTranscript } from '../agent-chat/transcript-parts';
 export type ReasoningEffort = 'minimal' | 'low' | 'high' | 'xhigh';
 import { GRID_ARTIFACT_MIME } from '../types/grid-artifacts';
 import { emitLocalChatHistoryChanged } from '../agent-chat/history';
+import {
+  getChatMessagesKey,
+  getChatSessionsKey,
+  purgeLegacyChatStorage,
+} from '../agent-chat/chat-storage';
+import { getRuntimeBusinessProfileId } from '../api/client';
 
 // Durable draft index lives in localStorage; larger per-session UI caches are transient.
-const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
-const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
+// Chat session/message keys are partitioned per (user, impersonation-target) by
+// chat-storage.ts to avoid cross-tenant accumulation.
 const EXT_APP_CARDS_KEY = 'stimulir_ext_app_cards';
 const PENDING_ACTIONS_KEY = 'stimulir_pending_actions';
 const FINANCE_ARTIFACT_TYPE = 'application/vnd.stimulir.finance+json' as const;
@@ -797,12 +803,14 @@ function describeAnalysisToolError(name: string, error?: string): string {
 
 // Helper to get sessions from local storage
 function getStoredSessions(): StoredSession[] {
-  const raw = parseStoredArray<unknown>(localStorage.getItem(CHAT_SESSIONS_KEY));
+  purgeLegacyChatStorage();
+  const key = getChatSessionsKey();
+  const raw = parseStoredArray<unknown>(localStorage.getItem(key));
   const compacted = compactStoredSessions(raw);
   try {
     const nextSerialized = JSON.stringify(compacted);
-    if (localStorage.getItem(CHAT_SESSIONS_KEY) !== nextSerialized) {
-      localStorage.setItem(CHAT_SESSIONS_KEY, nextSerialized);
+    if (localStorage.getItem(key) !== nextSerialized) {
+      localStorage.setItem(key, nextSerialized);
     }
   } catch {
     // noop
@@ -813,10 +821,11 @@ function getStoredSessions(): StoredSession[] {
 // Helper to save sessions to local storage
 function saveStoredSessions(sessions: StoredSession[]): boolean {
   let compacted = compactStoredSessions(sessions as unknown[]);
+  const key = getChatSessionsKey();
   try {
     while (compacted.length > 0) {
       try {
-        localStorage.setItem(CHAT_SESSIONS_KEY, JSON.stringify(compacted));
+        localStorage.setItem(key, JSON.stringify(compacted));
         emitLocalChatHistoryChanged();
         return true;
       } catch (error) {
@@ -824,7 +833,7 @@ function saveStoredSessions(sessions: StoredSession[]): boolean {
         compacted = compacted.slice(0, Math.max(10, Math.floor(compacted.length / 2)));
       }
     }
-    localStorage.removeItem(CHAT_SESSIONS_KEY);
+    localStorage.removeItem(key);
     emitLocalChatHistoryChanged();
     return true;
   } catch (error) {
@@ -835,14 +844,14 @@ function saveStoredSessions(sessions: StoredSession[]): boolean {
 
 // Helper to get messages for a session
 function getStoredMessages(sessionId: string): ChatMessage[] {
-  const messages = parseStoredArray<ChatMessage>(readTransientStorageItem(`${CHAT_MESSAGES_KEY}_${sessionId}`));
+  const messages = parseStoredArray<ChatMessage>(readTransientStorageItem(getChatMessagesKey(sessionId)));
   return messages.map((message) => hydrateMessageTranscript(message));
 }
 
 // Helper to save messages for a session
 function saveStoredMessages(sessionId: string, messages: ChatMessage[]): boolean {
   try {
-    return writeTransientStorageItem(`${CHAT_MESSAGES_KEY}_${sessionId}`, JSON.stringify(messages));
+    return writeTransientStorageItem(getChatMessagesKey(sessionId), JSON.stringify(messages));
   } catch (error) {
     console.error('[useAgentChat] Failed to persist messages', { sessionId, error });
     return false;
@@ -851,7 +860,19 @@ function saveStoredMessages(sessionId: string, messages: ChatMessage[]): boolean
 
 // Helper to delete messages for a session
 function deleteStoredMessages(sessionId: string) {
-  removeTransientStorageItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
+  removeTransientStorageItem(getChatMessagesKey(sessionId));
+}
+
+// Tenant-stamp resolution. Prefer the businessProfileId provided in the
+// session context; fall back to the runtime active profile (same source the
+// apiClient interceptor uses for X-Business-Profile-Id). Returns undefined if
+// neither is available — the caller decides whether to drop the persist or
+// stamp with an obvious sentinel.
+function resolveSessionBusinessProfileId(provided: unknown): string | undefined {
+  const cleaned = String(provided || '').trim();
+  if (cleaned) return cleaned;
+  const fallback = String(getRuntimeBusinessProfileId() || '').trim();
+  return fallback || undefined;
 }
 
 // Helper to get ext-app cards for a session
@@ -2872,31 +2893,44 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         updatedAt: now,
       };
 
-      // Save to local storage
-      const sessions = getStoredSessions();
-      sessions.unshift({
-        id: sessionId,
-        mode,
-        title: 'New conversation',
-        createdAt: now,
-        updatedAt: now,
-        messageCount: 0,
-        metadata: {
-          domain: resolvedContext?.metadata?.domain,
-          threadType: resolvedContext?.metadata?.threadType,
-          operationType: resolvedContext?.metadata?.operationType,
-          modeContext: resolvedContext?.metadata?.modeContext,
-          monthKey: resolvedContext?.metadata?.monthKey,
-          taskCount: resolvedContext?.metadata?.taskCount,
-          topicId: resolvedContext?.topicId,
-          businessProfileId: resolvedContext?.metadata?.businessProfileId,
-          businessProfileName: resolvedContext?.metadata?.businessProfileName,
-          businessIndustry: resolvedContext?.metadata?.businessIndustry,
-          toolsIntended: Array.isArray(resolvedContext?.metadata?.toolsIntended) ? resolvedContext?.metadata?.toolsIntended : undefined,
-          platformModelMode: resolvedContext?.metadata?.platformModelMode as PlatformModelMode | undefined,
-        },
-      });
-      saveStoredSessions(sessions);
+      // Save to local storage. Every session MUST be tenant-tagged — sessions
+      // without a businessProfileId would leak across workspaces if the inbox
+      // filter ever loosened, so refuse to persist (the in-memory session is
+      // still returned to the caller so the current view keeps working).
+      const stampedBusinessProfileId = resolveSessionBusinessProfileId(
+        resolvedContext?.metadata?.businessProfileId,
+      );
+      if (!stampedBusinessProfileId) {
+        console.warn(
+          '[useAgentChat] Skipping local persist of session without businessProfileId',
+          { sessionId, mode },
+        );
+      } else {
+        const sessions = getStoredSessions();
+        sessions.unshift({
+          id: sessionId,
+          mode,
+          title: 'New conversation',
+          createdAt: now,
+          updatedAt: now,
+          messageCount: 0,
+          metadata: {
+            domain: resolvedContext?.metadata?.domain,
+            threadType: resolvedContext?.metadata?.threadType,
+            operationType: resolvedContext?.metadata?.operationType,
+            modeContext: resolvedContext?.metadata?.modeContext,
+            monthKey: resolvedContext?.metadata?.monthKey,
+            taskCount: resolvedContext?.metadata?.taskCount,
+            topicId: resolvedContext?.topicId,
+            businessProfileId: stampedBusinessProfileId,
+            businessProfileName: resolvedContext?.metadata?.businessProfileName,
+            businessIndustry: resolvedContext?.metadata?.businessIndustry,
+            toolsIntended: Array.isArray(resolvedContext?.metadata?.toolsIntended) ? resolvedContext?.metadata?.toolsIntended : undefined,
+            platformModelMode: resolvedContext?.metadata?.platformModelMode as PlatformModelMode | undefined,
+          },
+        });
+        saveStoredSessions(sessions);
+      }
 
       sessionRef.current = localSession;
       setSession(localSession);
@@ -5344,7 +5378,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               }
 
               const eventToolCall: ToolCall | undefined =
-                toolCallId && (eventType === 'tool_call_start' || eventType === 'tool_call_result' || eventType === 'tool_call_error')
+                toolCallId && (eventType === 'tool_call_start' || eventType === 'tool_call_result' || eventType === 'tool_call_error' || eventType === 'tool_call_killed')
                   ? {
                       id: toolCallId,
                       name: toolCallName,
@@ -5356,7 +5390,16 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                           ? 'completed'
                           : 'error',
                       output: eventType === 'tool_call_result' ? (event.result ?? event.output ?? null) : undefined,
-                      error: eventType === 'tool_call_error' ? String(event.error || 'Tool call failed') : undefined,
+                      // tool_call_killed is the watchdog's synthetic "tool stalled"
+                      // event. Treat it like an error for the chip UI; the `reason`
+                      // string explains the budget overrun so the user sees
+                      // "Tool X stalled" instead of a silent failure.
+                      error:
+                        eventType === 'tool_call_error'
+                          ? String(event.error || 'Tool call failed')
+                          : eventType === 'tool_call_killed'
+                          ? String(event.reason || `Tool call killed after ${event.elapsed_ms ?? '?'}ms`)
+                          : undefined,
                     }
                   : undefined;
 

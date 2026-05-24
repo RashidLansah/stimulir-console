@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, AsyncIterator, Dict, Optional, Set
 
@@ -195,7 +196,31 @@ class CodingRuntimeClient:
         session_id: str,
         *,
         offset: int = 0,
+        idle_timeout_seconds: Optional[float] = None,
     ) -> AsyncIterator[UniversalEvent]:
+        """Stream SSE events from the coding runtime with a two-layer timeout.
+
+        The outer ``httpx.Timeout`` caps the TOTAL wall-clock of the request
+        (set to ``self._stream_timeout_seconds``, ~15 min default). The inner
+        ``asyncio.wait_for`` around each ``__anext__`` enforces the maximum
+        IDLE GAP between consecutive bytes — the failure mode where the
+        TCP socket stays open but the runtime stops emitting (Pi stalled
+        inside the V8 isolate, HybrIE-Pi loop hung, etc.).
+
+        This pattern is borrowed from tradewatch's HybrIE streaming client,
+        where it caught the exact ``"no chunk for Ns — stream idle"`` class
+        of silent stalls that ``httpx.Timeout`` alone misses. ``wait_for``
+        at the top level can't always cancel through ``aiter_lines``'s
+        internal buffering, so we enforce idleness ourselves on every
+        line read.
+
+        Args:
+            session_id: Runtime session identifier.
+            offset: Resume from event sequence >= offset.
+            idle_timeout_seconds: Max wall-clock gap between consecutive
+                lines. Defaults to ``CODE_RUNTIME_STREAM_IDLE_SECONDS``
+                or 60s. Set to None / <=0 to disable (legacy behaviour).
+        """
         if not self.is_configured():
             raise CodingRuntimeClientError("Coding runtime base URL is not configured")
         url = f"{self._base_url}/v1/sessions/{session_id}/events/sse"
@@ -205,6 +230,7 @@ class CodingRuntimeClient:
             write=self._timeout_seconds,
             pool=self._timeout_seconds,
         )
+        idle_seconds = self._resolve_idle_timeout(idle_timeout_seconds)
         async with httpx.AsyncClient(timeout=stream_timeout) as client:
             async with client.stream(
                 "GET",
@@ -219,7 +245,51 @@ class CodingRuntimeClient:
                         status_code=response.status_code,
                         payload=body.decode("utf-8", errors="replace"),
                     )
-                async for line in response.aiter_lines():
+                if idle_seconds is None or idle_seconds <= 0:
+                    async for line in response.aiter_lines():
+                        parsed = self._parse_sse_payload(line)
+                        if parsed is not None:
+                            yield parsed
+                    return
+
+                line_iter = response.aiter_lines().__aiter__()
+                while True:
+                    try:
+                        line = await asyncio.wait_for(
+                            line_iter.__anext__(),
+                            timeout=idle_seconds,
+                        )
+                    except StopAsyncIteration:
+                        return
+                    except asyncio.TimeoutError as exc:
+                        raise CodingRuntimeClientError(
+                            (
+                                f"Coding runtime stream idle: no event received "
+                                f"for {idle_seconds:.0f}s "
+                                f"(session={session_id}). The runtime kept the "
+                                "TCP socket open but stopped emitting — Pi or "
+                                "the upstream LLM most likely stalled. "
+                                "Treat as 'no visible output' and surface to the user."
+                            ),
+                            status_code=None,
+                            payload={"sessionId": session_id, "idleSeconds": idle_seconds},
+                        ) from exc
                     parsed = self._parse_sse_payload(line)
                     if parsed is not None:
                         yield parsed
+
+    def _resolve_idle_timeout(self, override: Optional[float]) -> Optional[float]:
+        """Pick the effective stream-idle timeout.
+
+        Priority: caller override > ``CODE_RUNTIME_STREAM_IDLE_SECONDS`` >
+        60s default. None / <=0 disables the idle guard.
+        """
+        if override is not None:
+            return float(override)
+        raw = getattr(settings, "CODE_RUNTIME_STREAM_IDLE_SECONDS", None)
+        if raw is None or raw == "":
+            return 60.0
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return 60.0

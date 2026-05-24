@@ -100,6 +100,7 @@
     "artifact_type": "application/vnd.stimulir.ext-app+json",
     "raw_html": false
   },
+  "primary_capability": "stimulir_console.create_api_key",
   "capabilities": [
     "stimulir_console.create_api_key",
     "stimulir_console.revoke_api_key",

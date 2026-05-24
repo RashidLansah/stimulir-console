@@ -152,7 +152,73 @@ def test_tool_intents_override_asks_for_args_in_prose_when_missing():
         workspace_mode=True,
         active_skill_meta=_tool_intents_meta(),
     )
-    assert "ASK FOR THEM IN PROSE" in out
+    # Wording was tightened: instead of shouting "ASK FOR THEM IN PROSE",
+    # the override now asks for "exactly one concise plain-text question"
+    # when args are missing — better fit for small open-weight models that
+    # over-trigger on all-caps directives. Pin the behavioural contract:
+    # the directive that a missing-args turn becomes a single prose
+    # question (not a half-formed tool_intents JSON).
+    assert "ask exactly one concise plain-text question" in out
+    assert "Do not emit half-formed intents" in out
+
+
+def test_tool_intents_override_first_char_anchor_is_present():
+    """Borrows tradewatch's first-char anchor — small open-weight models
+    routinely preamble structured output with `Sure, here's the JSON…`
+    unless explicitly forbidden. Pin the constraint so a future tweak
+    can't drop it."""
+    out = build_workspace_runtime_skill_override(
+        workspace_mode=True,
+        active_skill_meta=_tool_intents_meta(),
+    )
+    assert "MUST start with `{`" in out
+    assert "first byte of your output is `{`" in out
+    assert "No prose, no code fences" in out
+
+
+def test_tool_intents_override_includes_primary_capability_when_declared():
+    """When the skill schema declares `primary_capability`, surface it in
+    the example block and the selection guidance so the model has a
+    concrete key to fall back on."""
+    meta = {
+        "skill_id": "hybrie_compute_admin",
+        "output_format": "tool_intents",
+        "primary_capability": "stimulir_console.create_api_key",
+    }
+    out = build_workspace_runtime_skill_override(
+        workspace_mode=True,
+        active_skill_meta=meta,
+    )
+    assert "stimulir_console.create_api_key" in out
+    # The example block uses the primary key as the tool_name.
+    assert '"tool_name": "stimulir_console.create_api_key"' in out
+
+
+def test_tool_intents_override_falls_back_to_capabilities_list_first_entry():
+    """If `primary_capability` isn't declared but `capabilities` is a list,
+    use the first entry."""
+    meta = {
+        "skill_id": "some_skill",
+        "output_format": "tool_intents",
+        "capabilities": ["first_capability", "second_capability"],
+    }
+    out = build_workspace_runtime_skill_override(
+        workspace_mode=True,
+        active_skill_meta=meta,
+    )
+    assert "first_capability" in out
+
+
+def test_tool_intents_override_forbids_calling_stimulir_capability_directly():
+    """The host-side `stimulir.capability` tool exists in the Pi toolkit,
+    but the model should emit tool_intents JSON and let the host dispatch.
+    Calling `stimulir.capability` directly from Pi bypasses skill routing
+    + audit + scope checks."""
+    out = build_workspace_runtime_skill_override(
+        workspace_mode=True,
+        active_skill_meta=_tool_intents_meta(),
+    )
+    assert "DO NOT call `stimulir.capability`" in out
 
 
 # ── Per-handler regression: each handler imports + calls the helper ──────────

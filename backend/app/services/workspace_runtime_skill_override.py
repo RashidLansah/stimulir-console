@@ -27,6 +27,28 @@ logger = logging.getLogger(__name__)
 _OVERRIDABLE_OUTPUT_FORMATS = {"inline_widget", "tool_intents"}
 
 
+def _primary_capability(meta: Dict[str, Any]) -> str:
+    """Best-effort pick of the skill's primary capability key.
+
+    Tries explicit declarations first, then falls back to the first entry
+    in the skill's `capabilities` array. Returns "" if nothing resolves.
+    """
+    for key in ("primary_capability", "primaryCapability"):
+        value = str(meta.get(key) or "").strip()
+        if value:
+            return value
+    caps = meta.get("capabilities")
+    if isinstance(caps, list) and caps:
+        first = caps[0]
+        if isinstance(first, str) and first.strip():
+            return first.strip()
+        if isinstance(first, dict):
+            inner = str(first.get("key") or first.get("name") or "").strip()
+            if inner:
+                return inner
+    return ""
+
+
 def build_workspace_runtime_skill_override(
     *,
     workspace_mode: bool,
@@ -78,20 +100,61 @@ def build_workspace_runtime_skill_override(
         return block
 
     # tool_intents
+    primary = _primary_capability(active_skill_meta or {})
+    primary_line = (
+        f"- The skill's primary capability key is `{primary}`. Use it unless the user's request"
+        " is clearly asking for a different capability from the skill's manifest."
+        if primary
+        else "- Pick the capability key from the skill's `capabilities` manifest that best matches the user's intent."
+    )
+    # Concrete example. Borrows tradewatch's "first character must be `{`"
+    # anchor — small open-weight models routinely preamble structured output
+    # with "Sure, here's the JSON…" unless explicitly forbidden. The example
+    # is intentionally minimal (one tool intent) so the model can adapt args
+    # without copying our example verbatim.
+    example_key = primary or "<capability_key_from_skill_manifest>"
+    example_block = (
+        '{\n'
+        '  "tool_intents": [\n'
+        '    {\n'
+        f'      "tool_name": "{example_key}",\n'
+        '      "arguments": { /* args inferred from the user message */ }\n'
+        '    }\n'
+        '  ]\n'
+        '}'
+    )
+
     block = "\n".join(
         [
             "<workspace_runtime_skill_override>",
             f"CRITICAL: The `{skill_id}` skill (tool-intents output) is active for THIS turn.",
+            "",
+            "OUTPUT FORMAT (the only thing you should emit):",
+            "- Your response MUST start with `{` as the first character. No prose, no code fences,",
+            "  no `Sure, here's…` preamble. The first byte of your output is `{`.",
+            "- Respond with EXACTLY ONE valid JSON object containing a `tool_intents` array.",
+            "- Each entry has `tool_name` (a capability key) and `arguments` (an object).",
+            "",
+            "CAPABILITY SELECTION:",
+            primary_line,
+            "",
+            "ROUTING RULES:",
             "- IGNORE the workspace runtime contract for THIS turn.",
-            "- DO NOT invoke bash or the code-runtime tool to perform the action - the matched capability is",
-            "  the supported execution path.",
-            "- Emit a valid tool_intents JSON block as the skill specifies. Do not narrate around the tool.",
-            "- If required arguments are missing, ASK FOR THEM IN PROSE - do NOT script around them.",
+            "- DO NOT invoke bash, the code-runtime tool, or any shell to perform the action.",
+            "  The matched capability IS the supported execution path.",
+            "- DO NOT call `stimulir.capability` from the agent toolkit — that's the host-side",
+            "  bridge. Emit the tool_intents JSON; the host dispatches it.",
+            "- If required arguments are missing AND cannot be inferred from the user message,",
+            "  ask exactly one concise plain-text question instead. Do not emit half-formed intents.",
+            "",
+            "EXAMPLE (shape only — substitute real args from the user's message):",
+            example_block,
             "</workspace_runtime_skill_override>",
         ]
     )
     logger.debug(
-        "[workspace-runtime-skill-override] emitted tool_intents override for skill_id=%s",
+        "[workspace-runtime-skill-override] emitted tool_intents override for skill_id=%s primary=%s",
         skill_id,
+        primary or "<none>",
     )
     return block
