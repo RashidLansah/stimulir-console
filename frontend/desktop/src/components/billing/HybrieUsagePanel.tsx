@@ -52,8 +52,13 @@ const INFERENCE_MODE_LABEL: Record<HybrieInferenceMode, string> = {
   hybrie_cloud: 'Hybrie cloud',
 };
 
+// Mode labels surface inside KPI tiles (Active mode) AND the "By mode"
+// breakdown table. The previous "Managed Inference (MI)" string is fine
+// in the table cell but overran the 4-up KPI tile at tablet widths.
+// Drop the parenthetical abbreviation — "Managed Inference" alone is
+// the recognised product name everywhere else in the codebase.
 const USAGE_MODE_LABEL: Record<HybrieUsageMode, string> = {
-  mi: 'Managed Inference (MI)',
+  mi: 'Managed Inference',
   byok: 'BYOK',
   byoc: 'BYOC',
 };
@@ -101,13 +106,29 @@ function KpiTile({
   value: string;
   hint?: string;
 }) {
+  // KPI tiles share a 4-up grid; long values like "Managed Inference"
+  // would otherwise overrun the tile on tablet widths. Two safeguards:
+  //   1. Adaptive font-size — pick a smaller class when the value is
+  //      visibly word-shaped (has spaces) so multi-word labels still
+  //      get a confident visual weight without bleeding the box.
+  //   2. ``break-words`` lets long single-word values wrap onto two
+  //      lines instead of stretching the tile width.
+  const isLongValue = value.length > 12 || value.includes(' ');
+  const valueClass = isLongValue ? 'text-lg' : 'text-2xl';
   return (
     <div className="rounded-xl border border-border bg-card p-4">
       <div className="flex items-center gap-2 text-[11px] uppercase tracking-wide text-muted-foreground">
         <Icon className="h-3.5 w-3.5" />
         <span>{label}</span>
       </div>
-      <div className="mt-2 text-2xl font-semibold leading-tight text-foreground">{value}</div>
+      <div
+        className={cn(
+          'mt-2 font-semibold leading-tight text-foreground break-words',
+          valueClass,
+        )}
+      >
+        {value}
+      </div>
       {hint ? <div className="mt-1 text-[11px] text-muted-foreground">{hint}</div> : null}
     </div>
   );
