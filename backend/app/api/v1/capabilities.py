@@ -14,6 +14,7 @@ from app.api.business_scope import resolve_authorized_business_scope
 from app.core.database import get_db
 from app.models.integration import ConnectionStatus, IntegrationConnection
 from app.services.capabilities_gateway import (
+    _enrich_ext_app_card,
     confirm_capability,
     execute_capability,
     handle_ui_event,
@@ -24,6 +25,34 @@ from app.services.capabilities_gateway import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _safe_enrich(
+    card: Dict[str, Any],
+    *,
+    invocation: Any,
+    ui_state: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Best-effort wrapper around ``_enrich_ext_app_card`` for the read path.
+
+    Returns the enriched card dict on success, ``None`` if enrichment raises
+    (in which case the caller should fall back to the raw card so we never
+    drop the user's chat history just because enrichment found a shape it
+    didn't expect).
+    """
+    try:
+        return _enrich_ext_app_card(
+            card,
+            invocation=invocation,
+            ui_state=ui_state,
+        )
+    except Exception:
+        logger.debug(
+            "Card enrichment failed during session-cards rehydration for invocation %s",
+            getattr(invocation, "id", "?"),
+            exc_info=True,
+        )
+        return None
 
 _TERMINAL_INVOCATION_RESULT_STATUSES = {"completed", "failed", "dismissed", "superseded", "abandoned"}
 
@@ -738,20 +767,44 @@ async def get_session_cards(
         if not cards_raw:
             continue
 
+        # Pull the ui_state snapshot once per invocation. handle_ui_event
+        # writes successful form submissions (e.g. ApiKeyCreateForm's mint
+        # marker) into ui_state.ext_apps[card_id].values, but the cards
+        # stored under invocation.result are only re-enriched at the moment
+        # of the event — a later schema rev to _enrich_ext_app_card (or a
+        # transactional failure between the cards-write and the ui_state
+        # write) could leave invocation.result lagging behind ui_state.
+        # Re-running enrichment on the read path makes rehydration
+        # idempotent: whatever's in ui_state always wins.
+        ui_state_snapshot = inv.ui_state if isinstance(inv.ui_state, dict) else {}
+
         # Safely parse each card, skipping malformed entries
         parsed_cards: list[ExtAppCard] = []
         for c in cards_raw:
             if not isinstance(c, dict):
                 continue
-            try:
-                parsed_cards.append(ExtAppCard(**c))
-            except Exception:
-                logger.debug(
-                    "Skipping malformed card in invocation %s: %s",
-                    inv.id,
-                    c,
-                )
-                continue
+            # Try the enriched version first so persisted ui_state
+            # (form draftValues, mint markers, etc.) is merged back in
+            # on rehydration. If enrichment somehow yields an invalid
+            # shape, fall back to the raw card rather than dropping the
+            # whole card — the user would rather see the empty form than
+            # have it disappear from chat history entirely.
+            for candidate in (
+                _safe_enrich(c, invocation=inv, ui_state=ui_state_snapshot),
+                c,
+            ):
+                if candidate is None:
+                    continue
+                try:
+                    parsed_cards.append(ExtAppCard(**candidate))
+                    break
+                except Exception:
+                    logger.debug(
+                        "Skipping malformed card in invocation %s: %s",
+                        inv.id,
+                        candidate,
+                    )
+                    continue
 
         if not parsed_cards:
             continue

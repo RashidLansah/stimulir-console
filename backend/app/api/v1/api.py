@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 from app.api.v1 import (
     admin,
+    admin_managed_inference,
     agent_ping,
     skills,
     bank_statements,
@@ -27,6 +28,7 @@ from app.api.v1 import (
     growth,
     growth_bulk_upload,
     google_workspace,
+    inference_proxy,
     integrations,
     licenses,
     ops,
@@ -39,9 +41,12 @@ from app.api.v1 import (
     sessions,
     tasks,
     tutor,
+    usage_events,
     users,
     webhooks,
     worker,
+    workspace_api_keys,
+    workspace_byok,
     internal_media,
     ledger,
     tool_accounting,
@@ -103,6 +108,15 @@ api_router.include_router(tutor.router, prefix="/tutor", tags=["tutor"])
 api_router.include_router(voice_sessions.router, tags=["voice-sessions"])
 api_router.include_router(devices.router, prefix="/devices", tags=["devices"])
 api_router.include_router(licenses.router, tags=["licenses"])
+# Engineering compute platform — P0 (api keys + BYOK creds + usage telemetry).
+api_router.include_router(workspace_api_keys.router)
+api_router.include_router(workspace_byok.router)
+api_router.include_router(usage_events.router)
+# OpenAI-compatible inference proxy (P0.7) — the OpenRouter-equivalent endpoint.
+api_router.include_router(inference_proxy.router)
+# Operator-side Managed Inference (MI) provider config (engcmpt004) --
+# superadmin-gated rotation of the upstream Nebius/HybrIE bearer.
+api_router.include_router(admin_managed_inference.router)
 api_router.include_router(
     choreo_orchestrate_api.router,
     prefix="/choreo-orchestrate",

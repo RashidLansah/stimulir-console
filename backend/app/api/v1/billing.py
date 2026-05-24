@@ -4,24 +4,38 @@ import math
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
+from datetime import datetime, timezone
+
 from app.api import deps
 from app.core.database import get_db
+from app.models.engineering_compute import UsageEvent
+from app.models.license import License
 from app.models.task import BusinessProfile
 from app.models.user import ProfileMember, UserRole
 from app.models.user import User
+from app.services import hybrie_meter
 from app.services.autumn import AutumnError, autumn_service
 from app.services.autumn_customer_provisioning import (
     DEFAULT_FREE_PRODUCT_ID,
+    _extract_active_product_ids,
     ensure_customer_default_plan,
 )
+from app.services.autumn_webhook_verifier import (
+    WebhookVerificationError,
+    verify_and_parse,
+)
+from app.services.license_provisioning import reconcile_license_from_products
 from app.services.posthog_client import get_posthog_client, identify_context, new_context
 
+import logging
+
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -128,6 +142,185 @@ class BillingAdminPortalRequest(BaseModel):
 class BillingAdminPortalResponse(BaseModel):
     customer_id: str
     url: str
+
+
+# ── Hybrie snapshot ────────────────────────────────────────────────────────
+
+class HybrieSnapshotMtdByMode(BaseModel):
+    mode: str
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_pence: int = 0
+
+
+class HybrieSnapshotMtdByProvider(BaseModel):
+    provider: str
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_pence: int = 0
+
+
+class HybrieSnapshotDailyPoint(BaseModel):
+    """One day of MTD usage. The frontend renders these as the x-axis of the
+    "Usage over time" chart. Days with no usage are NOT included — the
+    chart-rendering layer fills in zero gaps when it has the full date
+    range (period_start/period_end on the parent payload).
+    """
+    date: str  # ISO-8601 date (YYYY-MM-DD)
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_pence: int = 0
+
+
+class HybrieSnapshotAdapterCoverage(BaseModel):
+    """Distribution of MI requests across the public size buckets
+    (``hybrie-small`` / ``-mid`` / ``-large`` / ``-vision``). Surfaces in
+    the "Adapter coverage" KPI tile so operators see the mix their
+    workspace is actually using — the dominant tier appears as the
+    headline value, the rest as a sub-line.
+
+    Percentages are out of ``total_mi_requests`` (not out of all
+    requests) so BYOK traffic doesn't dilute the MI mix.
+
+    Computed by stripping any vendor-native upstream names back to the
+    customer-visible bucket via the rate-card model dimension on
+    usage_events (already populated by ``_handle_mi`` to keep billing
+    consistent — see ``inference_proxy._MI_SIZE_BUCKET_TO_UPSTREAM_MODEL``).
+    """
+    total_mi_requests: int = 0
+    small_pct: float = 0.0
+    mid_pct: float = 0.0
+    large_pct: float = 0.0
+    vision_pct: float = 0.0
+    dominant_tier: str | None = None  # "small" | "mid" | "large" | "vision" | None
+
+
+class HybrieSnapshotMtd(BaseModel):
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    voice_minutes: float = 0.0
+    cost_pence: int = 0
+    cost_gbp: float = 0.0
+    requests: int = 0
+    by_mode: list[HybrieSnapshotMtdByMode] = Field(default_factory=list)
+    by_provider: list[HybrieSnapshotMtdByProvider] = Field(default_factory=list)
+    daily: list[HybrieSnapshotDailyPoint] = Field(default_factory=list)
+    adapter_coverage: HybrieSnapshotAdapterCoverage = Field(
+        default_factory=HybrieSnapshotAdapterCoverage
+    )
+
+
+class HybrieSnapshotLicense(BaseModel):
+    id: str
+    tier: str
+    inference_mode: str
+    monthly_request_quota: int | None = None
+    byok_overage_pct: float = 0.0
+    free_tier_daily_requests: int = 0
+    mtd_request_count: int = 0
+    quota_used_pct: float | None = None
+
+
+class HybrieSnapshotResponse(BaseModel):
+    customer_id: str
+    period_start: str
+    period_end: str
+    mtd: HybrieSnapshotMtd = Field(default_factory=HybrieSnapshotMtd)
+    license: HybrieSnapshotLicense | None = None
+    autumn_events: list[dict[str, Any]] = Field(default_factory=list)
+    unmetered_event_count: int = 0
+
+
+# Mapping from model string (stored on usage_events) → adapter-coverage
+# bucket. Keys mirror ``inference_proxy._MI_SIZE_BUCKET_TO_UPSTREAM_MODEL``
+# AND the canonical upstream names that arrive via the
+# upstream-native-passthrough branch in ``_derive_provider``.
+#
+# A "tier" here is the public MI customer-visible bucket. Anything we
+# don't recognise falls into the ``mid`` tier (matches the rate-card
+# fallback in ``_DEFAULT_MODEL_FOR_PROVIDER``).
+_MODEL_TO_ADAPTER_TIER: dict[str, str] = {
+    # Customer-visible MI size buckets — written when customers send these
+    # directly via /api/v1/inference.
+    "hybrie-small": "small",
+    "hybrie-mid": "mid",
+    "hybrie-large": "large",
+    "hybrie-vision": "vision",
+    # Upstream-native pass-through names (workspace chat sends these via
+    # Pi → HybrIE → cloud upstream = our MI proxy).
+    "Qwen/Qwen3-4B-Instruct-2507": "small",
+    "MiniMaxAI/MiniMax-M2.5": "mid",
+    "Qwen/Qwen2.5-VL-72B-Instruct": "vision",
+}
+
+
+def _adapter_tier_for_model(model: str | None) -> str:
+    """Best-effort: which adapter tier does ``model`` represent?
+
+    Lookup order:
+      1. Exact match (covers ``hybrie-mid`` AND ``MiniMaxAI/MiniMax-M2.5``).
+      2. Lowercased exact match (covers a casing drift in stored rows).
+      3. Default: ``mid`` (matches the rate-card fallback so the headline
+         tier we surface won't disagree with what we billed).
+    """
+    if not model:
+        return "mid"
+    if model in _MODEL_TO_ADAPTER_TIER:
+        return _MODEL_TO_ADAPTER_TIER[model]
+    lowered = model.lower()
+    for known_model, tier in _MODEL_TO_ADAPTER_TIER.items():
+        if known_model.lower() == lowered:
+            return tier
+    return "mid"
+
+
+def _compute_adapter_coverage(
+    mi_model_rows: list[Any],
+) -> HybrieSnapshotAdapterCoverage:
+    """Aggregate MI request counts by tier and return percentages.
+
+    Args:
+        mi_model_rows: Sequence of row-like objects with ``model`` (str)
+            and ``requests`` (int) attributes — the result of the
+            ``GROUP BY usage_events.model WHERE mode='mi'`` query above.
+
+    Returns:
+        Coverage with per-tier percentages summing to 100 (rounded to one
+        decimal place), ``total_mi_requests``, and a ``dominant_tier``
+        label (the highest-share tier, or ``None`` if there's no MI
+        traffic this period).
+    """
+    tier_counts: dict[str, int] = {"small": 0, "mid": 0, "large": 0, "vision": 0}
+    total = 0
+    for row in mi_model_rows:
+        model = getattr(row, "model", None)
+        requests = int(getattr(row, "requests", 0) or 0)
+        if requests <= 0:
+            continue
+        tier = _adapter_tier_for_model(model)
+        tier_counts[tier] = tier_counts.get(tier, 0) + requests
+        total += requests
+
+    if total == 0:
+        # No MI usage this period — return an empty coverage rather than
+        # a divide-by-zero or a 25/25/25/25 default.
+        return HybrieSnapshotAdapterCoverage()
+
+    def pct(n: int) -> float:
+        return round(n * 100.0 / total, 1)
+
+    return HybrieSnapshotAdapterCoverage(
+        total_mi_requests=total,
+        small_pct=pct(tier_counts["small"]),
+        mid_pct=pct(tier_counts["mid"]),
+        large_pct=pct(tier_counts["large"]),
+        vision_pct=pct(tier_counts["vision"]),
+        dominant_tier=max(tier_counts, key=tier_counts.get) if total else None,
+    )
 
 
 class BillingAdminCreateCustomerRequest(BaseModel):
@@ -765,6 +958,243 @@ async def get_billing_customer(
     return BillingCustomerResponse(customer_id=customer_id, customer=customer)
 
 
+def _current_month_window() -> tuple[datetime, datetime]:
+    now = datetime.now(timezone.utc)
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    # Next month start = end of this month's window (exclusive).
+    if start.month == 12:
+        end = start.replace(year=start.year + 1, month=1)
+    else:
+        end = start.replace(month=start.month + 1)
+    return start, end
+
+
+@router.get("/hybrie/snapshot", response_model=HybrieSnapshotResponse)
+async def get_hybrie_snapshot(
+    business_profile_id: str | None = Query(default=None),
+    current_user: dict = Depends(deps.get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> HybrieSnapshotResponse:
+    """Per-workspace HybrIE inference billing snapshot for the current month.
+
+    Aggregates from ``usage_events`` (the source of truth — these are the
+    same rows the hybrie meter reports to Autumn) and cross-references
+    Autumn's recorded events for reconciliation. Includes the active
+    License (if any) so the UI can render quota progress + tier.
+    """
+    customer_id, customer_data = await _resolve_customer_context(
+        current_user=current_user,
+        db=db,
+        business_profile_id=business_profile_id,
+        require_manage_role=False,
+    )
+    profile_uuid = uuid.UUID(customer_id)
+    period_start, period_end = _current_month_window()
+
+    # ── usage_events aggregates (MTD) ────────────────────────────────
+    base_filter = [
+        UsageEvent.business_profile_id == profile_uuid,
+        UsageEvent.ts >= period_start,
+        UsageEvent.ts < period_end,
+    ]
+
+    totals_row = (
+        await db.execute(
+            select(
+                func.coalesce(func.sum(UsageEvent.input_tokens), 0).label("input_tokens"),
+                func.coalesce(func.sum(UsageEvent.output_tokens), 0).label("output_tokens"),
+                func.coalesce(func.sum(UsageEvent.cached_tokens), 0).label("cached_tokens"),
+                func.coalesce(func.sum(UsageEvent.minutes_voice), 0).label("voice_minutes"),
+                func.coalesce(func.sum(UsageEvent.cost_gbp), 0).label("cost_gbp"),
+                func.count(UsageEvent.id).label("requests"),
+            ).where(*base_filter)
+        )
+    ).one()
+
+    by_mode_rows = (
+        await db.execute(
+            select(
+                UsageEvent.mode,
+                func.count(UsageEvent.id).label("requests"),
+                func.coalesce(func.sum(UsageEvent.input_tokens), 0).label("input_tokens"),
+                func.coalesce(func.sum(UsageEvent.output_tokens), 0).label("output_tokens"),
+                func.coalesce(func.sum(UsageEvent.cost_gbp), 0).label("cost_gbp"),
+            )
+            .where(*base_filter)
+            .group_by(UsageEvent.mode)
+        )
+    ).all()
+
+    by_provider_rows = (
+        await db.execute(
+            select(
+                UsageEvent.provider,
+                func.count(UsageEvent.id).label("requests"),
+                func.coalesce(func.sum(UsageEvent.input_tokens), 0).label("input_tokens"),
+                func.coalesce(func.sum(UsageEvent.output_tokens), 0).label("output_tokens"),
+                func.coalesce(func.sum(UsageEvent.cost_gbp), 0).label("cost_gbp"),
+            )
+            .where(*base_filter)
+            .group_by(UsageEvent.provider)
+            .order_by(func.coalesce(func.sum(UsageEvent.cost_gbp), 0).desc())
+        )
+    ).all()
+
+    unmetered_count = (
+        await db.execute(
+            select(func.count(UsageEvent.id)).where(
+                *base_filter, UsageEvent.metered_at.is_(None)
+            )
+        )
+    ).scalar_one() or 0
+
+    # ── Daily time-series (P1 — "Usage over time" chart) ─────────────
+    #
+    # Group by calendar day on the workspace's tz-naive ``ts`` column.
+    # ``func.date(...)`` works across sqlite + postgres dialects:
+    #   - sqlite returns a ``YYYY-MM-DD`` string
+    #   - postgres returns a ``date`` object
+    # Both serialise cleanly to the ISO string the frontend chart expects.
+    # Days with zero usage are omitted — the chart's rendering layer is
+    # responsible for filling gaps using ``period_start`` / ``period_end``.
+    daily_rows = (
+        await db.execute(
+            select(
+                func.date(UsageEvent.ts).label("day"),
+                func.count(UsageEvent.id).label("requests"),
+                func.coalesce(func.sum(UsageEvent.input_tokens), 0).label("input_tokens"),
+                func.coalesce(func.sum(UsageEvent.output_tokens), 0).label("output_tokens"),
+                func.coalesce(func.sum(UsageEvent.cost_gbp), 0).label("cost_gbp"),
+            )
+            .where(*base_filter)
+            .group_by(func.date(UsageEvent.ts))
+            .order_by(func.date(UsageEvent.ts))
+        )
+    ).all()
+
+    # ── Adapter coverage — MI size-bucket distribution ───────────────
+    #
+    # Only MI rows count toward the coverage mix (BYOK has its own
+    # provider tiering — diluting it would mis-represent how MI is
+    # being used). We GROUP BY ``model`` then bucket the result post-hoc
+    # so the rate-card model strings stay in one place
+    # (``inference_proxy._MI_SIZE_BUCKET_TO_UPSTREAM_MODEL``).
+    mi_model_rows = (
+        await db.execute(
+            select(
+                UsageEvent.model,
+                func.count(UsageEvent.id).label("requests"),
+            )
+            .where(*base_filter, UsageEvent.mode == "mi")
+            .group_by(UsageEvent.model)
+        )
+    ).all()
+    adapter_coverage = _compute_adapter_coverage(mi_model_rows)
+
+    cost_gbp_total = float(totals_row.cost_gbp or 0)
+    mtd = HybrieSnapshotMtd(
+        input_tokens=int(totals_row.input_tokens or 0),
+        output_tokens=int(totals_row.output_tokens or 0),
+        cached_tokens=int(totals_row.cached_tokens or 0),
+        voice_minutes=float(totals_row.voice_minutes or 0),
+        cost_pence=int(round(cost_gbp_total * 100)),
+        cost_gbp=cost_gbp_total,
+        requests=int(totals_row.requests or 0),
+        by_mode=[
+            HybrieSnapshotMtdByMode(
+                mode=row.mode,
+                requests=int(row.requests or 0),
+                input_tokens=int(row.input_tokens or 0),
+                output_tokens=int(row.output_tokens or 0),
+                cost_pence=int(round(float(row.cost_gbp or 0) * 100)),
+            )
+            for row in by_mode_rows
+        ],
+        by_provider=[
+            HybrieSnapshotMtdByProvider(
+                provider=row.provider,
+                requests=int(row.requests or 0),
+                input_tokens=int(row.input_tokens or 0),
+                output_tokens=int(row.output_tokens or 0),
+                cost_pence=int(round(float(row.cost_gbp or 0) * 100)),
+            )
+            for row in by_provider_rows
+        ],
+        daily=[
+            HybrieSnapshotDailyPoint(
+                # Both sqlite (str) and postgres (date) values stringify
+                # to the ISO ``YYYY-MM-DD`` format the chart expects.
+                date=str(row.day),
+                requests=int(row.requests or 0),
+                input_tokens=int(row.input_tokens or 0),
+                output_tokens=int(row.output_tokens or 0),
+                cost_pence=int(round(float(row.cost_gbp or 0) * 100)),
+            )
+            for row in daily_rows
+        ],
+        adapter_coverage=adapter_coverage,
+    )
+
+    # ── Active License (tier, quota) ─────────────────────────────────
+    license_row: License | None = (
+        await db.execute(
+            select(License)
+            .where(
+                License.business_profile_id == profile_uuid,
+                License.status == "active",
+            )
+            .order_by(License.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    license_payload: HybrieSnapshotLicense | None = None
+    if license_row is not None:
+        quota_used_pct: float | None = None
+        if license_row.monthly_request_quota and license_row.monthly_request_quota > 0:
+            quota_used_pct = round(
+                100.0 * mtd.requests / float(license_row.monthly_request_quota),
+                2,
+            )
+        license_payload = HybrieSnapshotLicense(
+            id=str(license_row.id),
+            tier=str(license_row.tier),
+            inference_mode=str(license_row.inference_mode),
+            monthly_request_quota=license_row.monthly_request_quota,
+            byok_overage_pct=float(license_row.byok_overage_pct or 0),
+            free_tier_daily_requests=int(license_row.free_tier_daily_requests or 0),
+            mtd_request_count=mtd.requests,
+            quota_used_pct=quota_used_pct,
+        )
+
+    # ── Autumn reconciliation (best-effort) ──────────────────────────
+    autumn_events: list[dict[str, Any]] = []
+    try:
+        autumn_response = await autumn_service.list_events(
+            customer_id=customer_id,
+            feature_ids=list(hybrie_meter.ALL_FEATURE_IDS),
+            limit=50,
+            offset=0,
+            name=customer_data.get("name"),
+            email=customer_data.get("email"),
+            bootstrap_missing=False,
+        )
+        autumn_events = autumn_response.get("events", []) or []
+    except AutumnError:
+        # Reconciliation is best-effort — never block the dashboard.
+        autumn_events = []
+
+    return HybrieSnapshotResponse(
+        customer_id=customer_id,
+        period_start=period_start.isoformat(),
+        period_end=period_end.isoformat(),
+        mtd=mtd,
+        license=license_payload,
+        autumn_events=autumn_events,
+        unmetered_event_count=int(unmetered_count),
+    )
+
+
 @router.post("/portal", response_model=BillingPortalResponse)
 async def open_billing_portal(
     payload: BillingPortalRequest,
@@ -1336,3 +1766,124 @@ async def admin_open_customer_billing_portal(
         raise HTTPException(status_code=502, detail="Billing portal URL not returned by provider")
 
     return BillingAdminPortalResponse(customer_id=safe_customer_id, url=url)
+
+
+# ── Autumn webhook (Svix-signed, public) ──────────────────────────────────
+#
+# Registered in the Autumn dashboard under "Webhooks -> Add endpoint" with
+# the URL ``<BACKEND_PUBLIC_ORIGIN>/api/v1/billing/webhooks/autumn``. The
+# secret printed by Autumn goes into ``settings.AUTUMN_WEBHOOK_SECRET``.
+#
+# Auth: Svix signature header (no Bearer token). The endpoint is PUBLIC.
+
+
+@router.post("/webhooks/autumn", status_code=200)
+async def autumn_webhook(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Process Autumn ``customer.products.updated`` notifications.
+
+    Flow:
+      1. Read raw body + headers, verify Svix signature -> JSON payload.
+      2. Branch on ``payload["type"]``:
+         - ``customer.products.updated``: extract the customer object,
+           map its active products to a License state, and reconcile.
+         - Any other event type: ack with ``handled=False``.
+      3. Always return 200 on success. Signature failure returns 401.
+
+    Idempotent: a duplicate event for the same product set finds nothing
+    to update and returns ``action='noop'``.
+    """
+    raw_body = await request.body()
+    try:
+        payload = await verify_and_parse(
+            headers=request.headers,
+            raw_body=raw_body,
+        )
+    except WebhookVerificationError as exc:
+        # Generic 401 — never echo back the raw error message (signature
+        # bytes / secrets must not appear in API responses).
+        logger.warning(
+            "autumn_webhook: rejected unverified request (%s)", str(exc)
+        )
+        raise HTTPException(status_code=401, detail="invalid webhook signature")
+
+    event_type = str(payload.get("type") or "").strip()
+    if event_type != "customer.products.updated":
+        # Ack other events so Autumn doesn't retry forever, but don't act.
+        return {"ok": True, "event": event_type or None, "handled": False}
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return {"ok": True, "event": event_type, "handled": False, "reason": "missing_data"}
+
+    # Defensive: Autumn nests the customer under data.customer; fall back to
+    # data itself when it already looks like a customer payload.
+    customer_obj = data.get("customer")
+    if not isinstance(customer_obj, dict):
+        if "products" in data or "id" in data:
+            customer_obj = data
+        else:
+            return {
+                "ok": True,
+                "event": event_type,
+                "handled": False,
+                "reason": "no_customer_object",
+            }
+
+    raw_customer_id = str(customer_obj.get("id") or "").strip()
+    if not raw_customer_id:
+        return {
+            "ok": True,
+            "event": event_type,
+            "handled": False,
+            "reason": "missing_customer_id",
+        }
+
+    # business_profile_id is the customer id in this app.
+    try:
+        business_profile_id = uuid.UUID(raw_customer_id)
+    except (ValueError, TypeError):
+        # Customer ids that aren't UUIDs aren't our workspaces. Log but ack.
+        logger.info(
+            "autumn_webhook: skipping non-UUID customer_id (event=%s)", event_type
+        )
+        return {
+            "ok": True,
+            "event": event_type,
+            "handled": False,
+            "reason": "non_uuid_customer",
+        }
+
+    active_product_ids = _extract_active_product_ids(customer_obj)
+
+    try:
+        result = await reconcile_license_from_products(
+            db,
+            business_profile_id=business_profile_id,
+            active_product_ids=active_product_ids,
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        # Re-raise so the orchestrator returns 500 and Autumn retries.
+        # Reconciliation must be safe to retry (we use scalar_one_or_none
+        # + idempotent update; duplicate events produce noop).
+        raise
+
+    logger.info(
+        "autumn_webhook: reconciled business_profile_id=%s action=%s tier=%s",
+        business_profile_id,
+        result.action,
+        result.tier,
+    )
+
+    return {
+        "ok": True,
+        "event": event_type,
+        "handled": True,
+        "action": result.action,
+        "license_id": str(result.license_id) if result.license_id else None,
+        "tier": result.tier,
+    }

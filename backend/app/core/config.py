@@ -145,6 +145,12 @@ class Settings(BaseSettings):
     AUTUMN_SECRET_KEY: str = ""
     AUTUMN_BASE_URL: str = "https://api.useautumn.com/v1"
     AUTUMN_TIMEOUT_SECONDS: int = 30
+    # Svix-signed inbound webhook secret. Obtained from the Autumn dashboard
+    # under "Webhooks -> Add endpoint" once the operator registers the
+    # ``/api/v1/billing/webhooks/autumn`` URL. ``None`` means no secret
+    # configured; the verifier rejects requests unless the
+    # ``STIMULIR_AUTUMN_WEBHOOK_INSECURE`` dev override is set.
+    AUTUMN_WEBHOOK_SECRET: str | None = None
 
     # ============================================
     # Tool-Services (internal microservices)
@@ -200,6 +206,13 @@ class Settings(BaseSettings):
     # ============================================
     HYBRIE_API_KEY: str = "hybrie"  # Default key for local HybrIE
     HYBRIE_API_URL: str = "http://localhost:8011"  # Local HybrIE inference API base
+    # MI router gRPC URL — reserved for the future gRPC transport.
+    # The current MI client uses HYBRIE_API_URL/v1/chat/completions
+    # (HTTP), because the engine exposes an OpenAI-compatible REST
+    # surface and grpc would add a proto-compile step without buying
+    # us anything we can test today. See
+    # ``app.services.hybrie_inference_client`` for the transport choice.
+    HYBRIE_INFERENCE_GRPC_URL: str = "localhost:9090"
     INFERENCE_ROUTER_DEFAULT_PROVIDER: str = "hybrie"
     INFERENCE_ROUTER_ALLOWED_PROVIDERS: str = "hybrie"
     INFERENCE_ROUTER_FALLBACK_PROVIDERS: str = ""
@@ -699,6 +712,14 @@ class Settings(BaseSettings):
     CODE_RUNTIME_DEFAULT_AGENT_MODE: str = "build"
     CODE_RUNTIME_TIMEOUT_SECONDS: int = 90
     CODE_RUNTIME_STREAM_TIMEOUT_SECONDS: int = 900
+    # Per-line idle-gap timeout for the code-runtime SSE stream.
+    # Borrows tradewatch's pattern: if the TCP socket stays open but the
+    # runtime stops emitting events for this many seconds, surface a
+    # "stream idle" error instead of waiting for the outer total timeout.
+    # Catches the "Pi completed the Agent OS turn without visible
+    # output" failure mode in ~60s instead of ~15min. Set to 0 to
+    # disable (legacy behaviour where only the outer total applies).
+    CODE_RUNTIME_STREAM_IDLE_SECONDS: int = 60
 
     # Per-event idle guard for chat streaming. Set > 0 to enable, 0 to disable.
     SANDBOX_CHAT_STREAM_IDLE_TIMEOUT_SECONDS: int = 0

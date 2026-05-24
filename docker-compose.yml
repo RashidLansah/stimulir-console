@@ -41,7 +41,12 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - RUNWARE_API_KEY=${RUNWARE_API_KEY:-}
       - NEBIUS_API_KEY=${NEBIUS_API_KEY:-}
-      - HYBRIE_CLOUD_API_KEY=${HYBRIE_CLOUD_API_KEY:-}
+      # Fall back to HYBRIE_API_KEY when HYBRIE_CLOUD_API_KEY isn't set
+      # explicitly. The cloud upstream (api.stimulir.com/api/v1/inference)
+      # authenticates the same `hyb_*` workspace API keys as the local
+      # gateway, so using the same key for both hops is the common case.
+      # Keeps `.env` minimal: one `HYBRIE_API_KEY` line drives both.
+      - HYBRIE_CLOUD_API_KEY=${HYBRIE_CLOUD_API_KEY:-${HYBRIE_API_KEY:-}}
       - NEBIUS_BASE_URL=${NEBIUS_BASE_URL:-}
       - HYBRIE_CLOUD_BASE_URL=${HYBRIE_CLOUD_BASE_URL:-}
       - HYBRIE_CLOUD_ALLOWED_PROVIDERS=${HYBRIE_CLOUD_ALLOWED_PROVIDERS:-hybrie,openai,anthropic,gemini,runware}

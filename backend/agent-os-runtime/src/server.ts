@@ -66,12 +66,33 @@ type RuntimeEvent = {
 };
 
 type RuntimeTurnToolCall = {
-  type: "start" | "result" | "error";
+  type: "start" | "result" | "error" | "killed";
   toolCallId: string;
   toolName: string;
   arguments?: unknown;
   output?: unknown;
   error?: unknown;
+};
+
+/**
+ * Per-tool-call inflight registry — borrowed from rl-env's pattern.
+ *
+ * Tracks tool calls between `tool_call_start` and `tool_call_result/error`
+ * (or our synthetic `tool_call_killed`). A periodic watchdog kicked off in
+ * handlePrompt walks this map; any entry past the budget gets a synthetic
+ * killed event emitted so the chat shows WHY a tool died instead of the
+ * generic "Pi completed without visible output" failure.
+ *
+ * Note: we can't actually SIGTERM the underlying subprocess from outside the
+ * V8 AgentOs sandbox — the sandbox owns its tool process tree. The synthetic
+ * event is purely diagnostic. That's still high-value: the trajectory shows
+ * a clean "killed" terminator, the next turn's context includes the reason,
+ * and the chat surfaces "tool X stalled" instead of a silent stall.
+ */
+type InflightToolCall = {
+  toolCallId: string;
+  toolName: string;
+  startedAtMs: number;
 };
 
 type RuntimeSession = {
@@ -101,9 +122,32 @@ type RuntimeSession = {
   textEmitted: boolean;
   textEmittedAfterToolResult: boolean;
   turnToolCalls: RuntimeTurnToolCall[];
+  inflightToolCalls: Map<string, InflightToolCall>;
   createdAt: string;
   subscribers: Set<ServerResponse>;
 };
+
+/**
+ * Maximum wall-clock per single tool call before the watchdog emits a
+ * synthetic `tool_call_killed` event. Read once at module load. Default
+ * 90s matches rl-env's `maxToolCallMs` for shell tools.
+ *
+ * Configurable via the env var ``AGENT_OS_RUNTIME_TOOL_CALL_TIMEOUT_MS``.
+ * Set to 0 to disable the watchdog (legacy behaviour).
+ */
+const TOOL_CALL_TIMEOUT_MS = (() => {
+  const raw = process.env.AGENT_OS_RUNTIME_TOOL_CALL_TIMEOUT_MS;
+  if (raw === undefined || raw === "") return 90_000;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 90_000;
+})();
+
+/**
+ * Polling interval for the per-tool watchdog. 2s = same as rl-env; fine-
+ * grained enough to surface stalls quickly without burning CPU on idle
+ * sessions.
+ */
+const TOOL_CALL_WATCHDOG_TICK_MS = 2000;
 
 type PiRuntimeConfig = {
   provider: string;
@@ -1071,6 +1115,7 @@ async function createRuntimeSession(sessionId: string, body: JsonObject): Promis
     textEmitted: false,
     textEmittedAfterToolResult: false,
     turnToolCalls: [],
+    inflightToolCalls: new Map(),
     createdAt: nowIso(),
     subscribers: new Set(),
   };
@@ -1096,6 +1141,17 @@ function handleAgentOsEvent(session: RuntimeSession, notification: JsonObject): 
     : {}) as JsonObject;
   const update = (params.update && typeof params.update === "object" ? params.update : {}) as JsonObject;
   const kind = String(update.sessionUpdate || update.type || "");
+  // Diagnostic: every sessionUpdate notification we receive from the Pi
+  // adapter via ACP. If `kind` is empty here, the notification didn't
+  // carry a session update — the V8 sandbox or ACP transport stripped
+  // the payload. Writing to stderr so it lands in `docker-compose logs`
+  // alongside the request log.
+  try {
+    const keysSample = Object.keys(update).slice(0, 8).join(",");
+    console.error(
+      `[agent-os-event] session=${session.externalId} kind=${kind || "<empty>"} updateKeys=[${keysSample}]`,
+    );
+  } catch {}
 
   if (kind === "agent_message_chunk") {
     const content = (update.content && typeof update.content === "object" ? update.content : {}) as JsonObject;
@@ -1137,6 +1193,16 @@ function handleAgentOsEvent(session: RuntimeSession, notification: JsonObject): 
       toolName: name,
       arguments: args,
     });
+    // Track for the per-tool watchdog. Don't track if a kill event has
+    // already fired for this id (the model retried; we want the new
+    // attempt to get its own budget).
+    if (toolCallId) {
+      session.inflightToolCalls.set(toolCallId, {
+        toolCallId,
+        toolName: name,
+        startedAtMs: Date.now(),
+      });
+    }
     emit(session, "tool_call_start", {
       tool_call_id: toolCallId,
       tool_name: name,
@@ -1157,6 +1223,8 @@ function handleAgentOsEvent(session: RuntimeSession, notification: JsonObject): 
         toolName: name,
         output,
       });
+      // Watchdog: clear the inflight entry — the tool returned cleanly.
+      if (toolCallId) session.inflightToolCalls.delete(toolCallId);
       emit(session, "tool_call_result", {
         tool_call_id: toolCallId,
         tool_name: name,
@@ -1170,6 +1238,9 @@ function handleAgentOsEvent(session: RuntimeSession, notification: JsonObject): 
         toolName: name,
         error,
       });
+      // Watchdog: tool errored organically — drop the inflight entry so
+      // the watchdog doesn't double-emit a synthetic kill on top.
+      if (toolCallId) session.inflightToolCalls.delete(toolCallId);
       emit(session, "tool_call_error", {
         tool_call_id: toolCallId,
         tool_name: name,
@@ -1201,15 +1272,67 @@ async function handlePrompt(session: RuntimeSession, body: JsonObject): Promise<
   session.textEmitted = false;
   session.textEmittedAfterToolResult = false;
   session.turnToolCalls = [];
+  // Reset the inflight registry at turn start. Any leftover entries from
+  // a previous turn would otherwise be tracked against the new budget.
+  session.inflightToolCalls.clear();
   emit(session, "turn.started", { sessionId: session.externalId });
   emit(session, "status_update", {
     label: "code-runtime",
     detail: `Running Pi through Agent OS via HybrIE (${session.metadata.model})`,
   });
 
+  // Per-tool watchdog (borrowed from rl-env's pattern).
+  //
+  // Polls every TOOL_CALL_WATCHDOG_TICK_MS. For each inflight entry past
+  // TOOL_CALL_TIMEOUT_MS, emits a synthetic `tool_call_killed` event with
+  // `elapsed_ms` + `reason` and removes it from the inflight set so we
+  // don't spam multiple kill events for the same call.
+  //
+  // We cannot actually SIGTERM the underlying subprocess (the V8 AgentOs
+  // sandbox owns its tool process tree), so the emitted event is purely
+  // diagnostic. That's still valuable: the chat surfaces "tool X stalled"
+  // instead of a silent "Pi completed without visible output", and the
+  // next turn's context includes the kill reason.
+  let watchdogTimer: NodeJS.Timeout | null = null;
+  if (TOOL_CALL_TIMEOUT_MS > 0) {
+    watchdogTimer = setInterval(() => {
+      const now = Date.now();
+      for (const call of Array.from(session.inflightToolCalls.values())) {
+        const elapsed = now - call.startedAtMs;
+        if (elapsed <= TOOL_CALL_TIMEOUT_MS) continue;
+        session.inflightToolCalls.delete(call.toolCallId);
+        session.turnToolCalls.push({
+          type: "killed",
+          toolCallId: call.toolCallId,
+          toolName: call.toolName,
+          error: `tool call exceeded ${TOOL_CALL_TIMEOUT_MS}ms wall time`,
+        });
+        emit(session, "tool_call_killed", {
+          tool_call_id: call.toolCallId,
+          tool_name: call.toolName,
+          elapsed_ms: elapsed,
+          timeout_ms: TOOL_CALL_TIMEOUT_MS,
+          reason:
+            `Tool call \`${call.toolName}\` exceeded ${TOOL_CALL_TIMEOUT_MS}ms wall time. ` +
+            "The V8 sandbox still owns the subprocess; this is a diagnostic event " +
+            "so the chat shows the stall instead of a silent 'no visible output' failure.",
+        });
+      }
+    }, TOOL_CALL_WATCHDOG_TICK_MS);
+  }
+
   void (async () => {
     try {
+      console.error(
+        `[agent-os-prompt] starting session=${session.externalId} agentSession=${session.agentSessionId} model=${session.metadata.model} msgLen=${message.length}`,
+      );
       const result = await session.vm.prompt(session.agentSessionId, message);
+      console.error(
+        `[agent-os-prompt] returned session=${session.externalId} textEmitted=${session.textEmitted} ` +
+        `resultTextLen=${(result?.text || "").length} ` +
+        `toolCallCount=${session.turnToolCalls.length} ` +
+        `resultKeys=${Object.keys(result || {}).join(",")}`,
+      );
       if (!session.textEmitted && result.text) {
         emit(session, "item.delta", {
           item_id: `assistant-${session.externalId}`,
@@ -1246,6 +1369,15 @@ async function handlePrompt(session: RuntimeSession, body: JsonObject): Promise<
       });
       emit(session, "turn.ended", { sessionId: session.externalId, stopReason: "error" });
     } finally {
+      // Watchdog MUST be cleared before promptRunning flips false. Otherwise
+      // a late-firing tick could write a kill event after the turn already
+      // ended, which the UI would treat as a stray tool failure on a
+      // dormant session.
+      if (watchdogTimer) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
+      session.inflightToolCalls.clear();
       session.promptRunning = false;
     }
   })();

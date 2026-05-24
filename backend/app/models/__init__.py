@@ -187,3 +187,13 @@ from app.models.license import (
     LicenseStatus,
     LicenseTier,
 )
+
+# Engineering compute platform (api_keys, byok_credentials, usage_events)
+from app.models.engineering_compute import (
+    ApiKey,
+    ByokCredential,
+    UsageEvent,
+)
+
+# Operator-side Managed Inference (MI) provider config
+from app.models.platform_inference_config import PlatformInferenceConfig

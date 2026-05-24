@@ -5,18 +5,24 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
+  Cloud,
   Cpu,
+  Eye,
   ExternalLink,
   FileEdit,
   FileText,
+  KeyRound,
+  Layers,
   Link2,
   ChevronDown,
   ChevronRight,
+  LineChart as LineChartIcon,
   Loader2,
   Radar,
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Table2,
   Workflow,
   X,
 } from 'lucide-react';
@@ -48,6 +54,72 @@ import {
   type OAuthEventPayload,
 } from '@/lib/integrations/oauth-events';
 import { CAPABILITY_REFRESH_EVENT } from '@/lib/business-context';
+import {
+  AccessKeysTable,
+  AccessKeyRevealOnce,
+  ApiKeyCreateForm,
+  BYOKGrid,
+  BYOKAddForm,
+  DeploymentModesOverview,
+  UsageChart,
+  UsageTable,
+  type AccessKeysTableProps,
+  type AccessKeyRevealOnceProps,
+  type ApiKeyCreateFormProps,
+  type ApiKeyMintedMarker,
+  type BYOKGridProps,
+  type BYOKAddFormProps,
+  type BYOKStoredMarker,
+  type UsageChartProps,
+  type UsageTableProps,
+} from '@/components/ext-apps/engineering-compute';
+
+function readPersistedMinted(payload: Record<string, unknown> | undefined | null): ApiKeyMintedMarker | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const draftValues = (payload as Record<string, unknown>).draftValues;
+  if (!draftValues || typeof draftValues !== 'object') return undefined;
+  const minted = (draftValues as Record<string, unknown>).minted;
+  if (!minted || typeof minted !== 'object') return undefined;
+  const m = minted as Record<string, unknown>;
+  // Defensive validation — only accept the marker if it has the required
+  // shape. Anything else falls back to the form view.
+  if (typeof m.id !== 'string' || typeof m.name !== 'string' || typeof m.prefix !== 'string') {
+    return undefined;
+  }
+  const env = m.env;
+  if (env !== 'prod' && env !== 'staging' && env !== 'dev') return undefined;
+  return {
+    id: m.id,
+    name: m.name,
+    env,
+    prefix: m.prefix,
+    created_at: typeof m.created_at === 'string' ? m.created_at : '',
+  };
+}
+
+function readPersistedStored(payload: Record<string, unknown> | undefined | null): BYOKStoredMarker | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const draftValues = (payload as Record<string, unknown>).draftValues;
+  if (!draftValues || typeof draftValues !== 'object') return undefined;
+  const stored = (draftValues as Record<string, unknown>).stored;
+  if (!stored || typeof stored !== 'object') return undefined;
+  const s = stored as Record<string, unknown>;
+  if (
+    typeof s.id !== 'string' ||
+    typeof s.provider !== 'string' ||
+    typeof s.label !== 'string' ||
+    typeof s.status !== 'string'
+  ) {
+    return undefined;
+  }
+  return {
+    id: s.id,
+    provider: s.provider,
+    label: s.label,
+    status: s.status,
+    created_at: typeof s.created_at === 'string' ? s.created_at : '',
+  };
+}
 
 function runtimeCardKey(card: RuntimeExtAppCard): string {
   return `${card.invocationId}:${card.cardId}`;
@@ -97,6 +169,14 @@ function cardIcon(card: RuntimeExtAppCard) {
   if (card.type === 'growth_experiment_summary') return Sparkles;
   if (card.type === 'growth_analysis_report') return Workflow;
   if (card.type === 'growth_signal_grid') return FileText;
+  if (card.type === 'api_keys_table') return KeyRound;
+  if (card.type === 'api_key_created') return Eye;
+  if (card.type === 'api_key_create_form') return KeyRound;
+  if (card.type === 'byok_grid') return Layers;
+  if (card.type === 'byok_add_form') return KeyRound;
+  if (card.type === 'deployment_modes_overview') return Cloud;
+  if (card.type === 'usage_chart') return LineChartIcon;
+  if (card.type === 'usage_table') return Table2;
   return CheckCircle2;
 }
 
@@ -1488,6 +1568,42 @@ function EmbeddedCardBody({
       {card.type === 'growth_experiment_summary' ? <GrowthExperimentSummaryBody card={card} /> : null}
       {card.type === 'growth_segment_compare' ? <GrowthSegmentCompareBody card={card} /> : null}
       {card.type === 'growth_analysis_report' ? <GrowthAnalysisReportBody card={card} /> : null}
+      {card.type === 'api_keys_table' ? (
+        <AccessKeysTable {...(card.payload as unknown as AccessKeysTableProps)} />
+      ) : null}
+      {card.type === 'api_key_created' ? (
+        <AccessKeyRevealOnce {...(card.payload as unknown as AccessKeyRevealOnceProps)} />
+      ) : null}
+      {card.type === 'api_key_create_form' ? (
+        <ApiKeyCreateForm
+          {...(card.payload as unknown as ApiKeyCreateFormProps)}
+          invocationId={card.invocationId}
+          cardId={card.cardId}
+          scope={card.scope}
+          minted={readPersistedMinted(card.payload)}
+        />
+      ) : null}
+      {card.type === 'byok_grid' ? (
+        <BYOKGrid {...(card.payload as unknown as BYOKGridProps)} />
+      ) : null}
+      {card.type === 'byok_add_form' ? (
+        <BYOKAddForm
+          {...(card.payload as unknown as BYOKAddFormProps)}
+          invocationId={card.invocationId}
+          cardId={card.cardId}
+          scope={card.scope}
+          stored={readPersistedStored(card.payload)}
+        />
+      ) : null}
+      {card.type === 'deployment_modes_overview' ? (
+        <DeploymentModesOverview compact />
+      ) : null}
+      {card.type === 'usage_chart' ? (
+        <UsageChart {...(card.payload as unknown as UsageChartProps)} />
+      ) : null}
+      {card.type === 'usage_table' ? (
+        <UsageTable {...(card.payload as unknown as UsageTableProps)} />
+      ) : null}
       {card.type === 'first_task_launcher' ? <FirstTaskLauncherBody card={card} onSendPrompt={onSendPrompt} /> : null}
       {sections.map((section) => (
         <CollapsibleSection key={section.id} section={section}>

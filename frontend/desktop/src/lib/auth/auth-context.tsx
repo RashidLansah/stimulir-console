@@ -4,6 +4,7 @@ import { supabase } from '../supabase'
 import { clearImpersonationSession } from './impersonation'
 import { getSessionSafely, setRuntimeSession } from './runtime-session'
 import { normalizeApiBaseUrl } from '../api/base-url'
+import { clearChatStorageForUser, purgeLegacyChatStorage } from '@/lib/agent-chat/chat-storage'
 import {
   clearPendingSignupLegalConsent,
   readPendingSignupLegalConsent,
@@ -902,6 +903,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // Notify extension BEFORE signing out (while we still have context)
     broadcastLogoutToExtension()
 
+    // Capture the active user id before tearing the session down so we can
+    // wipe their chat storage. Once the session is gone, resolveChatStorageNamespace
+    // returns "anon" and the cleanup helpers can't target the right keys.
+    const signingOutUserId = String(session?.user?.id || '').trim() || null
+
     await supabase.auth.signOut()
     clearImpersonationSession({ restoreProfile: true })
     setRuntimeSession(null)
@@ -909,6 +915,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(null)
     setIsSynced(false)
     clearCachedAuthSnapshot()
+    purgeLegacyChatStorage()
+    if (signingOutUserId) {
+      clearChatStorageForUser(signingOutUserId)
+    }
   }
 
   const getToken = async () => {

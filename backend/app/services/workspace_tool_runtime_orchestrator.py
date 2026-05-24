@@ -247,6 +247,35 @@ def _active_skill_output_format(context: dict[str, Any] | None) -> str:
     return str(active_skill.get("output_format") or "").strip().lower()
 
 
+# Skills whose output is a self-contained widget or tool_intents block
+# MUST NOT be wrapped in the foreground Choreo Supervisor / code-runtime
+# pipeline. The supervisor expects Pi to write code/files, but these skills
+# render their UI through the capability dispatch (`stimulir_console.*`,
+# `growth.*`, etc.) — pushing them through code-runtime makes Pi fail with
+# "no visible output" and starves the actual capability of execution.
+#
+# Matches `_OVERRIDABLE_OUTPUT_FORMATS` in `workspace_runtime_skill_override.py`.
+_SKILL_OUTPUT_FORMATS_BYPASSING_CHOREO_SUPERVISOR = frozenset(
+    {"inline_widget", "tool_intents"}
+)
+
+
+def _skill_bypasses_choreo_supervisor(context: dict[str, Any] | None) -> bool:
+    """Return True when the matched skill should skip the foreground
+    code-runtime supervisor plan entirely.
+
+    The supervisor is correct for prompts that ask Pi to *do work in code*
+    (write a script, transform a file, run a workbook). It's actively wrong
+    for prompts whose matched skill produces a widget / form / tool_intent
+    JSON — in that case the capability is the supported execution path,
+    and the supervisor's choreo plan competes with it and starves it.
+    """
+    fmt = _active_skill_output_format(context)
+    if not fmt:
+        return False
+    return fmt in _SKILL_OUTPUT_FORMATS_BYPASSING_CHOREO_SUPERVISOR
+
+
 def _result_requires_confirmation(result: Any) -> bool:
     if not isinstance(result, dict):
         return False
@@ -5147,7 +5176,26 @@ class WorkspaceToolRuntimeOrchestrator:
                 return
             engineering_foreground_choreo: dict[str, str] | None = None
             engineering_foreground_tool_call_id = ""
-            if use_workspace_coding_runtime and str(domain or "").strip().lower() in {"engineering", "finance", "growth", "legal"}:
+            # Skip the foreground Choreo Supervisor entirely when the matched
+            # skill produces a widget / tool_intents output — those skills run
+            # via the capability dispatch, not via code-runtime. Without this
+            # guard, `hybrie_compute_admin` (api-key minting), engineering
+            # status widgets, and any other inline-widget skill get pushed
+            # through Pi, who fails the `implement-with-pi` step because
+            # there's nothing for Pi to implement — the capability is the
+            # action.
+            _skill_skips_supervisor = _skill_bypasses_choreo_supervisor(context)
+            if _skill_skips_supervisor:
+                logger.info(
+                    "[skill-flow] skipping foreground choreo supervisor — matched skill output_format=%s skill=%s",
+                    _active_skill_output_format(context),
+                    _active_skill_id or "?",
+                )
+            if (
+                use_workspace_coding_runtime
+                and not _skill_skips_supervisor
+                and str(domain or "").strip().lower() in {"engineering", "finance", "growth", "legal"}
+            ):
                 business_profile_id = self._resolve_business_profile_id(context)
                 if business_profile_id is not None:
                     try:

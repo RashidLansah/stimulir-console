@@ -27,6 +27,7 @@ import {
   type BillingAdminCustomerSnapshot,
   type BillingAdminUsageTelemetry,
   type BillingUsageMetric,
+  type HybrieSnapshot,
 } from '@/lib/api/billing';
 import {
   approveLicense,
@@ -36,6 +37,7 @@ import {
   type License,
   type LicenseSecretResponse,
 } from '@/lib/api/licenses';
+import { HybrieUsagePanel } from '@/components/billing/HybrieUsagePanel';
 import { cn } from '@/lib/utils';
 
 type AdminBusinessRow = {
@@ -229,6 +231,13 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
   const [loadingHybrieLicenses, setLoadingHybrieLicenses] = useState(false);
   const [hybrieActionLoading, setHybrieActionLoading] = useState(false);
   const [issuedHybrieSecret, setIssuedHybrieSecret] = useState<LicenseSecretResponse | null>(null);
+  // HybrIE inference usage snapshot (P0.6). Keyed off `selectedBusinessId` —
+  // the snapshot endpoint accepts `business_profile_id`, not the Autumn
+  // customer id, so we deliberately ignore `customerIdOverride` here and
+  // mirror the same effect dependency as `loadHybrieLicenses`/telemetry.
+  const [adminHybrieSnapshot, setAdminHybrieSnapshot] = useState<HybrieSnapshot | null>(null);
+  const [adminHybrieLoading, setAdminHybrieLoading] = useState(false);
+  const [adminHybrieError, setAdminHybrieError] = useState<string | undefined>(undefined);
 
   useEffect(() => {
     let mounted = true;
@@ -360,6 +369,8 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     setUsageTelemetry(null);
     setMembersExpanded(false);
     setIssuedHybrieSecret(null);
+    setAdminHybrieSnapshot(null);
+    setAdminHybrieError(undefined);
   }, [selectedBusinessId]);
 
   const loadCustomerSnapshot = async () => {
@@ -441,6 +452,32 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     }
   };
 
+  const loadAdminHybrieSnapshot = async () => {
+    if (!selectedBusinessId) {
+      setAdminHybrieSnapshot(null);
+      setAdminHybrieError(undefined);
+      setAdminHybrieLoading(false);
+      return;
+    }
+    try {
+      setAdminHybrieLoading(true);
+      setAdminHybrieError(undefined);
+      const data = await billingApi.getHybrieSnapshot(selectedBusinessId);
+      setAdminHybrieSnapshot(data);
+    } catch (error: any) {
+      console.error('Failed to load HybrIE inference snapshot:', error);
+      const detail = error?.response?.data?.detail;
+      const msg =
+        (typeof detail === 'string' ? detail : detail?.message) ||
+        error?.message ||
+        'Failed to load HybrIE inference snapshot';
+      setAdminHybrieSnapshot(null);
+      setAdminHybrieError(msg);
+    } finally {
+      setAdminHybrieLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (!selectedCustomerId) {
       setSnapshot(null);
@@ -459,11 +496,18 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     }
     void loadUsageTelemetry();
     void loadHybrieLicenses();
+    void loadAdminHybrieSnapshot();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedBusinessId]);
 
   const refreshSelected = async () => {
-    await Promise.all([loadCustomerSnapshot(), loadCustomerEvents(), loadUsageTelemetry(), loadHybrieLicenses()]);
+    await Promise.all([
+      loadCustomerSnapshot(),
+      loadCustomerEvents(),
+      loadUsageTelemetry(),
+      loadHybrieLicenses(),
+      loadAdminHybrieSnapshot(),
+    ]);
   };
 
   const openPortal = async () => {
@@ -915,6 +959,11 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
                     </>
                   ) : (
                     <div className="space-y-4">
+                      <HybrieUsagePanel
+                        snapshot={adminHybrieSnapshot}
+                        loading={adminHybrieLoading}
+                        error={adminHybrieError}
+                      />
                       <div className="rounded-xl border border-primary/20 bg-primary/5 p-4">
                         <div className="flex flex-wrap items-start justify-between gap-3">
                           <div className="max-w-2xl">

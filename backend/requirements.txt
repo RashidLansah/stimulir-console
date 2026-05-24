@@ -27,6 +27,9 @@ openpyxl>=3.1.2
 pytest-timeout>=2.3.1
 # License-mint: blake3 for api-key hashing (matches hybrie-server verifier)
 blake3>=0.4.1
+# Model Context Protocol SDK — powers the stdio MCP servers in
+# ``app/mcps/stimulir_platform`` and ``app/mcps/stimulir_observability``.
+mcp>=1.27.0
 
 # OASIS - Multi-agent social simulation (optional)
 # Optional dependency: keep it out of the default (Docker/CI) install to avoid
@@ -38,3 +41,6 @@ blake3>=0.4.1
 # Choreo - Durable workflow orchestration (enable with CHOREO_ENABLED=true)
 # v0.1.4: fix await response.json() -> response.json() (httpx json() is sync)
 choreo-sdk @ https://github.com/tosi-n/choreo/archive/refs/heads/main.tar.gz#subdirectory=sdks/python
+
+# Autumn webhook (Svix-signed inbound notifications)
+svix>=1.40.0,<2.0.0

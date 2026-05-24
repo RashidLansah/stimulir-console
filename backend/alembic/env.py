@@ -1,6 +1,7 @@
 import asyncio
 import os
 from logging.config import fileConfig
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
@@ -34,6 +35,24 @@ if database_url.startswith("postgres://"):
     database_url = database_url.replace("postgres://", "postgresql+asyncpg://", 1)
 elif database_url.startswith("postgresql://"):
     database_url = database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+
+# asyncpg does not accept a `sslmode=` query parameter; it must be passed via
+# `connect_args={"ssl": ...}`. The runtime app handles this in
+# app/core/database.py; mirror the same translation here so `alembic upgrade`
+# works against Supabase pooler URLs that ship with `?sslmode=require`.
+_alembic_database_ssl_mode: str | None = None
+if database_url and not database_url.startswith("sqlite"):
+    _parsed = urlsplit(database_url)
+    _kept = []
+    for _k, _v in parse_qsl(_parsed.query, keep_blank_values=True):
+        if _k == "sslmode" and _v:
+            _alembic_database_ssl_mode = _v
+            continue
+        _kept.append((_k, _v))
+    database_url = urlunsplit(
+        (_parsed.scheme, _parsed.netloc, _parsed.path, urlencode(_kept), _parsed.fragment)
+    )
+
 if database_url:
     # Alembic uses ConfigParser interpolation, so `%` must be escaped as `%%`.
     config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
@@ -92,11 +111,14 @@ async def run_async_migrations() -> None:
 
     # Supabase pooler uses pgbouncer; prepared statements can break in transaction pooling mode.
     # Disable statement cache for Alembic connections to avoid DuplicatePreparedStatementError.
+    _connect_args: dict[str, object] = {"statement_cache_size": 0}
+    if _alembic_database_ssl_mode in {"require", "verify-ca", "verify-full"}:
+        _connect_args["ssl"] = "require"
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
-        connect_args={"statement_cache_size": 0},
+        connect_args=_connect_args,
     )
 
     async with connectable.connect() as connection:

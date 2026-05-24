@@ -214,15 +214,39 @@ DEFAULT_EMPTY_STATE_PROMPTS: dict[str, list[dict[str, str]]] = {
         },
     ],
     "engineering": [
+        # P0.7 HybrIE compute admin chips — prepended so the chat empty state
+        # surfaces the most relevant starters for the new compute platform.
+        # The downstream cap of nine entries (defaults[:9]) trims older chips
+        # from the tail when needed.
         {
-            "key": "pr-review-queue",
-            "label": "PR review queue",
-            "prompt": "What PRs need review? Show me the open ones and flag any that are blocking.",
+            "key": "hybrie-compare-deployment-modes",
+            "label": "Compare deployment modes",
+            "prompt": "Compare HybrIE deployment modes — BYOK, MI, and BYOC — with pricing and tradeoffs.",
         },
         {
-            "key": "deploy-status",
-            "label": "Deploy status",
-            "prompt": "What's the current deployment status across environments? Any failed or pending deploys?",
+            "key": "hybrie-issue-api-key",
+            "label": "Issue HybrIE API key",
+            "prompt": "Issue a HybrIE API key for production.",
+        },
+        {
+            "key": "hybrie-add-byok-openai",
+            "label": "Add OpenAI key",
+            "prompt": "Add my OpenAI key for the team.",
+        },
+        {
+            "key": "hybrie-list-api-keys",
+            "label": "List API keys",
+            "prompt": "List my API keys.",
+        },
+        {
+            "key": "hybrie-usage-this-month",
+            "label": "HybrIE usage this month",
+            "prompt": "Show this month's HybrIE inference usage.",
+        },
+        {
+            "key": "hybrie-list-byok",
+            "label": "List BYOK credentials",
+            "prompt": "List my BYOK credentials.",
         },
         {
             "key": "engineering-overview",

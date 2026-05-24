@@ -34,12 +34,16 @@ from app.api.v1 import notifications as notifications_api
 from app.api.v1 import notion_tools as notion_tools_api
 from app.api.v1 import tasks as tasks_api
 from app.api.v1 import tool_mail as tool_mail_api
+from app.api.v1 import usage_events as usage_events_api
+from app.api.v1 import workspace_api_keys as workspace_api_keys_api
+from app.api.v1 import workspace_byok as workspace_byok_api
 from app.api.business_scope import BusinessScope
 from app.core.auth import AuthService
 from app.core.config import settings
 from app.models.agent_actions import AgentAction, ActionStatus
 from app.models.capability_invocation import CapabilityInvocation
 from app.models.context import ContextRequest, ContextRequestStatus
+from app.models.engineering_compute import ByokCredential
 from app.models.engineering_ops import EngineeringIntegrationConfig, LinearIssue
 from app.models.growth import (
     DemandSignal,
@@ -2389,6 +2393,236 @@ CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
             required=("to_email", "subject"),
         ),
         output_schema=_object_schema({"success": {"type": "boolean"}, "provider": {"type": "string"}}),
+    ),
+    # ── Engineering compute platform (P0) ────────────────────────────────
+    "stimulir_console.list_api_keys": CapabilityDefinition(
+        key="stimulir_console.list_api_keys",
+        kind="query",
+        title="List workspace API keys",
+        description="List Stimulir-issued API keys for the active workspace. Emits an api_keys_table card for inline rendering in chat.",
+        domains=("engineering_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "includeRevoked": {"type": "boolean"},
+            }
+        ),
+        output_schema=_object_schema({"apiKeys": {"type": "array"}}),
+    ),
+    "stimulir_console.usage_summary": CapabilityDefinition(
+        key="stimulir_console.usage_summary",
+        kind="query",
+        title="Workspace usage summary",
+        description="Aggregated usage telemetry (token + cost) for the active workspace over a window. Emits a usage_chart card.",
+        domains=("engineering_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "window": {"type": "string", "enum": ["7d", "30d", "month"]},
+                "groupBy": {"type": "string", "enum": ["provider", "model", "day"]},
+            }
+        ),
+        output_schema=_object_schema(
+            {
+                "points": {"type": "array"},
+                "totals": {"type": "object"},
+                "meta": {"type": "object"},
+            }
+        ),
+    ),
+    "stimulir_console.create_api_key": CapabilityDefinition(
+        key="stimulir_console.create_api_key",
+        kind="action",
+        title="Create workspace API key",
+        description=(
+            "Open a form card to mint a new Stimulir-issued API key for the active "
+            "workspace. The form pre-fills with the LLM's extracted intent — name, env, "
+            "and optional OpenRouter-style controls (credit_limit_pence, "
+            "credit_limit_reset_period in {daily,weekly,monthly}, expires_in_days 1-3650) — "
+            "and the user can edit every field before clicking 'Mint key'. The actual "
+            "DB write happens when the form POSTs to /api/v1/workspace/api-keys; the "
+            "plaintext is revealed exactly once in the response card. **Pass the args "
+            "you've extracted from the user's prompt — do not omit them to 'leave it "
+            "for the form'; the form shows them so the user can see and adjust them.**"
+        ),
+        domains=("engineering_ops",),
+        # The capability call itself is non-mutating — it just opens a form.
+        # The mutation happens at the REST endpoint when the user submits.
+        # Mirrors the add_byok_credential pattern (no confirmation chip).
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "name": {"type": "string", "maxLength": 255},
+                "env": {"type": "string", "enum": ["prod", "staging", "dev"]},
+                "ip_allowlist": {"type": "array", "items": {"type": "string"}},
+                "credit_limit_pence": {"type": "integer", "minimum": 0},
+                "credit_limit_reset_period": {
+                    "type": "string",
+                    "enum": ["daily", "weekly", "monthly"],
+                },
+                "expires_in_days": {"type": "integer", "minimum": 1, "maximum": 3650},
+            },
+            # All fields optional — the LLM provides what it could extract from
+            # the user's prompt; the form fills in the rest with defaults that
+            # the user can edit before submitting.
+            required=(),
+        ),
+        output_schema=_object_schema(
+            {
+                "form_opened": {"type": "boolean"},
+                "defaults": {"type": "object"},
+            }
+        ),
+    ),
+    "stimulir_console.revoke_api_key": CapabilityDefinition(
+        key="stimulir_console.revoke_api_key",
+        kind="action",
+        title="Revoke workspace API key",
+        description=(
+            "Soft-revoke a Stimulir-issued API key for the active workspace. Idempotent: "
+            "already-revoked keys return the existing revoked_at timestamp."
+        ),
+        domains=("engineering_ops",),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "api_key_id": {"type": "string"},
+            },
+            required=("api_key_id",),
+        ),
+        output_schema=_object_schema(
+            {
+                "id": {"type": "string"},
+                "revoked_at": {"type": "string"},
+            }
+        ),
+    ),
+    "stimulir_console.add_byok_credential": CapabilityDefinition(
+        key="stimulir_console.add_byok_credential",
+        kind="action",
+        title="Add BYOK credential",
+        description=(
+            "Open a masked form card to collect a customer-provided vendor credential "
+            "(OpenAI, Anthropic, Gemini, Mistral, ...). The secret is entered directly "
+            "into the form and POSTed to the encrypted store — it MUST NEVER pass through "
+            "chat or the LLM context. Call this capability with only `provider` (and "
+            "optionally `label`) — OMIT `secret` so the form opens. The form collects "
+            "the secret client-side and stores it via the REST endpoint; the chat learns "
+            "about the result via a follow-up byok_grid refresh card."
+        ),
+        domains=("engineering_ops",),
+        # The capability call is non-mutating — it just opens a form card.
+        # The actual mutation (encrypting + storing the secret) happens
+        # when the user submits the form to /api/v1/workspace/byok, and
+        # that REST endpoint runs its own audit chain. Reflect that here:
+        # `mutates=False` + `requires_confirmation=False` skip the
+        # pending_confirmation card so the user sees the form card
+        # immediately — the Submit button on the form is the explicit
+        # confirmation gesture. If the form was opened by mistake, the
+        # user dismisses it; no state changed.
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "provider": {"type": "string"},
+                "label": {"type": "string", "maxLength": 255},
+                # `secret` is INTENTIONALLY not in the schema as accepted input.
+                # The LLM must never include a secret in a tool_intent payload;
+                # the form card collects it and POSTs directly to the REST
+                # endpoint at /api/v1/workspace/byok. Any `secret` field in
+                # args will be rejected by the handler (see below).
+                "scopes": {"type": "array", "items": {"type": "string"}},
+                "metadata": {"type": "object"},
+            },
+            # Only provider is required to open the form pre-filled. Label is
+            # optional — the form supplies a default if missing.
+            required=("provider",),
+        ),
+        output_schema=_object_schema(
+            {
+                "form_opened": {"type": "boolean"},
+                "provider": {"type": "string"},
+                "default_label": {"type": "string"},
+            }
+        ),
+    ),
+    "stimulir_console.list_byok_credentials": CapabilityDefinition(
+        key="stimulir_console.list_byok_credentials",
+        kind="query",
+        title="List BYOK credentials",
+        description=(
+            "List vendor BYOK credentials for the active workspace and emit a byok_grid card "
+            "with the latest credential per provider."
+        ),
+        domains=("engineering_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="standard",
+        ext_app_supported=True,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema(
+            {
+                "credentials": {"type": "array"},
+                "by_provider": {"type": "array"},
+            }
+        ),
+    ),
+    "stimulir_console.disable_byok_credential": CapabilityDefinition(
+        key="stimulir_console.disable_byok_credential",
+        kind="action",
+        title="Disable BYOK credential",
+        description=(
+            "Disable a vendor BYOK credential for the active workspace. The row is preserved with "
+            "status=disabled + disabled_at set; subsequent inference routing skips disabled credentials."
+        ),
+        domains=("engineering_ops",),
+        mutates=True,
+        requires_confirmation=True,
+        audit_level="high",
+        ext_app_supported=True,
+        input_schema=_object_schema(
+            {
+                "credential_id": {"type": "string"},
+            },
+            required=("credential_id",),
+        ),
+        output_schema=_object_schema(
+            {
+                "id": {"type": "string"},
+                "status": {"type": "string"},
+                "disabled_at": {"type": "string"},
+            }
+        ),
+    ),
+    "stimulir_console.show_deployment_modes": CapabilityDefinition(
+        key="stimulir_console.show_deployment_modes",
+        kind="query",
+        title="Show HybrIE deployment modes",
+        description=(
+            "Render the HybrIE deployment modes overview ext-app card comparing BYOK, MI, "
+            "and BYOC (coming soon) side-by-side with pricing and capabilities."
+        ),
+        domains=("engineering_ops",),
+        mutates=False,
+        requires_confirmation=False,
+        audit_level="none",  # Read-only static card render, no DB writes.
+        ext_app_supported=True,
+        input_schema=_object_schema({}),
+        output_schema=_object_schema({}),
     ),
 }
 
@@ -12005,6 +12239,663 @@ async def _handle_send_via_email(
     }
 
 
+# ---------------------------------------------------------------------------
+# Engineering compute platform (P0) handlers — emit cards directly so the
+# LLM-in-code-runtime can pull workspace API keys and usage telemetry inline.
+# Read-only, no confirmation.
+# ---------------------------------------------------------------------------
+
+
+async def _handle_stimulir_console_list_api_keys(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.list_api_keys")
+    include_revoked = bool(args.get("includeRevoked") or args.get("include_revoked"))
+    response = await workspace_api_keys_api.list_api_keys(
+        request=None,  # type: ignore[arg-type]
+        include_revoked=include_revoked,
+        x_business_profile_id=str(tenant_scope.business_profile_id),
+        db=db,
+        current_user=current_user,
+    )
+    payload = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
+    api_keys = payload.get("api_keys") or []
+    # Shape rows for the AccessKeysTable renderer: see
+    # frontend/desktop/src/components/ext-apps/engineering-compute/AccessKeysTable.tsx
+    # ``card.payload`` is the prop bag the renderer reads.
+    card_rows = [
+        {
+            "id": row.get("id"),
+            "name": row.get("name"),
+            "env": row.get("env"),
+            "prefix": row.get("prefix"),
+            "created_by": "",
+            "last_used_at": row.get("last_used_at"),
+            "status": row.get("status"),
+        }
+        for row in api_keys
+    ]
+    card_payload = {
+        "rows": card_rows,
+        "include_revoked": include_revoked,
+        "business_profile_id": str(tenant_scope.business_profile_id),
+    }
+    return {
+        "success": True,
+        "data": {"api_keys": api_keys, "include_revoked": include_revoked},
+        "cards": [
+            {
+                "type": "api_keys_table",
+                # Renderer reads ``payload``; we also expose ``props`` as an
+                # alias to match the task spec wording.
+                "payload": card_payload,
+                "props": card_payload,
+            }
+        ],
+    }
+
+
+async def _handle_stimulir_console_usage_summary(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.usage_summary")
+    window = str(args.get("window") or "7d").strip().lower()
+    if window not in {"7d", "30d", "month"}:
+        raise CapabilityExecutionError("window must be one of 7d, 30d, month", status_code=422)
+    group_by = str(args.get("groupBy") or args.get("group_by") or "day").strip().lower()
+    if group_by not in {"provider", "model", "day"}:
+        raise CapabilityExecutionError("groupBy must be one of provider, model, day", status_code=422)
+    response = await usage_events_api.usage_summary(
+        request=None,  # type: ignore[arg-type]
+        window=window,  # type: ignore[arg-type]
+        group_by=group_by,  # type: ignore[arg-type]
+        x_business_profile_id=str(tenant_scope.business_profile_id),
+        db=db,
+        current_user=current_user,
+    )
+    summary = response.model_dump(mode="json", by_alias=True) if hasattr(response, "model_dump") else _json_safe(dict(response))
+    points = summary.get("points") or []
+    # Shape rows for UsageChart renderer: ``data`` field with {ts, tokens_in,
+    # tokens_out, cost_gbp}. See
+    # frontend/desktop/src/components/ext-apps/engineering-compute/UsageChart.tsx
+    chart_data = [
+        {
+            "ts": point.get("ts") or point.get("label"),
+            "tokens_in": int(point.get("input_tokens") or 0),
+            "tokens_out": int(point.get("output_tokens") or 0),
+            "cost_gbp": float(point.get("cost_gbp") or 0),
+        }
+        for point in points
+    ]
+    card_payload = {
+        "data": chart_data,
+        "window": window,
+        "group_by": group_by,
+        "points": points,
+        "totals": summary.get("totals") or {},
+        "meta": summary.get("meta") or {},
+        "business_profile_id": str(tenant_scope.business_profile_id),
+    }
+    return {
+        "success": True,
+        "data": summary,
+        "cards": [
+            {
+                "type": "usage_chart",
+                "payload": card_payload,
+                "props": card_payload,
+            }
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Engineering compute platform (P0.7) mutating handlers — frame the action
+# behind the requires_confirmation flow handled by execute_capability.
+# ---------------------------------------------------------------------------
+
+
+# Renderer expects `'openai' | 'anthropic' | 'gemini' | 'mistral'`. The DB
+# stores `google_gemini` (canonical provider slug shared with vendor connectors).
+# Map for the BYOKGrid card payload only.
+_BYOK_RENDERER_PROVIDER_ALIASES: dict[str, str] = {
+    "google_gemini": "gemini",
+}
+
+_BYOK_RENDERER_PROVIDER_LABELS: dict[str, str] = {
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "google_gemini": "Google Gemini",
+    "mistral": "Mistral",
+    "aws_bedrock": "AWS Bedrock",
+    "azure_openai": "Azure OpenAI",
+    "together_ai": "Together AI",
+    "nebius": "Nebius",
+}
+
+
+def _byok_renderer_provider_key(provider: str) -> str:
+    normalized = str(provider or "").strip().lower()
+    return _BYOK_RENDERER_PROVIDER_ALIASES.get(normalized, normalized)
+
+
+def _byok_renderer_status(status: str | None) -> str:
+    normalized = str(status or "").strip().lower()
+    if normalized in {"active", "disabled", "invalid"}:
+        return normalized
+    return "not_configured"
+
+
+def _byok_grid_card_payload(
+    *,
+    business_profile_id: UUID,
+    credentials: list[dict[str, Any]],
+    by_provider: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Render the BYOKGrid card payload from the workspace_byok list response.
+
+    Matches the prop contract of
+    ``frontend/desktop/src/components/ext-apps/engineering-compute/BYOKGrid.tsx``.
+    The data envelope keeps the full ``credentials`` + ``by_provider`` arrays
+    for downstream consumers; only ``providers`` feeds the renderer.
+    """
+    tiles: list[dict[str, Any]] = []
+    for group in by_provider or []:
+        if not isinstance(group, dict):
+            continue
+        credential = group.get("credential") or {}
+        provider_slug = str(group.get("provider") or credential.get("provider") or "").strip().lower()
+        if not provider_slug:
+            continue
+        tiles.append(
+            {
+                "provider": _byok_renderer_provider_key(provider_slug),
+                "label": _BYOK_RENDERER_PROVIDER_LABELS.get(
+                    provider_slug,
+                    str(credential.get("label") or provider_slug.replace("_", " ").title()),
+                ),
+                "status": _byok_renderer_status(credential.get("status")),
+                "last_verified_at": credential.get("last_verified_at"),
+                "last_error": credential.get("last_error"),
+                "logo_url": None,
+            }
+        )
+    return {
+        "providers": tiles,
+        "credentials": credentials,
+        "by_provider": by_provider,
+        "business_profile_id": str(business_profile_id),
+    }
+
+
+def _api_keys_table_card_rows(api_keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Shape API key rows for the AccessKeysTable renderer."""
+    rows: list[dict[str, Any]] = []
+    for row in api_keys or []:
+        if not isinstance(row, dict):
+            continue
+        rows.append(
+            {
+                "id": row.get("id"),
+                "name": row.get("name"),
+                "env": row.get("env"),
+                "prefix": row.get("prefix"),
+                "created_by": "",
+                "last_used_at": row.get("last_used_at"),
+                "status": row.get("status"),
+            }
+        )
+    return rows
+
+
+async def _refresh_api_keys_card_payload(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    business_profile_id: UUID,
+) -> dict[str, Any]:
+    """Re-fetch all API keys and shape the api_keys_table card payload."""
+    response = await workspace_api_keys_api.list_api_keys(
+        request=None,  # type: ignore[arg-type]
+        include_revoked=True,
+        x_business_profile_id=str(business_profile_id),
+        db=db,
+        current_user=current_user,
+    )
+    payload = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
+    api_keys = payload.get("api_keys") or []
+    rows = _api_keys_table_card_rows(api_keys)
+    return {
+        "rows": rows,
+        "include_revoked": True,
+        "business_profile_id": str(business_profile_id),
+    }
+
+
+async def _refresh_byok_grid_card_payload(
+    *,
+    db: AsyncSession,
+    current_user: dict[str, Any],
+    business_profile_id: UUID,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Re-fetch BYOK credentials and shape the byok_grid card payload."""
+    response = await workspace_byok_api.list_byok_credentials(
+        request=None,  # type: ignore[arg-type]
+        x_business_profile_id=str(business_profile_id),
+        db=db,
+        current_user=current_user,
+    )
+    summary = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
+    credentials = summary.get("credentials") or []
+    by_provider = summary.get("by_provider") or []
+    card_payload = _byok_grid_card_payload(
+        business_profile_id=business_profile_id,
+        credentials=credentials,
+        by_provider=by_provider,
+    )
+    return summary, card_payload
+
+
+async def _handle_stimulir_console_create_api_key(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Open a masked API-key minting form card.
+
+    **Non-mutating**: this handler does NOT write to the DB. It returns
+    an ``api_key_create_form`` card pre-filled with whatever the LLM
+    extracted from the user's prompt (name, env, credit limit, reset
+    period, expiration). The user can edit every field before clicking
+    "Mint key"; the form POSTs to ``/api/v1/workspace/api-keys`` which
+    runs the actual create + reveal-once flow.
+
+    Mirrors the ``add_byok_credential`` pattern (no confirmation chip;
+    the form's Submit button is the explicit confirmation gesture).
+    """
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.create_api_key")
+
+    # All fields are optional pre-fills — the form will use the values the
+    # LLM extracted from the user's prompt, with sensible defaults for
+    # anything missing. Validate cheaply (type-check + range) and pass
+    # through; don't raise on missing — the form handles defaults.
+    name = str(args.get("name") or "").strip()
+    env = str(args.get("env") or "prod").strip().lower()
+    if env not in {"prod", "staging", "dev"}:
+        env = "prod"
+
+    raw_allowlist = args.get("ip_allowlist") or args.get("ipAllowlist") or []
+    if not isinstance(raw_allowlist, list):
+        raw_allowlist = []
+    ip_allowlist = [str(entry).strip() for entry in raw_allowlist if str(entry or "").strip()]
+
+    # Validate optional OpenRouter-style controls. On bad input, drop the
+    # field rather than raise — the form will leave it blank for the user.
+    credit_limit_pence = args.get("credit_limit_pence")
+    if credit_limit_pence is not None:
+        try:
+            credit_limit_pence = max(int(credit_limit_pence), 0)
+        except (TypeError, ValueError):
+            credit_limit_pence = None
+
+    credit_limit_reset_period = args.get("credit_limit_reset_period")
+    if credit_limit_reset_period is not None:
+        if str(credit_limit_reset_period).strip().lower() not in {"daily", "weekly", "monthly"}:
+            credit_limit_reset_period = None
+
+    expires_in_days = args.get("expires_in_days")
+    if expires_in_days is not None:
+        try:
+            expires_in_days = int(expires_in_days)
+            if expires_in_days < 1 or expires_in_days > 3650:
+                expires_in_days = None
+        except (TypeError, ValueError):
+            expires_in_days = None
+
+    form_payload: dict[str, Any] = {
+        "name": name or "production-default",
+        "env": env,
+        "ip_allowlist": ip_allowlist,
+        "credit_limit_pence": credit_limit_pence,
+        "credit_limit_reset_period": credit_limit_reset_period,
+        "expires_in_days": expires_in_days,
+        "endpoint": "/api/v1/workspace/api-keys",
+        "business_profile_id": str(tenant_scope.business_profile_id),
+    }
+    logger.info(
+        "stimulir_console.create_api_key opened form card business_profile_id=%s env=%s name_prefilled=%s",
+        tenant_scope.business_profile_id,
+        env,
+        bool(name),
+    )
+    return {
+        "success": True,
+        "data": {
+            "form_opened": True,
+            "defaults": {
+                "name": form_payload["name"],
+                "env": env,
+                "credit_limit_pence": credit_limit_pence,
+                "credit_limit_reset_period": credit_limit_reset_period,
+                "expires_in_days": expires_in_days,
+            },
+        },
+        "cards": [
+            {
+                "type": "api_key_create_form",
+                "status": "complete",
+                "payload": form_payload,
+                "props": form_payload,
+            }
+        ],
+        "uiActions": [],
+    }
+
+
+
+async def _handle_stimulir_console_revoke_api_key(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.revoke_api_key")
+    raw_id = str(args.get("api_key_id") or args.get("apiKeyId") or "").strip()
+    if not raw_id:
+        raise CapabilityExecutionError("api_key_id is required to revoke an API key", status_code=422)
+    try:
+        api_key_uuid = UUID(raw_id)
+    except (TypeError, ValueError) as exc:
+        raise CapabilityExecutionError(f"Invalid api_key_id: {raw_id!r}", status_code=422) from exc
+
+    try:
+        response = await workspace_api_keys_api.revoke_api_key(
+            request=None,  # type: ignore[arg-type]
+            api_key_id=api_key_uuid,
+            x_business_profile_id=str(tenant_scope.business_profile_id),
+            db=db,
+            current_user=current_user,
+        )
+    except HTTPException as exc:
+        raise CapabilityExecutionError(str(exc.detail), status_code=exc.status_code) from exc
+
+    revoked = response.model_dump(mode="json") if hasattr(response, "model_dump") else _json_safe(dict(response))
+    revoked_at = revoked.get("revoked_at")
+    refresh_payload = await _refresh_api_keys_card_payload(
+        db=db,
+        current_user=current_user,
+        business_profile_id=tenant_scope.business_profile_id,
+    )
+    logger.info(
+        "stimulir_console.revoke_api_key business_profile_id=%s api_key_id=%s",
+        tenant_scope.business_profile_id,
+        api_key_uuid,
+    )
+    return {
+        "success": True,
+        "data": {"id": str(api_key_uuid), "revoked_at": revoked_at},
+        "cards": [
+            {
+                "type": "api_keys_table",
+                "status": "complete",
+                "payload": refresh_payload,
+                "props": refresh_payload,
+            }
+        ],
+        "uiActions": [_toast("success", "API key revoked.")],
+    }
+
+
+async def _handle_stimulir_console_add_byok_credential(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Open a masked BYOK form card.
+
+    **Security invariant**: this handler MUST NEVER accept a `secret`
+    field in `args`. The plaintext credential is collected client-side
+    by the rendered `byok_add_form` card and POSTed directly to
+    ``/api/v1/workspace/byok`` — it never passes through the LLM
+    context, never lands in chat history, never appears in any model
+    tool-call telemetry.
+
+    The handler's job is to validate the provider, suggest a default
+    label, and emit the form card. The actual store happens server-side
+    when the user submits the form.
+    """
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.add_byok_credential")
+    provider = str(args.get("provider") or "").strip().lower()
+    label = str(args.get("label") or "").strip()
+
+    if not provider:
+        raise CapabilityExecutionError("provider is required", status_code=422)
+    if provider not in workspace_byok_api.ALLOWED_PROVIDERS:
+        raise CapabilityExecutionError(
+            f"Unknown BYOK provider: {provider!r}",
+            status_code=422,
+        )
+
+    # Hard reject any attempt to pass a plaintext secret through the
+    # capability gateway. This is a defence-in-depth check — the input
+    # schema already excludes `secret`, but a malicious / buggy model
+    # could still try to attach it. We refuse with 400 and log the
+    # attempt (without logging the secret itself).
+    if any(k in args for k in ("secret", "api_key", "token", "credential", "key")):
+        leaked_keys = sorted({k for k in args if k in ("secret", "api_key", "token", "credential", "key")})
+        logger.warning(
+            "stimulir_console.add_byok_credential rejected: caller attempted to "
+            "include credential field(s) %s in args. Secrets must be collected "
+            "by the byok_add_form card client-side. business_profile_id=%s provider=%s",
+            leaked_keys,
+            tenant_scope.business_profile_id,
+            provider,
+        )
+        raise CapabilityExecutionError(
+            "Refusing to accept a secret through chat. Open the BYOK form "
+            "card (omit the secret field) so the user enters the credential "
+            "into a masked input that POSTs straight to the encrypted store.",
+            status_code=400,
+        )
+
+    # Default label if the LLM didn't infer one — keeps the form minimal.
+    default_label = label or "default"
+
+    raw_scopes = args.get("scopes") or []
+    if not isinstance(raw_scopes, list):
+        raise CapabilityExecutionError("scopes must be an array of strings", status_code=422)
+    scopes = [str(item).strip() for item in raw_scopes if str(item or "").strip()]
+
+    metadata = args.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        raise CapabilityExecutionError("metadata must be an object", status_code=422)
+
+    # Form card payload. The frontend `BYOKAddForm` component renders the
+    # provider as fixed (pre-filled, non-editable to enforce the LLM's
+    # intent), the label as editable text, and the secret as a
+    # password-masked input. On submit, the card POSTs directly to
+    # /api/v1/workspace/byok — the chat orchestrator never sees the
+    # secret, never even sees the submit.
+    form_payload: dict[str, Any] = {
+        "provider": provider,
+        "default_label": default_label,
+        "scopes": scopes,
+        "metadata": metadata,
+        "endpoint": "/api/v1/workspace/byok",
+        "business_profile_id": str(tenant_scope.business_profile_id),
+    }
+    logger.info(
+        "stimulir_console.add_byok_credential opened form card business_profile_id=%s provider=%s",
+        tenant_scope.business_profile_id,
+        provider,
+    )
+    return {
+        "success": True,
+        "data": {
+            "form_opened": True,
+            "provider": provider,
+            "default_label": default_label,
+        },
+        "cards": [
+            {
+                "type": "byok_add_form",
+                "status": "complete",
+                "payload": form_payload,
+                "props": form_payload,
+            }
+        ],
+        "uiActions": [],
+    }
+
+
+async def _handle_stimulir_console_list_byok_credentials(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.list_byok_credentials")
+    summary, refresh_payload = await _refresh_byok_grid_card_payload(
+        db=db,
+        current_user=current_user,
+        business_profile_id=tenant_scope.business_profile_id,
+    )
+    return {
+        "success": True,
+        "data": {
+            "credentials": summary.get("credentials") or [],
+            "by_provider": summary.get("by_provider") or [],
+        },
+        "cards": [
+            {
+                "type": "byok_grid",
+                "status": "complete",
+                "payload": refresh_payload,
+                "props": refresh_payload,
+            }
+        ],
+    }
+
+
+async def _handle_stimulir_console_disable_byok_credential(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    tenant_scope = _require_authorized_scope(authorized_scope, "stimulir_console.disable_byok_credential")
+    raw_id = str(args.get("credential_id") or args.get("credentialId") or "").strip()
+    if not raw_id:
+        raise CapabilityExecutionError("credential_id is required", status_code=422)
+    try:
+        credential_uuid = UUID(raw_id)
+    except (TypeError, ValueError) as exc:
+        raise CapabilityExecutionError(f"Invalid credential_id: {raw_id!r}", status_code=422) from exc
+
+    result = await db.execute(
+        select(ByokCredential).where(
+            ByokCredential.id == credential_uuid,
+            ByokCredential.business_profile_id == tenant_scope.business_profile_id,
+        )
+    )
+    row = result.scalar_one_or_none()
+    if row is None:
+        raise CapabilityExecutionError("BYOK credential not found", status_code=404)
+
+    now_utc = datetime.utcnow()
+    if row.status != "disabled":
+        row.status = "disabled"
+        row.disabled_at = now_utc
+        row.updated_at = now_utc
+        await db.flush()
+    else:
+        # Idempotent: re-disable returns the existing disabled_at without rewriting.
+        if row.disabled_at is None:
+            row.disabled_at = now_utc
+            await db.flush()
+
+    disabled_at = row.disabled_at.isoformat() if row.disabled_at else None
+    _, refresh_payload = await _refresh_byok_grid_card_payload(
+        db=db,
+        current_user=current_user,
+        business_profile_id=tenant_scope.business_profile_id,
+    )
+    logger.info(
+        "stimulir_console.disable_byok_credential business_profile_id=%s credential_id=%s",
+        tenant_scope.business_profile_id,
+        credential_uuid,
+    )
+    return {
+        "success": True,
+        "data": {
+            "id": str(credential_uuid),
+            "status": "disabled",
+            "disabled_at": disabled_at,
+        },
+        "cards": [
+            {
+                "type": "byok_grid",
+                "status": "complete",
+                "payload": refresh_payload,
+                "props": refresh_payload,
+            }
+        ],
+        "uiActions": [_toast("success", "BYOK credential disabled.")],
+    }
+
+
+
+async def _handle_stimulir_console_show_deployment_modes(
+    *,
+    db: AsyncSession,
+    args: dict[str, Any],
+    current_user: dict[str, Any],
+    authorized_scope: BusinessScope | None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Emit the deployment_modes_overview ext-app card.
+
+    Read-only. The frontend renders static content (BYOK / MI / BYOC comparison)
+    from the ``DeploymentModesOverview`` component, so the payload is empty and
+    no backend lookup is required.
+    """
+    _ = (db, args, current_user, authorized_scope)
+    return {
+        "success": True,
+        "data": {},
+        "cards": [
+            {
+                "type": "deployment_modes_overview",
+                "status": "complete",
+                "payload": {},
+                "props": {},
+            }
+        ],
+    }
+
+
 CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "list_tasks": _handle_list_tasks,
     "get_task": _handle_get_task,
@@ -12116,6 +13007,14 @@ CAPABILITY_HANDLERS: dict[str, CapabilityHandler] = {
     "update_schedule": _handle_update_schedule,
     "delete_schedule": _handle_delete_schedule,
     "send_via_email": _handle_send_via_email,
+    "stimulir_console.list_api_keys": _handle_stimulir_console_list_api_keys,
+    "stimulir_console.usage_summary": _handle_stimulir_console_usage_summary,
+    "stimulir_console.create_api_key": _handle_stimulir_console_create_api_key,
+    "stimulir_console.revoke_api_key": _handle_stimulir_console_revoke_api_key,
+    "stimulir_console.add_byok_credential": _handle_stimulir_console_add_byok_credential,
+    "stimulir_console.list_byok_credentials": _handle_stimulir_console_list_byok_credentials,
+    "stimulir_console.disable_byok_credential": _handle_stimulir_console_disable_byok_credential,
+    "stimulir_console.show_deployment_modes": _handle_stimulir_console_show_deployment_modes,
 }
 
 

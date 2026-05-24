@@ -76,4 +76,38 @@ describe('impersonation storage helpers', () => {
     expect(removeQueriesSpy).toHaveBeenCalledTimes(2);
     expect(clearPersistedQueryCacheSpy).toHaveBeenCalledTimes(2);
   });
+
+  it('wipes the impersonation chat namespace on transitions so prior support chats cannot leak across tenants', () => {
+    const impersonationNamespaceKey = 'stimulir_chat_sessions:admin-1:imp:member-1';
+    const impersonationMessagesKey = 'stimulir_chat_messages:admin-1:imp:member-1:sess-1';
+
+    // Stale chat from a previous impersonation cycle of the same target.
+    window.localStorage.setItem(impersonationNamespaceKey, '[{"id":"stale"}]');
+    window.localStorage.setItem(impersonationMessagesKey, '[{"id":"m-stale"}]');
+
+    setImpersonationSession({
+      adminUserId: 'admin-1',
+      userId: 'member-1',
+      email: 'member@example.com',
+      fullName: null,
+      startedAt: '2026-04-10T08:00:00Z',
+      previousProfileId: 'bp-admin',
+    });
+
+    // Starting impersonation must drop any stale chats so the support context
+    // is fresh — prevents "non-stimulir company tenant message" surfacing.
+    expect(window.localStorage.getItem(impersonationNamespaceKey)).toBeNull();
+    expect(window.localStorage.getItem(impersonationMessagesKey)).toBeNull();
+
+    // Simulate chats accumulating during this impersonation cycle.
+    window.localStorage.setItem(impersonationNamespaceKey, '[{"id":"during-cycle"}]');
+    window.localStorage.setItem(impersonationMessagesKey, '[{"id":"m-during"}]');
+
+    clearImpersonationSession({ restoreProfile: true });
+
+    // Stopping impersonation must wipe the namespace so a later cycle of the
+    // same target (or any other admin's actions) cannot read those chats.
+    expect(window.localStorage.getItem(impersonationNamespaceKey)).toBeNull();
+    expect(window.localStorage.getItem(impersonationMessagesKey)).toBeNull();
+  });
 });

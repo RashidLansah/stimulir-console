@@ -39,6 +39,29 @@ def _iso(value: Optional[datetime]) -> Optional[str]:
     return value.isoformat() if value else None
 
 
+def _resolve_stream_idle_seconds() -> Optional[float]:
+    """Effective per-line idle-gap timeout for code-runtime SSE streams.
+
+    Returns the configured ``CODE_RUNTIME_STREAM_IDLE_SECONDS`` setting,
+    falling back to 60s. Values <= 0 or unparseable disable the guard
+    (legacy behaviour where only the outer ``httpx.Timeout`` applies).
+
+    The idle guard catches the "Pi completes the Agent OS turn without
+    visible output" failure mode where the TCP socket stays alive but
+    the runtime stops emitting events. Without this, an upstream stall
+    waits for the total timeout (~15 min) before the chat surfaces an
+    error; with it the stall surfaces in ~60s.
+    """
+    raw = getattr(settings, "CODE_RUNTIME_STREAM_IDLE_SECONDS", None)
+    if raw is None or raw == "":
+        return 60.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 60.0
+    return value if value > 0 else None
+
+
 SUPPORTED_ACTIONS: List[str] = [
     "run_command",
     "task_handoff",
@@ -479,6 +502,17 @@ class CodeRuntimeService:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
+        # Two-layer timeout (borrowed from tradewatch's HybrIE streaming):
+        #   - outer httpx.Timeout caps total wall-clock
+        #   - inner asyncio.wait_for around each __anext__ catches the
+        #     "socket open but no bytes" silent-stall failure mode (Pi
+        #     stalled, HybrIE-Pi loop hung, V8 isolate stripped events).
+        #
+        # wait_for at the top level can't always cancel through httpx's
+        # internal aiter_lines buffering, so we enforce the idle gap
+        # ourselves on every line read.
+        idle_seconds = _resolve_stream_idle_seconds()
+
         async with httpx.AsyncClient(timeout=timeout) as client:
             async with client.stream(
                 "GET",
@@ -487,7 +521,43 @@ class CodeRuntimeService:
                 params={"offset": offset},
             ) as response:
                 response.raise_for_status()
-                async for line in response.aiter_lines():
+                if idle_seconds is None or idle_seconds <= 0:
+                    async for line in response.aiter_lines():
+                        if line.startswith("data: "):
+                            data_str = line[6:]
+                            if data_str.strip():
+                                try:
+                                    event = json.loads(data_str)
+                                    if isinstance(event, dict):
+                                        yield event
+                                except json.JSONDecodeError:
+                                    continue
+                        elif line == "":
+                            pass
+                    return
+
+                line_iter = response.aiter_lines().__aiter__()
+                while True:
+                    try:
+                        line = await asyncio.wait_for(
+                            line_iter.__anext__(),
+                            timeout=idle_seconds,
+                        )
+                    except StopAsyncIteration:
+                        return
+                    except asyncio.TimeoutError as exc:
+                        # Surface a clear, parseable error to upstream consumers.
+                        # Format mirrors the CodingRuntimeClientError shape so
+                        # the orchestrator's error-handling path treats this
+                        # as a stream failure (not a generic LLM error).
+                        raise RuntimeError(
+                            (
+                                f"Coding runtime stream idle: no event received "
+                                f"for {idle_seconds:.0f}s (session={sid}). "
+                                "The runtime kept the TCP socket open but stopped "
+                                "emitting — Pi or the upstream LLM most likely stalled."
+                            ),
+                        ) from exc
                     if line.startswith("data: "):
                         data_str = line[6:]
                         if data_str.strip():
@@ -498,7 +568,6 @@ class CodeRuntimeService:
                             except json.JSONDecodeError:
                                 continue
                     elif line == "":
-                        # SSE event boundary — already handled per data line
                         pass
 
     async def iter_prompt_events_rest(

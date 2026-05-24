@@ -62,6 +62,7 @@ from app.services.workspace_runtime_identity import (
     is_engineering_advisory_skill,
     resolve_engineering_chat_mode,
 )
+from app.services.workspace_runtime_skill_override import build_workspace_runtime_skill_override
 from app.services.context_studio_run_store import persist_context_studio_stream
 from app.services.credit_meter import (
     guard_cloud_query_credits,
@@ -452,6 +453,13 @@ def _workspace_mode_allows_tool_intent_skill(
         "code_review",
         "pr_triage",
         "calendar_invite",
+        # P0.9 — HybrIE compute admin (API keys, BYOK, usage, deployment modes)
+        # belongs in the workspace allowlist because customers add keys / view
+        # usage from the same engineering workspace thread they use for
+        # repo-analysis. Without this entry the skill match is silently
+        # dropped and the LLM falls through to choreo_supervisor + bash,
+        # producing "let me look at the repo" instead of the BYOK form card.
+        "hybrie_compute_admin",
     }:
         return True
 
@@ -1262,8 +1270,17 @@ async def _build_engineering_assembled_prompt(
         runtime_context["integration_lifecycle_summary"] = integration_lifecycle_summary
     if live_business_provider_snapshot_status:
         runtime_context["live_business_provider_snapshot_status"] = live_business_provider_snapshot_status
-    # Inject capability manifest so the model knows available tools
-    if current_user and not workspace_mode:
+    # Inject capability manifest so the model knows available tools.
+    # P0.9 — also inject in workspace_mode. Previously this was gated to
+    # non-workspace chats because workspace mode was for "repo-analysis +
+    # coding agent" framing, but that meant the LLM never saw the
+    # stimulir_console.* capabilities (create_api_key / add_byok_credential
+    # / usage_summary / show_deployment_modes) when the user was in an
+    # engineering workspace thread — even though those are exactly the
+    # actions a customer wants from that surface. The LLM's planner can
+    # pick bash for repo-analysis turns and the capability for explicit
+    # action requests ("Add my OpenAI key", "Show usage this month").
+    if current_user:
         from app.services.chat_capability_manifest import build_capability_scope, render_capability_manifest
         cap_scope = build_capability_scope(
             context=ctx,
@@ -1977,6 +1994,12 @@ async def engineering_chat_stream(
                     "Keep any visible preview clean and human-readable, then output the tool_intents block with no raw JSON leakage after it.\n"
                     "</forced_tool_intent_instruction>"
                 )
+            _runtime_override = build_workspace_runtime_skill_override(
+                workspace_mode=workspace_mode,
+                active_skill_meta=_active_skill_meta,
+            )
+            if _runtime_override:
+                assembled_system = f"{assembled_system}\n\n{_runtime_override}"
             logger.info(
                 "[skill] Matched: %s for message: %s",
                 _active_skill_meta.get("skill_id") if _active_skill_meta else "?",
@@ -2320,6 +2343,12 @@ async def _engineering_chat_stream_impl(
                     "If you include prose, keep it brief and surround the widget exactly as the skill requires.\n"
                     "</matched_skill_inline_widget_instruction>"
                 )
+            _runtime_override = build_workspace_runtime_skill_override(
+                workspace_mode=workspace_mode,
+                active_skill_meta=_active_skill_meta,
+            )
+            if _runtime_override:
+                assembled_system = f"{assembled_system}\n\n{_runtime_override}"
             logger.info("[skill] Matched: %s for message: %s",
                         _active_skill_meta.get("skill_id") if _active_skill_meta else "?",
                         last_user_message[:60])

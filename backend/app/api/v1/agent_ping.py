@@ -788,12 +788,20 @@ async def list_communication_session_history(
     Supports offset-based pagination via `limit` (max 100) and `offset`. Response includes
     `has_more` so the client can render a "Load more" affordance without a second COUNT query.
     """
+    # Tenant scope is REQUIRED — without it the query below would return chats
+    # from every business profile to whatever bearer token made the request.
+    # The frontend apiClient interceptor attaches X-Business-Profile-Id from the
+    # active profile, so legitimate UI traffic never reaches this branch without
+    # a scope.
     scope = await resolve_authorized_business_scope(
         db=db, current_user=current_user, request=request,
         x_business_profile_id=request.headers.get("X-Business-Profile-Id"),
-        required=False, context="communication session history",
+        required=True, context="communication session history",
     )
-    bp_id = scope.business_profile_id if scope else None
+    # `required=True` guarantees scope is non-null; the assertion below pins the
+    # invariant for any future refactor.
+    assert scope is not None, "resolve_authorized_business_scope returned None with required=True"
+    bp_id = scope.business_profile_id
 
     def _chat_history_domain(chat: AgentChat) -> str:
         ctx = str(chat.context_type or "").strip().lower()
@@ -827,9 +835,8 @@ async def list_communication_session_history(
         )
         .outerjoin(message_stats, message_stats.c.chat_id == AgentChat.id)
         .where(AgentChat.communication_session_key.isnot(None))
+        .where(AgentChat.business_profile_id == bp_id)
     )
-    if bp_id:
-        query = query.where(AgentChat.business_profile_id == bp_id)
     if normalized_domain:
         query = query.join(BusinessOperation, AgentChat.business_operation_id == BusinessOperation.id, isouter=True)
         if normalized_domain == "engineering_ops":
@@ -951,15 +958,18 @@ async def delete_communication_session_history(
     CircularDependencyError. The DB FKs are `ON DELETE SET NULL`, so the
     self-references resolve correctly at the DB layer.
     """
+    # Tenant scope is REQUIRED — without it the ownership check below would be
+    # skipped, allowing any bearer token to delete chats from any tenant.
     scope = await resolve_authorized_business_scope(
         db=db,
         current_user=current_user,
         request=request,
         x_business_profile_id=request.headers.get("X-Business-Profile-Id"),
-        required=False,
+        required=True,
         context="communication session delete",
     )
-    bp_id = scope.business_profile_id if scope else None
+    assert scope is not None, "resolve_authorized_business_scope returned None with required=True"
+    bp_id = scope.business_profile_id
 
     chat = (await db.execute(select(AgentChat).where(AgentChat.id == chat_id))).scalar_one_or_none()
     if chat is None:
@@ -969,7 +979,7 @@ async def delete_communication_session_history(
             status_code=400,
             detail="Chat is not a communication session; use the chat-session delete endpoint instead.",
         )
-    if bp_id is not None and chat.business_profile_id != bp_id:
+    if chat.business_profile_id != bp_id:
         raise HTTPException(status_code=403, detail="Chat does not belong to this business profile")
 
     # Break message self-references first so the row delete is unambiguous,

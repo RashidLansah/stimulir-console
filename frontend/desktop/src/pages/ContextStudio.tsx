@@ -25,6 +25,7 @@ import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useDesktopHeaderLayout } from '@/lib/hooks/useDesktopHeaderLayout';
 import { DesktopNavbarActionStrip, DesktopNavbarIdentity } from '@/components/layout/DesktopNavbar';
 import { emitLocalChatHistoryChanged } from '@/lib/agent-chat/history';
+import { getChatSessionsKey, purgeLegacyChatStorage } from '@/lib/agent-chat/chat-storage';
 import { getDefaultOpsWorkspace, getOnboardingGoal, hasCompletedFreeTierBootstrap, type OnboardingOpsWorkspace } from '@/lib/onboarding';
 import { readDesktopWorkspaceTasks } from '@/lib/ops/bootstrap-cache';
 import type { Task } from '@/components/tasks/TaskCard';
@@ -83,7 +84,8 @@ function parseStoredContextPack(stored: string | null): ContextPack | null {
 }
 
 function getStoredChatSessions(): any[] {
-  return parseStoredArray<any>(localStorage.getItem('stimulir_chat_sessions'));
+  purgeLegacyChatStorage();
+  return parseStoredArray<any>(localStorage.getItem(getChatSessionsKey()));
 }
 
 const DEFAULT_HEADER_FILTERS: TaskFiltersState = {
@@ -518,7 +520,7 @@ export function ContextStudio({ opsWorkspace, opsDomain: legacyOpsDomain, defaul
         },
         updatedAt: new Date().toISOString(),
       };
-      localStorage.setItem('stimulir_chat_sessions', JSON.stringify(sessions));
+      localStorage.setItem(getChatSessionsKey(), JSON.stringify(sessions));
       emitLocalChatHistoryChanged();
     } catch {
       // noop
@@ -533,12 +535,18 @@ export function ContextStudio({ opsWorkspace, opsDomain: legacyOpsDomain, defaul
         const index = sessions.findIndex((candidate) => candidate.id === sessionId);
         if (index < 0) return;
         const currentMetadata = (sessions[index]?.metadata || {}) as Record<string, any>;
+        const nextMetadata = buildNextMetadata(currentMetadata);
+        // Preserve the tenant stamp through metadata updates — losing it would
+        // cause this session to be filtered out of the inbox after refresh.
+        if (currentMetadata.businessProfileId && !nextMetadata.businessProfileId) {
+          nextMetadata.businessProfileId = currentMetadata.businessProfileId;
+        }
         sessions[index] = {
           ...sessions[index],
-          metadata: buildNextMetadata(currentMetadata),
+          metadata: nextMetadata,
           updatedAt: new Date().toISOString(),
         };
-        localStorage.setItem('stimulir_chat_sessions', JSON.stringify(sessions));
+        localStorage.setItem(getChatSessionsKey(), JSON.stringify(sessions));
         emitLocalChatHistoryChanged();
       } catch {
         // noop

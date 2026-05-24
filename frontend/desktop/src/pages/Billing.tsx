@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 
 import { Badge } from '@/components/ui/badge';
@@ -13,7 +13,9 @@ import {
   type BillingCustomerResponse,
   type BillingOption,
   type BillingProduct,
+  type HybrieSnapshot,
 } from '@/lib/api/billing';
+import { HybrieUsagePanel } from '@/components/billing/HybrieUsagePanel';
 import { cn } from '@/lib/utils';
 
 const PRODUCT_ORDER = ['free', 'pro', 'pro-annual', 'unlimited', 'starter-pack', 'plus-pack', 'power-pack'];
@@ -184,6 +186,8 @@ type ActiveCustomerProduct = {
   quantity?: number | null;
 };
 
+type BillingTabView = 'subscription' | 'inference';
+
 const getActiveCustomerProducts = (customer: Record<string, unknown> | null): ActiveCustomerProduct[] => {
   if (!customer) return [];
   const products = customer.products;
@@ -218,6 +222,10 @@ export function BillingPlansPanel({
   const [loading, setLoading] = useState(true);
   const [actingProductId, setActingProductId] = useState<string | null>(null);
   const [openingPortal, setOpeningPortal] = useState(false);
+  const [billingTab, setBillingTab] = useState<BillingTabView>('subscription');
+  const [hybrieSnapshot, setHybrieSnapshot] = useState<HybrieSnapshot | null>(null);
+  const [hybrieLoading, setHybrieLoading] = useState(false);
+  const [hybrieError, setHybrieError] = useState<string | undefined>(undefined);
 
   const billingParams = useMemo(
     () => (businessProfileId ? { business_profile_id: businessProfileId } : undefined),
@@ -269,6 +277,47 @@ export function BillingPlansPanel({
       mounted = false;
     };
   }, [billingParams, addToast]);
+
+  const loadHybrieSnapshot = useCallback(async () => {
+    if (!businessProfileId) {
+      setHybrieSnapshot(null);
+      setHybrieError(undefined);
+      setHybrieLoading(false);
+      return;
+    }
+    setHybrieLoading(true);
+    setHybrieError(undefined);
+    try {
+      const data = await billingApi.getHybrieSnapshot(businessProfileId);
+      setHybrieSnapshot(data);
+    } catch (error: any) {
+      console.error('Failed to load HybrIE inference snapshot:', error);
+      const detail = error?.response?.data?.detail;
+      const msg =
+        (typeof detail === 'string' ? detail : detail?.message) ||
+        error?.message ||
+        'Failed to load HybrIE inference snapshot';
+      setHybrieSnapshot(null);
+      setHybrieError(msg);
+    } finally {
+      setHybrieLoading(false);
+    }
+  }, [businessProfileId]);
+
+  // Fetch the snapshot whenever the user switches to the Inference tab and a
+  // business profile is selected. Also re-fetches when the active business
+  // changes while already on the Inference tab.
+  useEffect(() => {
+    if (billingTab !== 'inference') return;
+    void loadHybrieSnapshot();
+  }, [billingTab, loadHybrieSnapshot]);
+
+  // Clear any previously loaded snapshot when the active profile changes so
+  // we don't briefly render stale data for a different business.
+  useEffect(() => {
+    setHybrieSnapshot(null);
+    setHybrieError(undefined);
+  }, [businessProfileId]);
 
   const hasProducts = products.length > 0;
   const activeCustomerProducts = useMemo(
@@ -474,6 +523,29 @@ export function BillingPlansPanel({
     }
   };
 
+  const renderBillingTabs = () => (
+    <div className="mt-3 inline-flex rounded-full border border-border bg-secondary/30 p-1 text-xs">
+      {[
+        { key: 'subscription' as BillingTabView, label: 'Console subscription' },
+        { key: 'inference' as BillingTabView, label: 'Inference usage' },
+      ].map((tab) => (
+        <button
+          key={tab.key}
+          type="button"
+          onClick={() => setBillingTab(tab.key)}
+          className={cn(
+            'rounded-full px-3 py-1.5 transition-colors',
+            billingTab === tab.key
+              ? 'bg-background text-foreground shadow-sm'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+        >
+          {tab.label}
+        </button>
+      ))}
+    </div>
+  );
+
   return (
     <div className={cn('w-full', embedded ? 'space-y-4' : 'mx-auto max-w-6xl px-4 py-5 sm:px-6 sm:py-6')}>
       <div className="rounded-xl border border-border bg-card p-4">
@@ -492,6 +564,7 @@ export function BillingPlansPanel({
             </div>
           ) : null}
         </div>
+        {renderBillingTabs()}
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -512,248 +585,260 @@ export function BillingPlansPanel({
         </div>
       </div>
 
-      <div className="rounded-xl border border-border bg-card p-4">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold text-foreground">Usage & Balances</h3>
-        </div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="rounded-lg border border-border/70 bg-secondary/20 px-3 py-2">
-            <div className="text-[11px] uppercase tracking-wide text-muted-foreground">Credits Remaining</div>
-            <div className="mt-1 text-lg font-semibold text-foreground">
-              {getFeatureBalance(customerSnapshot?.customer || null, 'credits')}
-            </div>
+      {billingTab === 'inference' ? (
+        !businessProfileId ? (
+          <div className="rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground">
+            Select a business profile to load HybrIE inference usage.
           </div>
-          <div className="rounded-lg border border-border/70 bg-secondary/20 px-3 py-2">
-            <div className="text-[11px] uppercase tracking-wide text-muted-foreground">Tasks Per Agent Remaining</div>
-            <div className="mt-1 text-lg font-semibold text-foreground">
-              {hasCashAddOn ? '∞' : getFeatureBalance(customerSnapshot?.customer || null, 'tasks_per_agent')}
-            </div>
-          </div>
-        </div>
-        {activeAddOnProducts.length > 0 ? (
-          <div className="mt-3 rounded-lg border border-border/70 bg-secondary/20 px-3 py-2">
-            <div className="text-[11px] uppercase tracking-wide text-muted-foreground">Active Add-on Impact</div>
-            <div className="mt-1 flex flex-wrap items-center gap-1.5">
-              {activeAddOnProducts.map((plan) => (
-                <Badge key={`usage-addon-${plan.id}`} variant="outline" className="text-xs">
-                  {getDisplayProductName(plan)}
-                  {typeof plan.quantity === 'number' && plan.quantity > 1 ? ` x${plan.quantity}` : ''}
-                  {plan.id === CASH_ADDON_PRODUCT_ID ? ' - Unlimited tasks per agent' : ' - Enabled'}
-                </Badge>
-              ))}
-            </div>
-          </div>
-        ) : null}
-      </div>
-
-      {!businessProfileId ? (
-        <div className="rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground">
-          Select a business profile to load billing plans.
-        </div>
-      ) : loading ? (
-        <div className="flex h-40 items-center justify-center rounded-xl border border-border bg-card">
-          <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-        </div>
-      ) : !hasProducts ? (
-        <div className="rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground">
-          No Stimulir plans returned. Ensure billing plans are configured for this environment and this customer is provisioned in Autumn.
-        </div>
+        ) : (
+          <HybrieUsagePanel snapshot={hybrieSnapshot} loading={hybrieLoading} error={hybrieError} />
+        )
       ) : (
-        <div className="space-y-4">
+        <>
           <div className="rounded-xl border border-border bg-card p-4">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-foreground">Subscription Plans</h3>
-              <p className="text-xs text-muted-foreground">Choose one core plan for this business.</p>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-foreground">Usage & Balances</h3>
             </div>
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {freeProduct ? (
-                <Card key={freeProduct.id} className="border-border">
-                  <CardHeader className="pb-3">
-                    <CardTitle className="flex items-center justify-between gap-2 text-base">
-                      <span>{freeProduct.name}</span>
-                      <Badge variant="outline" className="text-[11px]">
-                        {activeCustomerProductIds.has(freeProduct.id) ? 'Active' : formatScenarioLabel(freeProduct.scenario)}
-                      </Badge>
-                    </CardTitle>
-                  </CardHeader>
-                  <CardFooter>
-                    <button
-                      type="button"
-                      className={cn(
-                        'inline-flex w-full items-center justify-center rounded-lg px-3 py-2 text-sm font-medium transition-colors',
-                        actingProductId === freeProduct.id || activeCustomerProductIds.has(freeProduct.id)
-                          ? 'cursor-not-allowed bg-muted text-muted-foreground'
-                          : 'bg-primary text-primary-foreground hover:bg-primary/90'
-                      )}
-                      disabled={actingProductId === freeProduct.id || activeCustomerProductIds.has(freeProduct.id)}
-                      onClick={() => void handleProductAction(freeProduct)}
-                    >
-                      {actingProductId === freeProduct.id ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : activeCustomerProductIds.has(freeProduct.id) ? (
-                        'Current Plan'
-                      ) : (
-                        getPricingButtonText(freeProduct)
-                      )}
-                    </button>
-                  </CardFooter>
-                </Card>
-              ) : null}
-
-              {selectedProProduct ? (
-                <Card key={`pro-card-${selectedProProduct.id}`} className="border-border">
-                  <CardHeader className="pb-3">
-                    <CardTitle className="flex items-center justify-between gap-2 text-base">
-                      <span>Pro</span>
-                      <Badge variant="outline" className="text-[11px]">
-                        {activeCustomerProductIds.has(PRO_MONTHLY_PRODUCT_ID) || activeCustomerProductIds.has(PRO_ANNUAL_PRODUCT_ID)
-                          ? 'Active'
-                          : formatScenarioLabel(selectedProProduct.scenario)}
-                      </Badge>
-                    </CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-2 text-xs text-muted-foreground">
-                    <div>
-                      <label
-                        htmlFor="pro-billing-cycle"
-                        className="mb-1 block text-[11px] uppercase tracking-wide text-muted-foreground"
-                      >
-                        Billing Cycle
-                      </label>
-                      <select
-                        id="pro-billing-cycle"
-                        value={proBillingCycle}
-                        onChange={(event) => setProBillingCycle(event.target.value === 'annual' ? 'annual' : 'monthly')}
-                        className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm text-foreground outline-none"
-                      >
-                        {proMonthlyProduct ? (
-                          <option value="monthly">
-                            Monthly{getRecurringPriceLabel(proMonthlyProduct) ? ` (${getRecurringPriceLabel(proMonthlyProduct)})` : ''}
-                          </option>
-                        ) : null}
-                        {proAnnualProduct ? (
-                          <option value="annual">
-                            Annual{getRecurringPriceLabel(proAnnualProduct) ? ` (${getRecurringPriceLabel(proAnnualProduct)})` : ''}
-                          </option>
-                        ) : null}
-                      </select>
-                    </div>
-                  </CardContent>
-                  <CardFooter>
-                    <button
-                      type="button"
-                      className={cn(
-                        'inline-flex w-full items-center justify-center rounded-lg px-3 py-2 text-sm font-medium transition-colors',
-                        actingProductId === selectedProProduct.id || activeCustomerProductIds.has(selectedProProduct.id)
-                          ? 'cursor-not-allowed bg-muted text-muted-foreground'
-                          : 'bg-primary text-primary-foreground hover:bg-primary/90'
-                      )}
-                      disabled={actingProductId === selectedProProduct.id || activeCustomerProductIds.has(selectedProProduct.id)}
-                      onClick={() => void handleProductAction(selectedProProduct)}
-                    >
-                      {actingProductId === selectedProProduct.id ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : activeCustomerProductIds.has(selectedProProduct.id) ? (
-                        'Current Plan'
-                      ) : (
-                        getPricingButtonText(selectedProProduct)
-                      )}
-                    </button>
-                  </CardFooter>
-                </Card>
-              ) : null}
-
-              {otherCoreProducts.map((product) => {
-                const isBusy = actingProductId === product.id;
-                const isActiveForCustomer = activeCustomerProductIds.has(product.id);
-                const disabled = isBusy || isActiveForCustomer;
-                const buttonLabel = isActiveForCustomer ? 'Current Plan' : getPricingButtonText(product);
-
-                return (
-                  <Card key={product.id} className="border-border">
-                    <CardHeader className="pb-3">
-                      <CardTitle className="flex items-center justify-between gap-2 text-base">
-                        <span>{getDisplayProductName(product)}</span>
-                        <Badge variant="outline" className="text-[11px]">
-                          {isActiveForCustomer ? 'Active' : formatScenarioLabel(product.scenario)}
-                        </Badge>
-                      </CardTitle>
-                    </CardHeader>
-                    <CardFooter>
-                      <button
-                        type="button"
-                        className={cn(
-                          'inline-flex w-full items-center justify-center rounded-lg px-3 py-2 text-sm font-medium transition-colors',
-                          disabled
-                            ? 'cursor-not-allowed bg-muted text-muted-foreground'
-                            : 'bg-primary text-primary-foreground hover:bg-primary/90'
-                        )}
-                        disabled={disabled}
-                        onClick={() => void handleProductAction(product)}
-                      >
-                        {isBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : buttonLabel}
-                      </button>
-                    </CardFooter>
-                  </Card>
-                );
-              })}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="rounded-lg border border-border/70 bg-secondary/20 px-3 py-2">
+                <div className="text-[11px] uppercase tracking-wide text-muted-foreground">Credits Remaining</div>
+                <div className="mt-1 text-lg font-semibold text-foreground">
+                  {getFeatureBalance(customerSnapshot?.customer || null, 'credits')}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border/70 bg-secondary/20 px-3 py-2">
+                <div className="text-[11px] uppercase tracking-wide text-muted-foreground">Tasks Per Agent Remaining</div>
+                <div className="mt-1 text-lg font-semibold text-foreground">
+                  {hasCashAddOn ? '∞' : getFeatureBalance(customerSnapshot?.customer || null, 'tasks_per_agent')}
+                </div>
+              </div>
             </div>
+            {activeAddOnProducts.length > 0 ? (
+              <div className="mt-3 rounded-lg border border-border/70 bg-secondary/20 px-3 py-2">
+                <div className="text-[11px] uppercase tracking-wide text-muted-foreground">Active Add-on Impact</div>
+                <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                  {activeAddOnProducts.map((plan) => (
+                    <Badge key={`usage-addon-${plan.id}`} variant="outline" className="text-xs">
+                      {getDisplayProductName(plan)}
+                      {typeof plan.quantity === 'number' && plan.quantity > 1 ? ` x${plan.quantity}` : ''}
+                      {plan.id === CASH_ADDON_PRODUCT_ID ? ' - Unlimited tasks per agent' : ' - Enabled'}
+                    </Badge>
+                  ))}
+                </div>
+              </div>
+            ) : null}
           </div>
 
-          {creditPackProducts.length > 0 ? (
-            <div className="rounded-xl border border-border bg-card p-4">
-              <div className="mb-3 flex items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-foreground">Credit Packs</h3>
-                <p className="text-xs text-muted-foreground">One-off prepaid top-ups.</p>
-              </div>
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-                {creditPackProducts.map((product) => {
-                  const isBusy = actingProductId === product.id;
-                  const isActiveForCustomer = activeCustomerProductIds.has(product.id);
-                  const buttonLabel = getPricingButtonText(product);
-                  const packUnits = getPrepaidPackUnits(product);
-                  const packPrice = getPrepaidPackPriceLabel(product);
-
-                  return (
-                    <Card key={product.id} className="border-border">
+          {!businessProfileId ? (
+            <div className="rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground">
+              Select a business profile to load billing plans.
+            </div>
+          ) : loading ? (
+            <div className="flex h-40 items-center justify-center rounded-xl border border-border bg-card">
+              <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+            </div>
+          ) : !hasProducts ? (
+            <div className="rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground">
+              No Stimulir plans returned. Ensure billing plans are configured for this environment and this customer is provisioned in Autumn.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="rounded-xl border border-border bg-card p-4">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-foreground">Subscription Plans</h3>
+                  <p className="text-xs text-muted-foreground">Choose one core plan for this business.</p>
+                </div>
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                  {freeProduct ? (
+                    <Card key={freeProduct.id} className="border-border">
                       <CardHeader className="pb-3">
                         <CardTitle className="flex items-center justify-between gap-2 text-base">
-                          <span>{product.name}</span>
+                          <span>{freeProduct.name}</span>
                           <Badge variant="outline" className="text-[11px]">
-                            {isActiveForCustomer ? 'Active' : formatScenarioLabel(product.scenario)}
+                            {activeCustomerProductIds.has(freeProduct.id) ? 'Active' : formatScenarioLabel(freeProduct.scenario)}
                           </Badge>
                         </CardTitle>
                       </CardHeader>
-                      <CardContent className="space-y-1 text-xs text-muted-foreground">
-                        {packPrice ? (
-                          <div>
-                            One-off price: <span className="font-medium text-foreground">{packPrice}</span>
-                          </div>
-                        ) : null}
-                        {packUnits ? <div>{packUnits.toLocaleString()} credits</div> : null}
+                      <CardFooter>
+                        <button
+                          type="button"
+                          className={cn(
+                            'inline-flex w-full items-center justify-center rounded-lg px-3 py-2 text-sm font-medium transition-colors',
+                            actingProductId === freeProduct.id || activeCustomerProductIds.has(freeProduct.id)
+                              ? 'cursor-not-allowed bg-muted text-muted-foreground'
+                              : 'bg-primary text-primary-foreground hover:bg-primary/90'
+                          )}
+                          disabled={actingProductId === freeProduct.id || activeCustomerProductIds.has(freeProduct.id)}
+                          onClick={() => void handleProductAction(freeProduct)}
+                        >
+                          {actingProductId === freeProduct.id ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : activeCustomerProductIds.has(freeProduct.id) ? (
+                            'Current Plan'
+                          ) : (
+                            getPricingButtonText(freeProduct)
+                          )}
+                        </button>
+                      </CardFooter>
+                    </Card>
+                  ) : null}
+
+                  {selectedProProduct ? (
+                    <Card key={`pro-card-${selectedProProduct.id}`} className="border-border">
+                      <CardHeader className="pb-3">
+                        <CardTitle className="flex items-center justify-between gap-2 text-base">
+                          <span>Pro</span>
+                          <Badge variant="outline" className="text-[11px]">
+                            {activeCustomerProductIds.has(PRO_MONTHLY_PRODUCT_ID) || activeCustomerProductIds.has(PRO_ANNUAL_PRODUCT_ID)
+                              ? 'Active'
+                              : formatScenarioLabel(selectedProProduct.scenario)}
+                          </Badge>
+                        </CardTitle>
+                      </CardHeader>
+                      <CardContent className="space-y-2 text-xs text-muted-foreground">
+                        <div>
+                          <label
+                            htmlFor="pro-billing-cycle"
+                            className="mb-1 block text-[11px] uppercase tracking-wide text-muted-foreground"
+                          >
+                            Billing Cycle
+                          </label>
+                          <select
+                            id="pro-billing-cycle"
+                            value={proBillingCycle}
+                            onChange={(event) => setProBillingCycle(event.target.value === 'annual' ? 'annual' : 'monthly')}
+                            className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm text-foreground outline-none"
+                          >
+                            {proMonthlyProduct ? (
+                              <option value="monthly">
+                                Monthly{getRecurringPriceLabel(proMonthlyProduct) ? ` (${getRecurringPriceLabel(proMonthlyProduct)})` : ''}
+                              </option>
+                            ) : null}
+                            {proAnnualProduct ? (
+                              <option value="annual">
+                                Annual{getRecurringPriceLabel(proAnnualProduct) ? ` (${getRecurringPriceLabel(proAnnualProduct)})` : ''}
+                              </option>
+                            ) : null}
+                          </select>
+                        </div>
                       </CardContent>
                       <CardFooter>
                         <button
                           type="button"
                           className={cn(
                             'inline-flex w-full items-center justify-center rounded-lg px-3 py-2 text-sm font-medium transition-colors',
-                            isBusy
+                            actingProductId === selectedProProduct.id || activeCustomerProductIds.has(selectedProProduct.id)
                               ? 'cursor-not-allowed bg-muted text-muted-foreground'
                               : 'bg-primary text-primary-foreground hover:bg-primary/90'
                           )}
-                          disabled={isBusy}
-                          onClick={() => void handleProductAction(product)}
+                          disabled={actingProductId === selectedProProduct.id || activeCustomerProductIds.has(selectedProProduct.id)}
+                          onClick={() => void handleProductAction(selectedProProduct)}
                         >
-                          {isBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : buttonLabel}
+                          {actingProductId === selectedProProduct.id ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : activeCustomerProductIds.has(selectedProProduct.id) ? (
+                            'Current Plan'
+                          ) : (
+                            getPricingButtonText(selectedProProduct)
+                          )}
                         </button>
                       </CardFooter>
                     </Card>
-                  );
-                })}
+                  ) : null}
+
+                  {otherCoreProducts.map((product) => {
+                    const isBusy = actingProductId === product.id;
+                    const isActiveForCustomer = activeCustomerProductIds.has(product.id);
+                    const disabled = isBusy || isActiveForCustomer;
+                    const buttonLabel = isActiveForCustomer ? 'Current Plan' : getPricingButtonText(product);
+
+                    return (
+                      <Card key={product.id} className="border-border">
+                        <CardHeader className="pb-3">
+                          <CardTitle className="flex items-center justify-between gap-2 text-base">
+                            <span>{getDisplayProductName(product)}</span>
+                            <Badge variant="outline" className="text-[11px]">
+                              {isActiveForCustomer ? 'Active' : formatScenarioLabel(product.scenario)}
+                            </Badge>
+                          </CardTitle>
+                        </CardHeader>
+                        <CardFooter>
+                          <button
+                            type="button"
+                            className={cn(
+                              'inline-flex w-full items-center justify-center rounded-lg px-3 py-2 text-sm font-medium transition-colors',
+                              disabled
+                                ? 'cursor-not-allowed bg-muted text-muted-foreground'
+                                : 'bg-primary text-primary-foreground hover:bg-primary/90'
+                            )}
+                            disabled={disabled}
+                            onClick={() => void handleProductAction(product)}
+                          >
+                            {isBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : buttonLabel}
+                          </button>
+                        </CardFooter>
+                      </Card>
+                    );
+                  })}
+                </div>
               </div>
+
+              {creditPackProducts.length > 0 ? (
+                <div className="rounded-xl border border-border bg-card p-4">
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-foreground">Credit Packs</h3>
+                    <p className="text-xs text-muted-foreground">One-off prepaid top-ups.</p>
+                  </div>
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                    {creditPackProducts.map((product) => {
+                      const isBusy = actingProductId === product.id;
+                      const isActiveForCustomer = activeCustomerProductIds.has(product.id);
+                      const buttonLabel = getPricingButtonText(product);
+                      const packUnits = getPrepaidPackUnits(product);
+                      const packPrice = getPrepaidPackPriceLabel(product);
+
+                      return (
+                        <Card key={product.id} className="border-border">
+                          <CardHeader className="pb-3">
+                            <CardTitle className="flex items-center justify-between gap-2 text-base">
+                              <span>{product.name}</span>
+                              <Badge variant="outline" className="text-[11px]">
+                                {isActiveForCustomer ? 'Active' : formatScenarioLabel(product.scenario)}
+                              </Badge>
+                            </CardTitle>
+                          </CardHeader>
+                          <CardContent className="space-y-1 text-xs text-muted-foreground">
+                            {packPrice ? (
+                              <div>
+                                One-off price: <span className="font-medium text-foreground">{packPrice}</span>
+                              </div>
+                            ) : null}
+                            {packUnits ? <div>{packUnits.toLocaleString()} credits</div> : null}
+                          </CardContent>
+                          <CardFooter>
+                            <button
+                              type="button"
+                              className={cn(
+                                'inline-flex w-full items-center justify-center rounded-lg px-3 py-2 text-sm font-medium transition-colors',
+                                isBusy
+                                  ? 'cursor-not-allowed bg-muted text-muted-foreground'
+                                  : 'bg-primary text-primary-foreground hover:bg-primary/90'
+                              )}
+                              disabled={isBusy}
+                              onClick={() => void handleProductAction(product)}
+                            >
+                              {isBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : buttonLabel}
+                            </button>
+                          </CardFooter>
+                        </Card>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
             </div>
-          ) : null}
-        </div>
+          )}
+        </>
       )}
     </div>
   );
