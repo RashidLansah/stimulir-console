@@ -274,6 +274,21 @@ def _derive_provider(model: str) -> Optional[str]:
         return "mistral"
     if m.startswith("hybrie-"):
         return MI_PROVIDER_SLUG
+    # Upstream-native MI model namespaces — when a customer (or our own
+    # workspace chat path) sends an upstream-native name like
+    # ``MiniMaxAI/MiniMax-M2.5`` or ``Qwen/Qwen2.5-VL-72B-Instruct``, treat
+    # it as an MI call. ``_handle_mi`` + ``_resolve_mi_upstream_model``
+    # forward upstream-native names through unchanged so this is a clean
+    # pass-through.
+    #
+    # Background: workspace chat (Pi via local HybrIE) doesn't know about
+    # our public ``hybrie-*`` abstraction — Pi reads its native model id
+    # from ``AGENT_OS_RUNTIME_MODEL`` (``MiniMaxAI/MiniMax-M2.5``). When
+    # HybrIE is configured to forward its cloud upstream at our proxy, the
+    # request lands here with that native name. Without this branch we'd
+    # return ``unknown_model`` and the workspace chat would 502.
+    if m.startswith("minimaxai/") or m.startswith("qwen/") or m.startswith("meta-llama/"):
+        return MI_PROVIDER_SLUG
     return None
 
 
