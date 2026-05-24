@@ -50,7 +50,11 @@ const MODES: DeploymentMode[] = [
     name: 'MI',
     tagline: 'Managed Inference',
     price: '£50 / month',
-    priceDetail: '+ metered per-event via Autumn',
+    // Billing infrastructure (Autumn / Stripe / etc.) is implementation
+    // detail — never surface it in customer-facing copy. The user pays
+    // the £50/month + per-token MI rate; how we record + invoice is
+    // ours to manage.
+    priceDetail: '+ per-token usage at MI rates',
     bullets: [
       'Stimulir manages routing across pooled capacity',
       'Adaptive provider failover and cost-aware selection',
