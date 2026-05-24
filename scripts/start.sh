@@ -573,9 +573,10 @@ load_env() {
     export AGENT_PING_SERVER_URL="${AGENT_PING_SERVER_URL:-http://execution-engine:8091}"
     # The bundled `agent-ping` binary (ghcr.io/tosi-n/agent-ping:0.4.3) is a
     # Rust SQLx build WITHOUT TLS support, so it can't connect to Supabase
-    # (which requires SSL). Default it off locally; flip AGENT_PING_ENABLED=true
-    # in your env when you ship an agent-ping image with TLS or have a local
-    # plaintext PG/SQLite to point it at.
+    # (which requires SSL). For local dev we default-disable it; you can
+    # re-enable by exporting AGENT_PING_ENABLED=true if you ship an
+    # agent-ping image with TLS, or have a local plaintext PG/SQLite to
+    # point it at.
     if [ -z "${AGENT_PING_ENABLED:-}" ]; then
         export AGENT_PING_ENABLED=false
         log_info "Defaulting AGENT_PING_ENABLED=false locally (SQLx-without-TLS binary cannot reach Supabase)"
@@ -586,7 +587,7 @@ load_env() {
         log_info "Defaulting MAILCLI_DATABASE_URL from DATABASE_URL"
     fi
     # Same default for the sibling tool DSNs so the asyncpg-sslmode translator
-    # below has a value to rewrite. Without this the docker-compose service
+    # below has a value to rewrite. Without this, the docker-compose service
     # entries fall back to raw DATABASE_URL inside the container and the
     # `?sslmode=require` Supabase pooler param re-breaks the asyncpg connect.
     if [ -z "${ACCOUNTINGCLI_DATABASE_URL:-}" ] && [ -n "${DATABASE_URL:-}" ]; then
@@ -602,17 +603,20 @@ load_env() {
         log_info "Defaulting TOOL_DATABASE_URL from DATABASE_URL"
     fi
 
-    # The tool engines (mailcli, accountingcli, doccli) talk to Supabase via
-    # SQLAlchemy + asyncpg. asyncpg rejects `sslmode=` in the DSN with
-    # `TypeError: connect() got an unexpected keyword argument 'sslmode'` —
-    # the runtime app's database.py already handles this; the tools don't.
-    # Translate at the boundary: strip `sslmode=...`, append `ssl=require`.
+    # The embedded tool containers (mailcli/accountingcli/doccli) use
+    # SQLAlchemy + asyncpg, which rejects `sslmode=` in the DSN query string
+    # with `TypeError: connect() got an unexpected keyword argument 'sslmode'`.
+    # The Stimulir backend strips it explicitly in `app/core/database.py` and
+    # passes it via the asyncpg `ssl=` connect-arg instead — but the
+    # third-party tool images don't, so they fail at startup against Supabase.
+    # Translate at the boundary: strip `sslmode=...` and append `ssl=require`
+    # (asyncpg-accepted) so SSL is still enforced.
     _strip_sslmode_for_asyncpg() {
         local raw="$1"
         [ -z "$raw" ] && { printf '%s' "$raw"; return; }
-        # Pass via argv (sys.argv[1]) NOT env — inline assignments in front
-        # of a command-substitution assignment do NOT propagate to the
-        # subshell. argv works in both bash and POSIX sh contexts.
+        # Pass the URL via argv (sys.argv[1]), NOT via env var — inline
+        # var assignments in front of a command-substitution assignment
+        # like `FOO=bar _x="$(cmd)"` do NOT propagate FOO to the subshell.
         python3 - "$raw" <<'PYEOF'
 import sys
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -636,11 +640,14 @@ else:
     print(urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_q, parsed.fragment)), end="")
 PYEOF
     }
+
     for _tool_db_var in MAILCLI_DATABASE_URL ACCOUNTINGCLI_DATABASE_URL DOCCLI_DATABASE_URL TOOL_DATABASE_URL; do
         _raw_url="${!_tool_db_var:-}"
         if [ -z "$_raw_url" ]; then
             continue
         fi
+        # Diagnostic: which query params are present? (URL itself is not logged
+        # because it contains credentials — only the lower-cased query keys.)
         # Always run the translator. It's idempotent: a URL without `sslmode`
         # comes back unchanged. We compare before/after to decide whether to
         # log the rewrite.

@@ -102,13 +102,13 @@ services:
       - BOOKKEEPER_AGENT_1_MODEL=${BOOKKEEPER_AGENT_1_MODEL:-MiniMaxAI/MiniMax-M2.5}
       - BOOKKEEPER_AGENT_2_MODEL=${BOOKKEEPER_AGENT_2_MODEL:-MiniMaxAI/MiniMax-M2.5}
       - LLM_TIMEOUT_SECONDS=${EXECUTION_ENGINE_LLM_TIMEOUT_SECONDS:-180}
-      # Default ON for prod parity. Flip to false in local .env when running
+      # Default ON for prod parity; flip to false in local .env when running
       # against Supabase pooler — the bundled `ghcr.io/tosi-n/agent-ping:0.4.3`
       # SQLx binary is built WITHOUT TLS support and can't talk to Supabase
       # over the required SSL connection. (Local SQLite is impossible to force
-      # because docker-entrypoint.sh:215 silently upgrades sqlite candidates
-      # to DATABASE_URL whenever the latter is set.) start.sh defaults
-      # AGENT_PING_ENABLED=false locally.
+      # because the entrypoint at docker/browser-service/docker-entrypoint.sh:215
+      # silently upgrades sqlite candidates to DATABASE_URL whenever the latter
+      # is set.) start.sh defaults AGENT_PING_ENABLED=false locally.
       - AGENT_PING_ENABLED=${AGENT_PING_ENABLED:-true}
       - RUST_LOG=info
       - AGENT_PING_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}

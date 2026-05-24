@@ -126,6 +126,30 @@ def _supabase_origin_matches(url: str) -> bool:
     return configured.netloc.lower() == candidate.netloc.lower()
 
 
+async def _latest_chat_attachment_document(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+) -> FinanceDocument | None:
+    """Return the newest finance chat_attachment FinanceDocument for the profile.
+
+    Used as a defensive fallback when the LLM-supplied `input_file_url` or
+    `input_document_id` don't resolve — LLMs reliably mis-transcribe long
+    digit/UUID sequences (see prod incident 2026-05-15 where `1778858833`
+    became `177885883` and `87683330` became `8768330` in the same call).
+    """
+    result = await db.execute(
+        select(FinanceDocument)
+        .where(
+            FinanceDocument.business_profile_id == business_profile_id,
+            FinanceDocument.document_kind == "chat_attachment",
+        )
+        .order_by(FinanceDocument.created_at.desc())
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
 async def _resolve_doccli_input_source(
     db: AsyncSession,
     *,
@@ -172,6 +196,24 @@ async def _resolve_doccli_input_source(
             existing_doc_id = existing_doc.scalar_one_or_none()
             if existing_doc_id is not None:
                 resolved_document_id = str(existing_doc_id)
+            elif key.startswith("chat-attachments/") or "/chat-attachments/" in key:
+                # LLM gave us a chat-attachment-shaped URL that doesn't exist.
+                # Almost certainly a transcription error on the long timestamp
+                # or business_profile_id segment. Fall back to the latest
+                # uploaded chat attachment for this profile.
+                fallback = await _latest_chat_attachment_document(
+                    db, business_profile_id=business_profile_id
+                )
+                if fallback is not None:
+                    logger.warning(
+                        "Bank statement: chat-attachment URL key=%s not found; "
+                        "falling back to latest chat_attachment id=%s for profile=%s",
+                        key, fallback.id, business_profile_id,
+                    )
+                    bucket = str(fallback.bucket or "").strip() or None
+                    key = str(fallback.storage_key or "").strip().lstrip("/") or None
+                    resolved_document_id = str(fallback.id)
+                    document = fallback
 
     if bucket and key:
         rebuilt_url = supabase_storage_service.build_public_object_url(bucket=bucket, key=key)
