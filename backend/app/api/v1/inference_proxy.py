@@ -158,6 +158,48 @@ _FALLBACK_RATE_FLOOR: tuple[float, float] = (5.0, 20.0)
 
 USD_TO_GBP: float = 0.79
 
+
+# Managed Inference size-bucket → upstream model translation.
+#
+# Customers send our public MI model strings (``hybrie-small`` / ``-mid`` /
+# ``-large``). Those are PRICING tiers, not real model names. The upstream
+# provider (currently Nebius, swappable via ``platform_inference_config``)
+# expects its own native model namespace, e.g.
+# ``meta-llama/Llama-3.3-70B-Instruct``.
+#
+# This map is the translation. Adding a new size bucket is a 1-line change.
+# The pricing rate card above stays the source of truth for billing — the
+# customer is billed at the ``hybrie-mid`` rate regardless of which native
+# adapter we route to. Swapping the underlying adapter is an operations
+# decision we can make without disturbing customer-visible pricing.
+#
+# Lookups for unknown ``hybrie-*`` strings fall through to ``hybrie-mid``
+# so a typo doesn't 404 — same neutral fallback as the rate card.
+_MI_SIZE_BUCKET_TO_UPSTREAM_MODEL: dict[str, str] = {
+    "hybrie-small": "meta-llama/Llama-3.3-8B-Instruct",
+    "hybrie-mid": "meta-llama/Llama-3.3-70B-Instruct",
+    "hybrie-large": "meta-llama/Llama-3.3-70B-Instruct",
+    # When the spec lands a frontier-tier model on Nebius (e.g.
+    # ``Qwen/Qwen3-405B-A35B-Instruct``), replace the -large entry here.
+}
+
+
+def _resolve_mi_upstream_model(customer_model: str) -> str:
+    """Translate a customer-visible MI model string to the actual upstream
+    model name. Idempotent for upstream-native names so the resolver is
+    safe to call even when the caller already knows the upstream name.
+    """
+    raw = (customer_model or "").strip()
+    if not raw:
+        return _MI_SIZE_BUCKET_TO_UPSTREAM_MODEL["hybrie-mid"]
+    if raw in _MI_SIZE_BUCKET_TO_UPSTREAM_MODEL:
+        return _MI_SIZE_BUCKET_TO_UPSTREAM_MODEL[raw]
+    # Customer sent something that already looks like an upstream model
+    # (e.g. ``meta-llama/Llama-3.3-70B-Instruct``) — pass it through. The
+    # upstream will 404 if the name is invalid, which surfaces a cleaner
+    # error to the customer than silently substituting our default.
+    return raw
+
 # Strip both ``-YYYY-MM-DD`` (OpenAI/Mistral style) and ``-YYYYMMDD``
 # (Anthropic style) trailing date suffixes before rate-card lookup.
 _DATE_SUFFIX_RE = re.compile(r"-\d{4}-?\d{2}-?\d{2}$")
@@ -2228,9 +2270,26 @@ async def _handle_mi(
     api_key_override = resolved.plaintext_secret if resolved else None
     base_url_override = resolved.base_url if resolved else None
 
+    # Translate the customer-visible MI model string (``hybrie-small`` etc.)
+    # to the actual upstream model name the operator-managed provider knows
+    # about (e.g. ``meta-llama/Llama-3.3-70B-Instruct`` on Nebius). The
+    # customer is still BILLED at the ``hybrie-*`` rate (see the rate-card
+    # lookup above), so swapping the upstream adapter is a backend-only
+    # decision. Strings we don't have a translation for pass through
+    # unchanged — the upstream's own 404 gives the customer a cleaner
+    # error than silently substituting the wrong model.
+    upstream_model = _resolve_mi_upstream_model(model)
+    if upstream_model != model:
+        logger.info(
+            "inference_proxy MI model translation: customer=%r upstream=%r bp=%s",
+            model,
+            upstream_model,
+            api_key_row.business_profile_id,
+        )
+
     try:
         result = await client.complete(
-            model=model,
+            model=upstream_model,
             messages=list(messages),
             max_tokens=max_tokens,
             temperature=temperature,

@@ -340,10 +340,17 @@ def test_mi_non_streaming_happy_path_writes_billable_usage_event(monkeypatch):
         FEATURE_COST_PENCE in feature_ids
     ), f"MI flow must emit billable hybrie_cost_pence; got {sorted(feature_ids)}"
 
-    # Hybrie client was called with the body the customer sent
+    # Hybrie client was called with the body the customer sent — but the
+    # customer-visible MI size bucket (``hybrie-mid``) is translated to the
+    # actual upstream model name before forwarding to Nebius (or whichever
+    # provider is configured in platform_inference_config). Customers send
+    # our public abstraction; the upstream sees its own native namespace.
+    # See `_MI_SIZE_BUCKET_TO_UPSTREAM_MODEL` in inference_proxy.py — the
+    # rate-card lookup still uses the customer-visible string so billing
+    # stays consistent regardless of which upstream adapter we route to.
     assert client_mock.await_count == 1
     call_kwargs = client_mock.await_args.kwargs
-    assert call_kwargs["model"] == "hybrie-mid"
+    assert call_kwargs["model"] == "meta-llama/Llama-3.3-70B-Instruct"
     assert call_kwargs["max_tokens"] == 512
     assert call_kwargs["temperature"] == 0.3
     assert call_kwargs["stream"] is False

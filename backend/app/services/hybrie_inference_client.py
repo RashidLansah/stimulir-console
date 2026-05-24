@@ -116,6 +116,41 @@ _DEFAULT_TIMEOUT_SECONDS = 120.0
 _STUB_LOG_PREFIX = "hybrie_inference_client[STUB_MODE]"
 
 
+def _join_base_and_path(base_url: str, path: str) -> str:
+    """Join ``base_url`` + ``path`` for OpenAI-compatible upstreams without
+    duplicating the ``/v1`` segment.
+
+    Background: the OpenAI / Nebius / OpenRouter / tradewatch / rl-env
+    convention is for the base URL to INCLUDE ``/v1``
+    (``https://api.studio.nebius.com/v1``) and for the client to append
+    only the resource path (``/chat/completions``). Our local HybrIE rust
+    container follows the inverse convention — base URL is just
+    ``http://hybrie:8080`` and clients append ``/v1/chat/completions``.
+
+    Both work in isolation; the bug is when an operator stores the
+    Nebius-style URL in ``platform_inference_config.upstream_base_url``
+    and our client appends ``/v1/chat/completions`` blindly — the result
+    is ``/v1/v1/chat/completions``, which Nebius rejects with 404.
+
+    This helper makes the join idempotent: if the base already ends in
+    ``/v1`` AND the path starts with ``/v1/``, we strip the leading
+    ``/v1`` from the path before joining. Existing callers (local HybrIE)
+    keep working because their base URLs don't end in ``/v1``.
+
+    Examples:
+        >>> _join_base_and_path("http://hybrie:8080", "/v1/chat/completions")
+        'http://hybrie:8080/v1/chat/completions'
+        >>> _join_base_and_path("https://api.studio.nebius.com/v1", "/v1/chat/completions")
+        'https://api.studio.nebius.com/v1/chat/completions'
+        >>> _join_base_and_path("https://api.example.com/v1/", "/v1/chat/completions")
+        'https://api.example.com/v1/chat/completions'
+    """
+    base = base_url.rstrip("/")
+    if base.endswith("/v1") and path.startswith("/v1/"):
+        path = path[3:]  # strip the leading "/v1" so we don't double it
+    return f"{base}{path}"
+
+
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
@@ -322,7 +357,7 @@ class HybrieInferenceClient:
             candidates = self._base_url_candidates or ["http://localhost:8011"]
         async with httpx.AsyncClient(**client_kwargs) as client:
             for base_url in candidates:
-                url = f"{base_url.rstrip('/')}{path}"
+                url = _join_base_and_path(base_url, path)
                 try:
                     response = await client.post(url, json=payload, headers=headers)
                 except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
