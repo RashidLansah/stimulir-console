@@ -5,6 +5,14 @@ import { Loader2, Mail } from 'lucide-react';
 import { publicAssetPath } from '@/lib/public-assets';
 import { cn } from '@/lib/utils';
 import { clearReturnTo, resolvePostAuthPath } from '@/lib/navigation/continuity';
+import {
+  LEGAL_PRIVACY_URL,
+  LEGAL_TERMS_URL,
+  createSignupLegalConsentMetadata,
+  persistPendingSignupLegalConsent,
+} from '@/lib/legal';
+
+const SIGNUP_CONSENT_ERROR = 'Please accept the Terms of Service and acknowledge the Privacy Policy to create an account.';
 
 export function Login() {
   const [email, setEmail] = useState('');
@@ -17,6 +25,7 @@ export function Login() {
   const [signupBusinessName, setSignupBusinessName] = useState('');
   const [signupIndustry, setSignupIndustry] = useState('');
   const [signupJobRole, setSignupJobRole] = useState('');
+  const [acceptedLegal, setAcceptedLegal] = useState(false);
 
   const industrySuggestions = useMemo(
     () => [
@@ -84,8 +93,12 @@ export function Login() {
     setError(null);
     setSignupEmailSentTo(null);
 
-      try {
-        if (isSignUp) {
+    try {
+      if (isSignUp) {
+        if (!acceptedLegal) {
+          setError(SIGNUP_CONSENT_ERROR);
+          return;
+        }
         const trimmedEmail = email.trim();
         await signUpWithPassword(
           trimmedEmail,
@@ -94,6 +107,7 @@ export function Login() {
           signupBusinessName.trim(),
           signupIndustry.trim(),
           signupJobRole.trim(),
+          createSignupLegalConsentMetadata('email_signup'),
         );
         setSignupEmailSentTo(trimmedEmail);
       } else {
@@ -110,9 +124,16 @@ export function Login() {
   };
 
   const handleGoogleLogin = async () => {
+    if (isSignUp && !acceptedLegal) {
+      setError(SIGNUP_CONSENT_ERROR);
+      return;
+    }
     setIsLoading(true);
     setError(null);
     try {
+      if (isSignUp) {
+        persistPendingSignupLegalConsent(createSignupLegalConsentMetadata('google_signup'));
+      }
       await signInWithGoogle();
       // OAuth will redirect, so we don't need to navigate here
     } catch (err: any) {
@@ -210,6 +231,38 @@ export function Login() {
               )}
               Continue with Google
             </button>
+            {isSignUp && (
+              <label className="mb-6 flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-secondary/35 p-3 text-left">
+                <input
+                  type="checkbox"
+                  checked={acceptedLegal}
+                  onChange={(event) => setAcceptedLegal(event.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-border accent-primary"
+                  required={isSignUp}
+                />
+                <span className="text-xs leading-5 text-muted-foreground">
+                  I agree to the{' '}
+                  <a
+                    href={LEGAL_TERMS_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-medium text-foreground underline underline-offset-2"
+                  >
+                    Terms of Service
+                  </a>{' '}
+                  and acknowledge the{' '}
+                  <a
+                    href={LEGAL_PRIVACY_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-medium text-foreground underline underline-offset-2"
+                  >
+                    Privacy Policy
+                  </a>
+                  .
+                </span>
+              </label>
+            )}
             <p className="mb-6 text-center text-xs text-muted-foreground">
               Your workspace is created automatically. Start on the free tier and let the agent guide setup.
             </p>
@@ -362,6 +415,7 @@ export function Login() {
                   setSignupBusinessName('');
                   setSignupIndustry('');
                   setSignupJobRole('');
+                  setAcceptedLegal(false);
                 }}
                 className="text-sm text-muted-foreground hover:text-foreground block"
               >

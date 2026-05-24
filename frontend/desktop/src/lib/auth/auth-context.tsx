@@ -4,6 +4,11 @@ import { supabase } from '../supabase'
 import { clearImpersonationSession } from './impersonation'
 import { getSessionSafely, setRuntimeSession } from './runtime-session'
 import { normalizeApiBaseUrl } from '../api/base-url'
+import {
+  clearPendingSignupLegalConsent,
+  readPendingSignupLegalConsent,
+  type SignupLegalConsentMetadata,
+} from '../legal'
 
 // Extension IDs for Stimulir Browser Extension (dev and prod)
 const EXTENSION_IDS: string[] = [
@@ -212,6 +217,7 @@ interface AuthContextType {
     signupBusinessName: string,
     signupIndustry: string,
     signupJobRole: string,
+    signupLegalConsent: SignupLegalConsentMetadata,
   ) => Promise<void>
   completeSignupBusinessDetails: (
     signupBusinessName: string,
@@ -458,6 +464,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })
   }
 
+  const applyPendingSignupLegalConsent = async (activeSession: Session) => {
+    const pendingConsent = readPendingSignupLegalConsent()
+    if (!pendingConsent) return
+
+    const metadata = activeSession.user.user_metadata as Record<string, unknown> | undefined
+    if (typeof metadata?.legal_terms_accepted_at === 'string') {
+      clearPendingSignupLegalConsent()
+      return
+    }
+
+    try {
+      const { data, error } = await supabase.auth.updateUser({ data: pendingConsent })
+      if (error) throw error
+      clearPendingSignupLegalConsent()
+
+      const refreshed = await supabase.auth.refreshSession()
+      const nextSession = refreshed.data.session ?? activeSession
+      setRuntimeSession(nextSession)
+      setSession(nextSession)
+      if (nextSession?.user) {
+        setUser(prevUser => buildSyncedUser(nextSession.user, prevUser))
+        broadcastSessionToExtension(nextSession)
+      } else if (data.user) {
+        setUser(prevUser => buildSyncedUser(data.user, prevUser))
+      }
+    } catch (error) {
+      console.error('Failed to persist signup legal consent:', error)
+    }
+  }
+
   useEffect(() => {
     let isMounted = true;
 
@@ -497,10 +533,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             if (!isMounted) return true;
             applySessionState(data.session, buildSyncedUser(data.session.user, readCachedAuthSnapshot()?.user ?? null));
             setIsSynced(false);
-          runInBackground(() => { void syncUserWithBackend(data.session); });
-          broadcastSessionToExtension(data.session);
-          runInBackground(() => registerNotificationEndpointOnce(data.session));
-          window.history.replaceState(null, '', window.location.pathname);
+            runInBackground(() => { void applyPendingSignupLegalConsent(data.session); });
+            runInBackground(() => { void syncUserWithBackend(data.session); });
+            broadcastSessionToExtension(data.session);
+            runInBackground(() => registerNotificationEndpointOnce(data.session));
+            window.history.replaceState(null, '', window.location.pathname);
           } else if (isMounted) {
             setLoading(false);
           }
@@ -514,6 +551,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             if (!isMounted) return true;
             applySessionState(session, buildSyncedUser(session.user, readCachedAuthSnapshot()?.user ?? null));
             setIsSynced(false);
+            runInBackground(() => { void applyPendingSignupLegalConsent(session); });
             runInBackground(() => { void syncUserWithBackend(session); });
             broadcastSessionToExtension(session);
             runInBackground(() => registerNotificationEndpointOnce(session));
@@ -689,6 +727,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     signupBusinessName: string,
     signupIndustry: string,
     signupJobRole: string,
+    signupLegalConsent: SignupLegalConsentMetadata,
   ) => {
     const redirectTo = (() => {
       const w = window as any
@@ -706,6 +745,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               signup_business_name: signupBusinessName.trim(),
               signup_industry: signupIndustry.trim(),
               signup_job_role: signupJobRole.trim(),
+              ...signupLegalConsent,
             },
         }
     })

@@ -102,6 +102,109 @@ def test_create_job_repairs_storage_origin_and_infers_existing_document_id(monke
     assert kwargs["json_body"]["input_document_id"] == str(existing_doc_id)
 
 
+def test_create_job_falls_back_to_latest_chat_attachment_when_url_truncated(monkeypatch):
+    """LLMs reliably mis-transcribe long digit runs in attachment URLs (prod
+    incident 2026-05-15: `1778858833_…/95dc87683330` becomes `177885883_…/95dc8768330`
+    when the model re-types the URL into a tool call, both `33` → `3`).
+    When the LLM-supplied chat-attachments URL doesn't resolve to a known
+    FinanceDocument, we fall back to the latest chat_attachment for the
+    profile so ingestion still works.
+    """
+    profile_id = uuid4()
+    user_id = str(uuid4())
+    real_doc_id = uuid4()
+
+    fake_db = AsyncMock()
+    real_doc = SimpleNamespace(
+        id=real_doc_id,
+        bucket="session-recordings",
+        storage_key=(
+            "chat-attachments/987961b7-e901-40aa-b574-95dc87683330/"
+            "finance/1778858833_attachment-real_account-statement.pdf"
+        ),
+    )
+    # First lookup (existing-doc-by-URL) returns nothing; the fallback path
+    # then issues a SELECT that returns the actual recent chat attachment.
+    fake_db.execute = AsyncMock(side_effect=[_Result(None), _Result(real_doc)])
+
+    require_access = AsyncMock(return_value=None)
+    doc_post = AsyncMock(return_value={"job_id": "job-fallback"})
+    monkeypatch.setattr(bank_statements, "_require_business_profile_access", require_access)
+    monkeypatch.setattr(bank_statements, "_doc_post", doc_post)
+    monkeypatch.setattr(bank_statements.settings, "SUPABASE_URL", "https://test.supabase.co")
+    monkeypatch.setattr(bank_statements.supabase_storage_service, "_base_url", "https://test.supabase.co")
+
+    app = _build_app(fake_db, user_id)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/bank-statements/jobs",
+            headers={"Authorization": "Bearer test"},
+            json={
+                "business_profile_id": str(profile_id),
+                # Same URL as prod incident — `1778858833` truncated to `177885883`
+                # and `95dc87683330` truncated to `95dc8768330`.
+                "input_file_url": (
+                    "https://test.supabase.co/storage/v1/object/public/"
+                    "session-recordings/chat-attachments/"
+                    "987961b7-e901-40aa-b574-95dc8768330/finance/"
+                    "177885883_attachment-real_account-statement.pdf"
+                ),
+            },
+        )
+
+    assert resp.status_code == 200
+    _, kwargs = doc_post.await_args
+    # Recovered URL points to the real (untruncated) chat attachment.
+    assert kwargs["json_body"]["input_file_url"] == (
+        "https://test.supabase.co/storage/v1/object/public/"
+        "session-recordings/chat-attachments/"
+        "987961b7-e901-40aa-b574-95dc87683330/finance/"
+        "1778858833_attachment-real_account-statement.pdf"
+    )
+    assert kwargs["json_body"]["input_document_id"] == str(real_doc_id)
+
+
+def test_create_job_does_not_fall_back_for_non_chat_attachment_urls(monkeypatch):
+    """The chat-attachment fallback must NOT fire for external URLs; otherwise
+    we'd silently swap a legitimate third-party URL for some recent upload."""
+    profile_id = uuid4()
+    user_id = str(uuid4())
+
+    fake_db = AsyncMock()
+    # Only the existing-doc lookup is exercised — fallback should not run.
+    fake_db.execute = AsyncMock(side_effect=[_Result(None)])
+
+    require_access = AsyncMock(return_value=None)
+    doc_post = AsyncMock(return_value={"job_id": "job-pass"})
+    monkeypatch.setattr(bank_statements, "_require_business_profile_access", require_access)
+    monkeypatch.setattr(bank_statements, "_doc_post", doc_post)
+    monkeypatch.setattr(bank_statements.settings, "SUPABASE_URL", "https://test.supabase.co")
+    monkeypatch.setattr(bank_statements.supabase_storage_service, "_base_url", "https://test.supabase.co")
+
+    app = _build_app(fake_db, user_id)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/bank-statements/jobs",
+            headers={"Authorization": "Bearer test"},
+            json={
+                "business_profile_id": str(profile_id),
+                "input_file_url": (
+                    "https://test.supabase.co/storage/v1/object/public/"
+                    "session-recordings/external-source/quarterly.pdf"
+                ),
+            },
+        )
+
+    assert resp.status_code == 200
+    _, kwargs = doc_post.await_args
+    # External URL is preserved unchanged — no surprise rewrite.
+    assert kwargs["json_body"]["input_file_url"] == (
+        "https://test.supabase.co/storage/v1/object/public/"
+        "session-recordings/external-source/quarterly.pdf"
+    )
+    assert kwargs["json_body"]["input_document_id"] is None
+
+
 def test_create_job_can_resolve_public_url_from_input_document_id(monkeypatch):
     profile_id = uuid4()
     user_id = str(uuid4())
