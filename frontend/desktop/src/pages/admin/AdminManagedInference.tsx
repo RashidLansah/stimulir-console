@@ -207,11 +207,20 @@ export function AdminManagedInference({ className }: AdminManagedInferenceProps)
     setRowsLoading(true);
     setRowsError(null);
     try {
-      const response = await apiClient.get<{ items?: ManagedInferenceRow[] } | ManagedInferenceRow[]>(
-        '/api/v1/admin/managed-inference',
-      );
+      const response = await apiClient.get<
+        | { configs?: ManagedInferenceRow[]; items?: ManagedInferenceRow[] }
+        | ManagedInferenceRow[]
+      >('/api/v1/admin/managed-inference');
       const data = response?.data;
-      const items = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : [];
+      // Backend ships `{configs: [...]}`; also accept `{items: [...]}` and a
+      // bare array for forward/backward compatibility.
+      const items: ManagedInferenceRow[] = Array.isArray(data)
+        ? data
+        : Array.isArray((data as { configs?: ManagedInferenceRow[] })?.configs)
+          ? (data as { configs: ManagedInferenceRow[] }).configs
+          : Array.isArray((data as { items?: ManagedInferenceRow[] })?.items)
+            ? (data as { items: ManagedInferenceRow[] }).items
+            : [];
       setRows(items);
     } catch (err) {
       const message = extractErrorMessage(err) ?? 'Failed to load managed inference credentials.';

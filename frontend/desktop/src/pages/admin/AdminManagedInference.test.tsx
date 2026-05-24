@@ -88,7 +88,11 @@ const FIXTURE_USAGE_LAST_MONTH = {
 function primeInitialGets() {
   mockedGet.mockImplementation(async (url: string, config?: { params?: Record<string, unknown> }) => {
     if (url === '/api/v1/admin/managed-inference') {
-      return { data: { items: [FIXTURE_ROW] } } as never;
+      // Real backend response shape — pinned by:
+      //   GET /api/v1/admin/managed-inference returns {configs: [...]}
+      // See backend agent's admin_managed_inference.py ManagedInferenceListOut.
+      // (The frontend also accepts {items}/bare-array for forward compatibility.)
+      return { data: { configs: [FIXTURE_ROW] } } as never;
     }
     if (url === '/api/v1/admin/managed-inference/usage-rollup') {
       const period = config?.params?.period;
