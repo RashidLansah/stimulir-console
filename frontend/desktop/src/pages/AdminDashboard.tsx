@@ -71,6 +71,7 @@ import { SignupRequests } from '@/pages/admin/SignupRequests';
 import { ConsoleUsers } from '@/pages/admin/ConsoleUsers';
 import { TutorActivity } from '@/pages/admin/TutorActivity';
 import { AdminBillingPage } from '@/pages/admin/AdminBilling';
+import { AdminManagedInference } from '@/pages/admin/AdminManagedInference';
 import {
   GrowthOverview,
   DemandRadar,
@@ -548,7 +549,7 @@ function withPlatformAiScopeFallback(
 // Cache keys for sessionStorage
 const CACHE_KEY_STATS = 'overlord_stats_cache';
 const CACHE_KEY_BUSINESSES = 'overlord_businesses_cache';
-const ADMIN_TABS = ['businesses', 'users', 'ai-workspaces', 'integrations', 'workers', 'billing', 'prompts', 'skills', 'traces', 'growth'] as const;
+const ADMIN_TABS = ['businesses', 'users', 'ai-workspaces', 'integrations', 'workers', 'billing', 'managed-inference', 'prompts', 'skills', 'traces', 'growth'] as const;
 type AdminTab = typeof ADMIN_TABS[number];
 
 
@@ -2009,6 +2010,18 @@ export function AdminDashboard() {
               Billing
             </button>
             <button
+              onClick={() => navigate('/admin/managed-inference')}
+              className={cn(
+                'rounded-t-lg px-4 py-2 text-sm font-medium transition-colors',
+                activeTab === 'managed-inference'
+                  ? 'bg-accent text-foreground ring-1 ring-primary/25'
+                  : 'text-muted-foreground hover:bg-secondary/50 hover:text-foreground',
+              )}
+            >
+              <Cpu className="w-4 h-4 inline-block mr-2" />
+              Managed Inference
+            </button>
+            <button
               onClick={() => navigate('/admin/prompts')}
               className={cn(
                 "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
@@ -3110,6 +3123,10 @@ export function AdminDashboard() {
 
         {activeTab === 'billing' && (
           <AdminBillingPage embedded />
+        )}
+
+        {activeTab === 'managed-inference' && (
+          <AdminManagedInference />
         )}
 
         {activeTab === 'prompts' && (

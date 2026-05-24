@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 from app.api.v1 import (
     admin,
+    admin_managed_inference,
     agent_ping,
     skills,
     bank_statements,
@@ -113,6 +114,9 @@ api_router.include_router(workspace_byok.router)
 api_router.include_router(usage_events.router)
 # OpenAI-compatible inference proxy (P0.7) — the OpenRouter-equivalent endpoint.
 api_router.include_router(inference_proxy.router)
+# Operator-side Managed Inference (MI) provider config (engcmpt004) --
+# superadmin-gated rotation of the upstream Nebius/HybrIE bearer.
+api_router.include_router(admin_managed_inference.router)
 api_router.include_router(
     choreo_orchestrate_api.router,
     prefix="/choreo-orchestrate",

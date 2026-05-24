@@ -55,6 +55,10 @@ from app.services.hybrie_inference_client import (
     HybrieInferenceError,
 )
 from app.services.integration_crypto import decrypt_secret
+from app.services.platform_inference_resolver import (
+    ResolvedCredential,
+    get_managed_inference_credential,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2213,6 +2217,17 @@ async def _handle_mi(
     request_id = str(uuid4())
     start = time.monotonic()
 
+    # Resolve operator-managed upstream credential (60s cached). When no
+    # active platform_inference_config row exists and no env-var fallback
+    # is configured, ``resolved`` is None and we pass overrides through
+    # as ``None`` -- the client falls back to its instance-level defaults
+    # (preserving legacy behaviour for tests that monkeypatch the factory).
+    resolved: ResolvedCredential | None = await get_managed_inference_credential(
+        db, provider="nebius"
+    )
+    api_key_override = resolved.plaintext_secret if resolved else None
+    base_url_override = resolved.base_url if resolved else None
+
     try:
         result = await client.complete(
             model=model,
@@ -2221,6 +2236,8 @@ async def _handle_mi(
             temperature=temperature,
             stream=False,
             request_id=request_id,
+            api_key_override=api_key_override,
+            base_url_override=base_url_override,
         )
     except HybrieInferenceError as exc:
         # Write an error usage_event so the workspace's monthly request

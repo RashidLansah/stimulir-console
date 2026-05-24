@@ -194,3 +194,6 @@ from app.models.engineering_compute import (
     ByokCredential,
     UsageEvent,
 )
+
+# Operator-side Managed Inference (MI) provider config
+from app.models.platform_inference_config import PlatformInferenceConfig

@@ -20,6 +20,14 @@ Per ``HybrIE_Pricing_Analysis_v1.md`` §2.2 — MI traffic is the billable
 flow. The proxy emits ``usage_events`` with ``mode='mi'`` and the
 ``hybrie_meter`` fires the ``hybrie_cost_pence`` track-feature, which is
 the line item Autumn invoices.
+
+Per-call credential overrides (``api_key_override`` /
+``base_url_override``) let the MI handler swap the upstream bearer and
+base URL on the fly using values resolved from
+``platform_inference_config`` (see
+``app.services.platform_inference_resolver``). The instance-level
+``self.api_key`` is retained as the backward-compatible default for any
+caller that still relies on env-var configuration.
 """
 from __future__ import annotations
 
@@ -122,7 +130,9 @@ class HybrieInferenceClient:
             ``resolve_hybrie_base_urls`` candidates (docker/host
             permutations).
         api_key: HybrIE API key for the ``Authorization: Bearer`` header.
-            Defaults to ``settings.HYBRIE_API_KEY``.
+            Defaults to ``settings.HYBRIE_API_KEY``. This is the
+            backward-compatible default — per-call callers can override
+            via ``complete(api_key_override=...)``.
         timeout_seconds: Per-request timeout.
         transport: Inject ``httpx.MockTransport`` for unit tests.
 
@@ -163,6 +173,8 @@ class HybrieInferenceClient:
         temperature: float | None = None,
         stream: bool = False,
         request_id: str,
+        api_key_override: str | None = None,
+        base_url_override: str | None = None,
     ) -> HybrieCompletionResult:
         """Non-streaming chat completion.
 
@@ -179,6 +191,13 @@ class HybrieInferenceClient:
                 silently fall through.
             request_id: Stimulir-side request id, forwarded to the
                 engine via ``X-Stimulir-Request-Id`` for tracing.
+            api_key_override: Per-call upstream bearer. Used by
+                ``_handle_mi`` to inject the credential resolved from
+                ``platform_inference_config``. ``None`` falls back to
+                the instance-level ``self.api_key`` (env-var default).
+            base_url_override: Per-call upstream base URL. Same purpose
+                as ``api_key_override`` — operator can pin a row's
+                upstream (e.g. Nebius EU vs US) without restart.
 
         Raises:
             HybrieStreamingUnsupported: If ``stream=True``.
@@ -197,13 +216,16 @@ class HybrieInferenceClient:
             temperature=temperature,
             stream=False,
         )
-        headers = self._build_headers(request_id=request_id)
+        headers = self._build_headers(
+            request_id=request_id, api_key_override=api_key_override
+        )
 
         start = time.monotonic()
         response = await self._post_json(
             path="/v1/chat/completions",
             payload=payload,
             headers=headers,
+            base_url_override=base_url_override,
         )
         latency_ms = int((time.monotonic() - start) * 1000)
 
@@ -255,14 +277,20 @@ class HybrieInferenceClient:
             payload["temperature"] = float(temperature)
         return payload
 
-    def _build_headers(self, *, request_id: str) -> dict[str, str]:
+    def _build_headers(
+        self,
+        *,
+        request_id: str,
+        api_key_override: str | None = None,
+    ) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-Stimulir-Request-Id": request_id,
         }
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        effective_key = api_key_override if api_key_override else self.api_key
+        if effective_key:
+            headers["Authorization"] = f"Bearer {effective_key}"
         return headers
 
     async def _post_json(
@@ -271,19 +299,27 @@ class HybrieInferenceClient:
         path: str,
         payload: dict[str, Any],
         headers: dict[str, str],
+        base_url_override: str | None = None,
     ) -> httpx.Response:
         """Walk the base URL candidates until one connects.
 
         On the last candidate, surface the original exception as
         ``HybrieInferenceError`` so the caller can mark the request as
         STUB_MODE and respond with a clean 502.
+
+        When ``base_url_override`` is provided, ONLY that URL is tried —
+        operator-pinned URLs should not silently fall through to docker
+        candidates.
         """
         client_kwargs: dict[str, Any] = {"timeout": self.timeout_seconds}
         if self.transport is not None:
             client_kwargs["transport"] = self.transport
 
         last_exc: Exception | None = None
-        candidates = self._base_url_candidates or ["http://localhost:8011"]
+        if base_url_override:
+            candidates = [base_url_override.rstrip("/")]
+        else:
+            candidates = self._base_url_candidates or ["http://localhost:8011"]
         async with httpx.AsyncClient(**client_kwargs) as client:
             for base_url in candidates:
                 url = f"{base_url.rstrip('/')}{path}"
