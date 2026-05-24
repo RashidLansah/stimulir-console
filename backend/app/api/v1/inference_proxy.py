@@ -2234,6 +2234,191 @@ def _get_hybrie_inference_client() -> HybrieInferenceClient:
     return HybrieInferenceClient()
 
 
+async def _proxy_mi_streaming(
+    *,
+    db: AsyncSession,
+    body: dict[str, Any],
+    api_key_row: ApiKey,
+    provider: str,
+    customer_model: str,
+    upstream_api_key: str,
+    upstream_base_url: str,
+) -> StreamingResponse:
+    """Stream MI chat completions by forwarding Nebius's OpenAI-compatible
+    SSE response through.
+
+    Mirrors ``_proxy_openai_streaming`` — the wire format is identical
+    because Nebius is OpenAI-compatible — but with three differences:
+
+      1. Upstream URL is the MI-resolved one (``upstream_base_url`` +
+         ``/chat/completions``, with the ``_join_base_and_path`` helper
+         to avoid the ``/v1/v1/`` doubling caught by the URL-join tests).
+      2. usage_event records ``mode="mi"`` and ``model=customer_model``
+         (the customer-visible string like ``hybrie-mid``, not the
+         upstream model) — billing rate-card lookups use that key.
+      3. Force ``stream_options.include_usage = True`` so the final SSE
+         chunk carries token counts. Without this we have to estimate;
+         with it billing is byte-accurate.
+
+    The httpx client + response stay open via ``async with`` for the
+    lifetime of the generator. usage_event + ``last_used_at`` write
+    fire in ``finally`` so a customer disconnect mid-stream still
+    bills for what was generated.
+    """
+    start = time.monotonic()
+
+    # Force stream_options.include_usage so the terminal SSE chunk
+    # includes ``usage`` token counts. Customer can override but we
+    # default-on (mirrors ``_ensure_stream_options_include_usage``).
+    if not isinstance(body.get("stream_options"), dict):
+        body["stream_options"] = {"include_usage": True}
+    else:
+        body["stream_options"].setdefault("include_usage", True)
+
+    upstream_url = _resolve_mi_chat_completions_url(upstream_base_url)
+    headers = {
+        "Authorization": f"Bearer {upstream_api_key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    }
+
+    state: dict[str, Any] = {
+        "response_id": "",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "status": "success",
+        "errored": False,
+    }
+
+    async def _generator() -> AsyncIterator[bytes]:
+        try:
+            async with httpx.AsyncClient(timeout=_STREAM_TIMEOUT) as client:
+                async with client.stream(
+                    "POST", upstream_url, json=body, headers=headers,
+                ) as upstream:
+                    if upstream.status_code >= 400:
+                        # Surface the upstream error in OpenAI shape so
+                        # the customer's SDK can parse it. Read the body
+                        # (it's small for errors) and write it to the
+                        # stream as a single SSE chunk.
+                        state["status"] = "error"
+                        state["errored"] = True
+                        err_body = await upstream.aread()
+                        err_text = err_body.decode("utf-8", errors="replace")
+                        logger.warning(
+                            "inference_proxy MI streaming upstream %s: %s",
+                            upstream.status_code,
+                            err_text[:500],
+                        )
+                        err_payload = json.dumps({
+                            "error": {
+                                "message": (
+                                    f"MI upstream returned {upstream.status_code}: "
+                                    f"{err_text[:500]}"
+                                ),
+                                "type": "upstream_error",
+                            }
+                        })
+                        yield f"data: {err_payload}\n\n".encode("utf-8")
+                        return
+                    async for line in upstream.aiter_lines():
+                        if not line:
+                            yield b"\n"
+                            continue
+                        # Forward the raw SSE line verbatim — the customer's
+                        # OpenAI SDK parses the same shape Nebius emits.
+                        yield (line + "\n\n").encode("utf-8")
+                        # Sniff the data line for usage / response id.
+                        if not line.startswith("data:"):
+                            continue
+                        event = _parse_sse_data_line(line)
+                        if event is None:
+                            continue
+                        if not state["response_id"]:
+                            chunk_id = event.get("id")
+                            if chunk_id:
+                                state["response_id"] = str(chunk_id)
+                        usage = event.get("usage")
+                        if isinstance(usage, dict):
+                            state["prompt_tokens"] = int(
+                                usage.get("prompt_tokens") or state["prompt_tokens"]
+                            )
+                            state["completion_tokens"] = int(
+                                usage.get("completion_tokens") or state["completion_tokens"]
+                            )
+        except httpx.HTTPError as exc:
+            state["status"] = "error"
+            state["errored"] = True
+            logger.warning("inference_proxy MI streaming HTTP error: %s", exc)
+            err = json.dumps({"error": {"message": str(exc), "type": "upstream_error"}})
+            yield f"data: {err}\n\n".encode("utf-8")
+        finally:
+            latency_ms = int((time.monotonic() - start) * 1000)
+            cost_gbp = (
+                _compute_cost_gbp(
+                    provider,
+                    customer_model,
+                    state["prompt_tokens"],
+                    state["completion_tokens"],
+                )
+                if state["status"] == "success"
+                else Decimal("0")
+            )
+            request_id = state["response_id"] or str(uuid4())
+            try:
+                await _persist_usage_event(
+                    db,
+                    _UsageOutcome(
+                        business_profile_id=api_key_row.business_profile_id,
+                        api_key_id=api_key_row.id,
+                        provider=provider,
+                        model=customer_model,
+                        prompt_tokens=state["prompt_tokens"],
+                        completion_tokens=state["completion_tokens"],
+                        cost_gbp=cost_gbp,
+                        latency_ms=latency_ms,
+                        request_id=request_id,
+                        mode="mi",
+                        status=state["status"],
+                    ),
+                )
+                await _bump_last_used(db, api_key_row.id)
+                await db.commit()
+                # Fire Autumn meter for the freshly-written usage_event
+                # (matches the non-streaming MI flow's billing path).
+                if not state["errored"]:
+                    from sqlalchemy import select as _sa_select
+                    from app.models.engineering_compute import UsageEvent as _UE
+                    last = await db.execute(
+                        _sa_select(_UE)
+                        .where(_UE.request_id == request_id)
+                        .limit(1)
+                    )
+                    row = last.scalar_one_or_none()
+                    if row is not None:
+                        await hybrie_meter.track_hybrie_batch(db, [row])
+                        await db.commit()
+            except Exception:  # noqa: BLE001 — billing never breaks the stream
+                logger.exception(
+                    "inference_proxy MI streaming usage_event persist failed "
+                    "business_profile_id=%s",
+                    api_key_row.business_profile_id,
+                )
+
+    return StreamingResponse(_generator(), media_type="text/event-stream")
+
+
+def _resolve_mi_chat_completions_url(base_url: str) -> str:
+    """Build the ``POST /chat/completions`` URL from the MI base, using the
+    same idempotent /v1 join as ``HybrieInferenceClient._post_json``.
+
+    Lifted out so tests can pin the URL-construction contract without
+    standing up an httpx mock.
+    """
+    from app.services.hybrie_inference_client import _join_base_and_path
+    return _join_base_and_path(base_url, "/v1/chat/completions")
+
+
 async def _handle_mi(
     *,
     db: AsyncSession,
@@ -2256,16 +2441,42 @@ async def _handle_mi(
     """
     _ = decrypted_secret  # explicitly unused on MI
 
+    # Streaming dispatch.
+    #
+    # MI is OpenAI-compatible at the wire level (Nebius advertises
+    # OpenAI-compat chat completions). We can therefore stream by
+    # reusing the same SSE forwarder that BYOK OpenAI uses, with the
+    # MI-resolved credential + Nebius base URL.
+    #
+    # This is the path workspace chat (Pi via local HybrIE) hits — Pi
+    # always streams. Before this branch, Pi got 501 from us → HybrIE
+    # wrapped as 502 → Pi emitted no text → "Pi completed without
+    # visible output" surface error.
     if bool(body.get("stream")):
-        # In scope per the spec: return 501 + a clear message so customers
-        # know to retry with stream=false. The non-streaming path emits
-        # the same usage_event the streaming path eventually will, so
-        # billing accuracy isn't affected — only the customer's UX.
-        return _openai_error(
-            501,
-            "MI streaming is not yet implemented. Set stream=false or "
-            "switch the workspace to a BYOK provider via X-Hybrie-Mode.",
-            "server_error",
+        resolved: ResolvedCredential | None = await get_managed_inference_credential(
+            db, provider="nebius"
+        )
+        if resolved is None or not resolved.plaintext_secret:
+            return _openai_error(
+                503,
+                "Managed Inference is unavailable: no active credential in "
+                "platform_inference_config. Operator must provision one via "
+                "Overlord → Managed Inference.",
+                "server_error",
+            )
+        # Translate customer-visible model to the actual upstream model.
+        upstream_model = _resolve_mi_upstream_model(model)
+        # Borrow the OpenAI streaming pipeline. The upstream endpoint is
+        # Nebius's OpenAI-compatible /chat/completions, so the SSE
+        # framing the customer's SDK expects is identical.
+        return await _proxy_mi_streaming(
+            db=db,
+            body={**body, "model": upstream_model},
+            api_key_row=api_key_row,
+            provider=provider,
+            customer_model=model,
+            upstream_api_key=resolved.plaintext_secret,
+            upstream_base_url=resolved.base_url or "https://api.studio.nebius.com/v1",
         )
 
     messages = body.get("messages") or []

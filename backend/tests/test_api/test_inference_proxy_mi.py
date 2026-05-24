@@ -460,9 +460,18 @@ def test_mi_engine_unreachable_returns_502_and_persists_error_event(monkeypatch)
     assert Decimal(str(usage_event.cost_gbp)) == Decimal("0")
 
 
-def test_mi_streaming_returns_501(monkeypatch):
-    """Streaming is intentionally 501 until HybrIE ships the streaming
-    surface. Non-streaming covers billing; streaming is a UX improvement.
+def test_mi_streaming_returns_503_when_no_managed_credential(monkeypatch):
+    """MI streaming is now implemented (it forwards to Nebius's
+    OpenAI-compatible SSE). But it still depends on a configured
+    ``platform_inference_config.nebius`` row. When the resolver returns
+    None (no active row, decrypt failed, etc.) the streaming entrypoint
+    must short-circuit with a clear 503 rather than open an HTTP stream
+    against an empty URL — that would loop / 502 from the upstream.
+
+    Pins:
+      - 200 → would mean we opened a real upstream stream (escapes the test sandbox)
+      - 501 → would mean we re-introduced the old "MI streaming not implemented"
+      - 503 → the new contract: "no active credential, fix Overlord"
     """
     api_key_row = _fake_api_key_row()
     license = _fake_license("hybrie_cloud")
@@ -475,6 +484,12 @@ def test_mi_streaming_returns_501(monkeypatch):
     )
     _stub_meter(monkeypatch)
     _stub_hybrie_client(monkeypatch)
+    # Stub the resolver to return None — simulates the "no active nebius
+    # row" failure mode that we want to surface as 503.
+    from app.api.v1 import inference_proxy as _ip
+    async def _no_credential(*_args, **_kwargs):
+        return None
+    monkeypatch.setattr(_ip, "get_managed_inference_credential", _no_credential)
 
     app = _build_app(fake_db)
     with TestClient(app) as client:
@@ -488,10 +503,14 @@ def test_mi_streaming_returns_501(monkeypatch):
             },
         )
 
-    assert resp.status_code == 501, resp.text
+    assert resp.status_code == 503, resp.text
     body = resp.json()
     assert body["error"]["type"] == "server_error"
-    assert "streaming" in body["error"]["message"].lower()
+    msg = body["error"]["message"].lower()
+    # Operator-actionable wording — should name the table to fix and
+    # where to go in the UI.
+    assert "managed inference" in msg
+    assert "platform_inference_config" in msg or "overlord" in msg
 
 
 def test_byoc_license_short_circuits_to_501(monkeypatch):
