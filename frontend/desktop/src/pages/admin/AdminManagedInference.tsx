@@ -255,6 +255,13 @@ export function AdminManagedInference({ className }: AdminManagedInferenceProps)
   // Derived state
   // -------------------------------------------------------------------------
 
+  // Strict check: is there a real `status='active'` row right now?
+  // Drives the "Set" vs "Rotate" copy — rotating means replacing something
+  // that exists; if there's nothing to replace, the action is "Set credential".
+  const hasActiveProvider = useMemo(() => rows.some((r) => r.status === 'active'), [rows]);
+  const actionVerb = hasActiveProvider ? 'Rotate' : 'Set';
+  const actionVerbLower = hasActiveProvider ? 'rotated' : 'saved';
+
   const activeRow = useMemo<ManagedInferenceRow | null>(() => {
     const active = rows.find((r) => r.status === 'active');
     if (active) return active;
@@ -330,19 +337,21 @@ export function AdminManagedInference({ className }: AdminManagedInferenceProps)
         await apiClient.post('/api/v1/admin/managed-inference', body);
         // Drop the secret from React state immediately so it can't linger.
         setRotateSecret('');
-        addToast(`Credential rotated for ${providerLabel(rotateProvider)}`, 'success', 5000);
+        addToast(`Credential ${actionVerbLower} for ${providerLabel(rotateProvider)}`, 'success', 5000);
         setShowRotate(false);
         setRevealSecret(false);
         await fetchRows();
       } catch (err) {
         setRotateSecret('');
-        const message = extractErrorMessage(err) ?? 'Could not rotate credential. Try again.';
-        addToast(`Rotation failed: ${message}`, 'error', 6000);
+        const actionGerund = hasActiveProvider ? 'rotate' : 'save';
+        const message = extractErrorMessage(err) ?? `Could not ${actionGerund} credential. Try again.`;
+        const label = hasActiveProvider ? 'Rotation' : 'Save';
+        addToast(`${label} failed: ${message}`, 'error', 6000);
       } finally {
         setSubmittingRotate(false);
       }
     },
-    [rotateProvider, rotateSecret, rotateDisplayName, rotateBaseUrl, submittingRotate, addToast, fetchRows],
+    [rotateProvider, rotateSecret, rotateDisplayName, rotateBaseUrl, submittingRotate, addToast, fetchRows, hasActiveProvider, actionVerbLower],
   );
 
   const handleVerify = useCallback(
@@ -529,7 +538,7 @@ export function AdminManagedInference({ className }: AdminManagedInferenceProps)
             )}
           >
             <Key className="h-3.5 w-3.5" aria-hidden />
-            Rotate credential
+            {actionVerb} credential
           </button>
         </div>
       </CardHeader>
@@ -541,7 +550,7 @@ export function AdminManagedInference({ className }: AdminManagedInferenceProps)
       <CardHeader className="p-6">
         <CardTitle className="flex items-center gap-2 text-base">
           <Key className="h-4 w-4 text-primary" aria-hidden />
-          Rotate Managed Inference credential
+          {actionVerb} Managed Inference credential
         </CardTitle>
         <CardDescription>
           The secret is sent over HTTPS straight to the encrypted store. It is never echoed back —
@@ -691,10 +700,10 @@ export function AdminManagedInference({ className }: AdminManagedInferenceProps)
               {submittingRotate ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                  Rotating…
+                  {hasActiveProvider ? 'Rotating…' : 'Saving…'}
                 </>
               ) : (
-                <>Rotate credential</>
+                <>{actionVerb} credential</>
               )}
             </button>
           </div>
