@@ -1,8 +1,9 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Check, Zap, Mail, MessageSquare } from 'lucide-react';
+import { Check, Zap, Mail, MessageSquare, GitPullRequest, TriangleAlert, Rocket, TrendingUp } from 'lucide-react';
 
-export type ArtifactVariant = 'accounting' | 'banking' | 'email' | 'chasing' | 'complete';
+export type ArtifactVariant = 'accounting' | 'banking' | 'email' | 'chasing' | 'dev' | 'payments' | 'complete';
+export type ArtifactWorkspace = 'finance' | 'engineering' | 'growth';
 
 // ─── Shared primitives ────────────────────────────────────────────────────────
 
@@ -259,20 +260,117 @@ function ChasingCard() {
   );
 }
 
-// ─── Complete — all capabilities active ──────────────────────────────────────
+// ─── Dev — PR / issue tracking connected ─────────────────────────────────────
 
-const CAPABILITY_CHIPS: { label: string; color: string; Icon: React.ElementType }[] = [
+const DEV_ROWS = [
+  { label: 'Fix: null pointer on checkout', badge: 'P1 · Open',   color: '#ef4444' },
+  { label: 'feat: add CSV export endpoint', badge: 'In Review',    color: '#f59e0b' },
+  { label: 'chore: bump deps to 18.3',      badge: 'Merged',       color: '#22c55e' },
+];
+
+function DevCard() {
+  return (
+    <CardShell label="Issues synced">
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+        {DEV_ROWS.map((row) => (
+          <div
+            key={row.label}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '6px 10px',
+              borderRadius: 8,
+              background: 'rgba(255,255,255,0.03)',
+            }}
+          >
+            <span style={{ color: 'rgba(255,255,255,0.8)', fontSize: 12, fontWeight: 500, flex: 1, marginRight: 8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' as const }}>
+              {row.label}
+            </span>
+            <Badge color={row.color} label={row.badge} />
+          </div>
+        ))}
+      </div>
+    </CardShell>
+  );
+}
+
+// ─── Payments — revenue signal ────────────────────────────────────────────────
+
+const PAYMENT_ROWS = [
+  { label: 'MRR',     value: '$24,800', delta: '+8.4%',  positive: true },
+  { label: 'Churn',   value: '1.2%',    delta: '-0.3%',  positive: true },
+  { label: 'New MRR', value: '$3,200',  delta: '+12.1%', positive: true },
+];
+
+function PaymentsCard() {
+  return (
+    <CardShell label="Revenue connected">
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+        {PAYMENT_ROWS.map((row) => (
+          <div
+            key={row.label}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '6px 10px',
+              borderRadius: 8,
+              background: 'rgba(255,255,255,0.03)',
+            }}
+          >
+            <span style={{ color: MUTED, fontSize: 12 }}>{row.label}</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontFamily: 'ui-monospace, monospace', color: 'rgba(255,255,255,0.85)', fontSize: 12, fontWeight: 600 }}>
+                {row.value}
+              </span>
+              <span style={{ fontSize: 11, fontWeight: 600, color: '#22c55e' }}>{row.delta}</span>
+            </div>
+          </div>
+        ))}
+      </div>
+    </CardShell>
+  );
+}
+
+// ─── Complete — workspace-specific active capabilities ────────────────────────
+
+const FINANCE_CHIPS: { label: string; color: string; Icon: React.ElementType }[] = [
   { label: 'Auto-reconcile',  color: '#22c55e', Icon: Check },
   { label: 'Bank feed',       color: '#3b82f6', Icon: Zap },
   { label: 'Invoice detect',  color: '#f59e0b', Icon: Mail },
   { label: 'Chase dispatch',  color: '#8b5cf6', Icon: MessageSquare },
 ];
 
-function CompleteCard() {
+const ENGINEERING_CHIPS: { label: string; color: string; Icon: React.ElementType }[] = [
+  { label: 'PR tracking',    color: '#3b82f6', Icon: GitPullRequest },
+  { label: 'Issue sync',     color: '#8b5cf6', Icon: Check },
+  { label: 'CI/CD alerts',   color: '#f59e0b', Icon: TriangleAlert },
+  { label: 'Deploy guard',   color: '#22c55e', Icon: Zap },
+];
+
+const GROWTH_CHIPS: { label: string; color: string; Icon: React.ElementType }[] = [
+  { label: 'Revenue signals', color: '#22c55e', Icon: TrendingUp },
+  { label: 'Lead tracking',   color: '#3b82f6', Icon: Check },
+  { label: 'Outreach ready',  color: '#f59e0b', Icon: Rocket },
+  { label: 'Churn alerts',    color: '#ef4444', Icon: TriangleAlert },
+];
+
+function CompleteCard({ workspace }: { workspace: ArtifactWorkspace }) {
+  const chips =
+    workspace === 'engineering' ? ENGINEERING_CHIPS :
+    workspace === 'growth'      ? GROWTH_CHIPS :
+    FINANCE_CHIPS;
+
+  const wsLabel =
+    workspace === 'engineering' ? 'Engineering' :
+    workspace === 'growth'      ? 'Growth' :
+    'Finance';
+
   return (
-    <CardShell label="Workspace active">
+    <CardShell label={`${wsLabel} workspace active`}>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-        {CAPABILITY_CHIPS.map(({ label, color, Icon }) => (
+        {chips.map(({ label, color, Icon }) => (
           <div
             key={label}
             style={{
@@ -298,19 +396,21 @@ function CompleteCard() {
 
 // ─── Root export ──────────────────────────────────────────────────────────────
 
-const CARD_MAP: Record<ArtifactVariant, React.ReactNode> = {
-  accounting: <AccountingCard />,
-  banking:    <BankingCard />,
-  email:      <EmailCard />,
-  chasing:    <ChasingCard />,
-  complete:   <CompleteCard />,
-};
-
 interface ConstellationArtifactProps {
   variant: ArtifactVariant;
+  workspace?: ArtifactWorkspace;
 }
 
-export function ConstellationArtifact({ variant }: ConstellationArtifactProps) {
+export function ConstellationArtifact({ variant, workspace = 'finance' }: ConstellationArtifactProps) {
+  const card =
+    variant === 'accounting' ? <AccountingCard /> :
+    variant === 'banking'    ? <BankingCard /> :
+    variant === 'email'      ? <EmailCard /> :
+    variant === 'chasing'    ? <ChasingCard /> :
+    variant === 'dev'        ? <DevCard /> :
+    variant === 'payments'   ? <PaymentsCard /> :
+    /* complete */              <CompleteCard workspace={workspace} />;
+
   return (
     <motion.div
       initial={{ opacity: 0, scale: 0.88, y: 14 }}
@@ -323,7 +423,7 @@ export function ConstellationArtifact({ variant }: ConstellationArtifactProps) {
         animate={{ y: [0, -3, 0] }}
         transition={{ duration: 3.2, repeat: Infinity, ease: 'easeInOut' }}
       >
-        {CARD_MAP[variant]}
+        {card}
       </motion.div>
     </motion.div>
   );

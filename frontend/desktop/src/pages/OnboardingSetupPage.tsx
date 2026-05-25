@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { ArrowUp, Plus, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { IntegrationConstellation, type ConstellationGroup } from '@/components/onboarding/IntegrationConstellation';
-import { ConstellationArtifact, type ArtifactVariant } from '@/components/onboarding/ConstellationArtifact';
+import { ConstellationArtifact, type ArtifactVariant, type ArtifactWorkspace } from '@/components/onboarding/ConstellationArtifact';
 import { useBusiness } from '@/lib/business-context';
 import apiClient from '@/lib/api/client';
 import { connectIntegrationViaCapability, connectMailOAuthViaCapability } from '@/lib/api/integrations';
@@ -63,6 +63,8 @@ const STEP_ARTIFACT: Record<string, ArtifactVariant> = {
   banking:    'banking',
   email:      'email',
   chasing:    'chasing',
+  dev:        'dev',
+  payments:   'payments',
   complete:   'complete',
 };
 
@@ -833,7 +835,11 @@ export function OnboardingSetupPage() {
         <div className="absolute bottom-0 left-0 right-0 px-6 pb-7 pointer-events-none">
           <AnimatePresence mode="wait">
             {artifactVariant && !isExiting && (
-              <ConstellationArtifact key={artifactVariant} variant={artifactVariant} />
+              <ConstellationArtifact
+                key={artifactVariant}
+                variant={artifactVariant}
+                workspace={selectedWorkspace as ArtifactWorkspace}
+              />
             )}
           </AnimatePresence>
         </div>

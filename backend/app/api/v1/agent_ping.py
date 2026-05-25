@@ -29,6 +29,7 @@ import secrets
 import httpx
 from sqlalchemy import delete, false, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from pydantic import BaseModel, Field
 
@@ -836,6 +837,7 @@ async def list_communication_session_history(
         .outerjoin(message_stats, message_stats.c.chat_id == AgentChat.id)
         .where(AgentChat.communication_session_key.isnot(None))
         .where(AgentChat.business_profile_id == bp_id)
+        .options(selectinload(AgentChat.business_operation))
     )
     if normalized_domain:
         query = query.join(BusinessOperation, AgentChat.business_operation_id == BusinessOperation.id, isouter=True)
