@@ -116,7 +116,9 @@ describe('HybrieUsagePanel — Manage billing button', () => {
   });
 
   it('shows a loading state while the portal request is in-flight', async () => {
-    let resolveRequest: ((value: { data: { customer_id: string; url: string } }) => void) | null = null;
+    let resolveRequest: (value: { data: { customer_id: string; url: string } }) => void = () => {
+      throw new Error('portal request resolver was not initialized');
+    };
     mockApiPost.mockImplementation(
       () =>
         new Promise((resolve) => {
@@ -135,7 +137,7 @@ describe('HybrieUsagePanel — Manage billing button', () => {
     });
     expect(screen.getByText('Opening…')).toBeTruthy();
 
-    resolveRequest?.({ data: { customer_id: 'cust_x', url: 'https://portal.example/cust_x' } });
+    resolveRequest({ data: { customer_id: 'cust_x', url: 'https://portal.example/cust_x' } });
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Manage billing' })).toHaveProperty('disabled', false);

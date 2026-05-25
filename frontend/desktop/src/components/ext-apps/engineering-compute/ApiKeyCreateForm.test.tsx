@@ -170,7 +170,9 @@ describe('ApiKeyCreateForm', () => {
   });
 
   it('disables submit while in flight', async () => {
-    let resolvePost: ((value: unknown) => void) | null = null;
+    let resolvePost: (value: unknown) => void = () => {
+      throw new Error('api key post resolver was not initialized');
+    };
     mockedPost.mockReturnValueOnce(
       new Promise((resolve) => {
         resolvePost = resolve;
@@ -185,7 +187,7 @@ describe('ApiKeyCreateForm', () => {
       expect((screen.getByRole('button', { name: /minting/i }) as HTMLButtonElement).disabled).toBe(true);
     });
 
-    resolvePost?.({
+    resolvePost({
       data: { id: 'k', name: 'default-key', env: 'prod', prefix: 'hyb_a', key: 'hyb_apqrs' },
     });
   });

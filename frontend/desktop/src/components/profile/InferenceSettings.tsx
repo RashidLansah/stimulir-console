@@ -353,7 +353,7 @@ export function InferenceSettings({
         ),
         confirmText: 'Revoke key',
         cancelText: 'Keep it',
-        tone: 'destructive',
+        destructive: true,
       });
       if (!confirmed) return;
 

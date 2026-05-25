@@ -6,7 +6,7 @@ import type { ReactElement } from 'react';
 
 import { DeploymentModesOverview } from './DeploymentModesOverview';
 
-const alertSpy = vi.hoisted(() => vi.fn(async () => undefined));
+const alertSpy = vi.hoisted(() => vi.fn(async (_options: { title?: string }) => undefined));
 
 vi.mock('@/components/ui/app-dialog', () => ({
   useAppDialog: vi.fn(() => ({
@@ -74,7 +74,7 @@ describe('DeploymentModesOverview', () => {
     await user.click(joinWaitlist);
 
     expect(alertSpy).toHaveBeenCalledTimes(1);
-    const call = alertSpy.mock.calls[0]?.[0] as { title?: string };
+    const call = alertSpy.mock.calls[0]?.[0];
     expect(call?.title).toMatch(/BYOC is coming soon/i);
   });
 
