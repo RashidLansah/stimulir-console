@@ -500,6 +500,7 @@ locals {
         INFERENCE_DEFAULT_PROVIDER               = "cloud"
         INFERENCE_ALLOWED_PROVIDERS              = "cloud"
         INFERENCE_STRICT_PROVIDER_MODE           = "true"
+        HYBRIE_CLOUD_BASE_URL                    = "http://api.stimulir.com/api/v1/inference"
         HYBRIE_CLOUD_ALLOWED_PROVIDERS           = "hybrie,openai,anthropic,gemini,runware"
         HYBRIE_CLOUD_DEFAULT_PROVIDER            = "hybrie"
         HYBRIE_CLOUD_DEFAULT_LLM_PROVIDER        = "hybrie"
