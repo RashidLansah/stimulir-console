@@ -32,6 +32,7 @@ import {
   listLicenses,
   type License,
 } from '@/lib/api/licenses';
+import { extractApiErrorMessage } from '@/lib/api/errors';
 import { HybrieUsagePanel } from '@/components/billing/HybrieUsagePanel';
 import { cn } from '@/lib/utils';
 
@@ -343,7 +344,7 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     } catch (error: any) {
       console.error('Failed to load customer snapshot:', error);
       setSnapshot(null);
-      addToast(error?.response?.data?.detail?.message || 'Failed to load customer snapshot', 'error');
+      addToast(extractApiErrorMessage(error, 'Failed to load customer snapshot'), 'error');
     } finally {
       setLoadingSnapshot(false);
     }
@@ -365,7 +366,7 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     } catch (error: any) {
       console.error('Failed to load billing events:', error);
       setEventsData(null);
-      addToast(error?.response?.data?.detail?.message || 'Failed to load billing events', 'error');
+      addToast(extractApiErrorMessage(error, 'Failed to load billing events'), 'error');
     } finally {
       setLoadingEvents(false);
     }
@@ -386,7 +387,7 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     } catch (error: any) {
       console.error('Failed to load usage telemetry:', error);
       setUsageTelemetry(null);
-      addToast(error?.response?.data?.detail?.message || 'Failed to load usage telemetry', 'error');
+      addToast(extractApiErrorMessage(error, 'Failed to load usage telemetry'), 'error');
     } finally {
       setLoadingUsageTelemetry(false);
     }
@@ -404,7 +405,7 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     } catch (error: any) {
       console.error('Failed to load Hybrie licenses:', error);
       setHybrieLicenses([]);
-      addToast(error?.response?.data?.detail || 'Failed to load Hybrie licenses', 'error');
+      addToast(extractApiErrorMessage(error, 'Failed to load Hybrie licenses'), 'error');
     } finally {
       setLoadingHybrieLicenses(false);
     }
@@ -424,13 +425,8 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
       setAdminHybrieSnapshot(data);
     } catch (error: any) {
       console.error('Failed to load HybrIE inference snapshot:', error);
-      const detail = error?.response?.data?.detail;
-      const msg =
-        (typeof detail === 'string' ? detail : detail?.message) ||
-        error?.message ||
-        'Failed to load HybrIE inference snapshot';
       setAdminHybrieSnapshot(null);
-      setAdminHybrieError(msg);
+      setAdminHybrieError(extractApiErrorMessage(error, 'Failed to load HybrIE inference snapshot'));
     } finally {
       setAdminHybrieLoading(false);
     }
@@ -478,7 +474,7 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
       window.open(data.url, '_blank', 'noopener,noreferrer');
     } catch (error: any) {
       console.error('Failed to open billing portal:', error);
-      addToast(error?.response?.data?.detail?.message || 'Failed to open billing portal', 'error');
+      addToast(extractApiErrorMessage(error, 'Failed to open billing portal'), 'error');
     } finally {
       setOpeningPortal(false);
     }
@@ -505,12 +501,11 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
       await Promise.all([loadCustomerEvents(), loadUsageTelemetry()]);
     } catch (error: any) {
       console.error('Failed to create customer:', error);
-      const detail = error?.response?.data?.detail;
-      const msg =
-        (typeof detail === 'string' ? detail : detail?.message) ||
-        error?.message ||
-        'Failed to create customer';
-      await alert({ title: 'Create Customer Error', message: msg, confirmText: 'Close' });
+      await alert({
+        title: 'Create Customer Error',
+        message: extractApiErrorMessage(error, 'Failed to create customer'),
+        confirmText: 'Close',
+      });
     } finally {
       setCreatingCustomer(false);
     }
@@ -550,12 +545,7 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
             cancel_immediately: cancelImmediately,
           });
         } catch (cancelError: any) {
-          const detail = cancelError?.response?.data?.detail;
-          const message = (
-            (typeof detail === 'string' ? detail : detail?.message) ||
-            cancelError?.message ||
-            ''
-          ).toLowerCase();
+          const message = extractApiErrorMessage(cancelError, '').toLowerCase();
 
           // Provider requires immediate cancellation for some plans (notably `free`).
           if (!cancelImmediately && message.includes('immediately')) {
@@ -617,12 +607,11 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
       await Promise.all([loadCustomerSnapshot(), loadUsageTelemetry()]);
     } catch (error: any) {
       console.error('Manual admin billing action failed:', error);
-      const detail = error?.response?.data?.detail;
-      const msg =
-        (typeof detail === 'string' ? detail : detail?.message) ||
-        error?.message ||
-        'Billing action failed';
-      await alert({ title: 'Billing Error', message: msg, confirmText: 'Close' });
+      await alert({
+        title: 'Billing Error',
+        message: extractApiErrorMessage(error, 'Billing action failed'),
+        confirmText: 'Close',
+      });
     } finally {
       setManualActionLoading(false);
     }
@@ -650,8 +639,11 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
       addToast('Managed Inference license is enabled for this workspace.', 'success');
     } catch (error: any) {
       console.error('Failed to enable Managed Inference:', error);
-      const detail = error?.response?.data?.detail || error?.message || 'Failed to enable Managed Inference';
-      await alert({ title: 'Hybrie License Error', message: String(detail), confirmText: 'Close' });
+      await alert({
+        title: 'Hybrie License Error',
+        message: extractApiErrorMessage(error, 'Failed to enable Managed Inference'),
+        confirmText: 'Close',
+      });
     } finally {
       setHybrieActionLoading(false);
     }
