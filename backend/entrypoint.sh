@@ -47,6 +47,13 @@ fi
 echo "[backend] starting uvicorn..."
 UVICORN_ARGS="--host 0.0.0.0 --port 8000 --workers 1"
 
+if [ "${UVICORN_PROXY_HEADERS:-true}" != "false" ]; then
+    # The public ALB terminates TLS before forwarding HTTP to ECS. Trusting the
+    # ALB's forwarded proto keeps FastAPI/Starlette redirects on https://.
+    export FORWARDED_ALLOW_IPS="${FORWARDED_ALLOW_IPS:-${UVICORN_FORWARDED_ALLOW_IPS:-*}}"
+    UVICORN_ARGS="$UVICORN_ARGS --proxy-headers"
+fi
+
 if [ "${UVICORN_RELOAD:-false}" = "true" ]; then
     UVICORN_ARGS="$UVICORN_ARGS --reload"
 fi
