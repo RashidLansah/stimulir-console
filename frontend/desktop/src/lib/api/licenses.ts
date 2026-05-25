@@ -121,6 +121,16 @@ export interface LicenseSecretResponse {
   jwt: string;
 }
 
+export interface ManagedInferenceIssueRequest {
+  business_profile_id: string;
+  customer_id?: string | null;
+  customer_name?: string | null;
+  customer_email?: string | null;
+  duration_days?: number;
+  max_qps?: number | null;
+  monthly_request_quota?: number | null;
+}
+
 export interface ByokProviderMetadata {
   provider: AllowedProvider;
   configured: boolean;
@@ -266,6 +276,16 @@ export async function rotateLicenseKey(
     {}
   );
   return normalizeSecretResponse(data);
+}
+
+export async function enableManagedInferenceLicense(
+  payload: ManagedInferenceIssueRequest,
+): Promise<License> {
+  const { data } = await apiClient.post(
+    '/api/v1/licenses/admin/managed-inference/enable',
+    payload,
+  );
+  return normalizeLicense(data);
 }
 
 export async function getByokKeys(licenseId: string): Promise<ByokMetadata> {

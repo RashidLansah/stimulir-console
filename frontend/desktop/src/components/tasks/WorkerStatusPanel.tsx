@@ -191,7 +191,7 @@ interface WorkerStatus {
 interface WorkerStatusPopoverProps {
   isOpen: boolean;
   onClose: () => void;
-  opsDomain?: 'finance' | 'engineering' | 'growth' | 'legal';
+  opsDomain?: 'finance' | 'engineering' | 'growth' | 'legal' | 'lab';
   variant?: 'popover' | 'screen';
   triggerRef?: RefObject<HTMLElement | null>;
   onGrowthItemSelect?: (selection: GrowthContextSelection) => void;

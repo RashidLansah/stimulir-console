@@ -3,13 +3,11 @@ import {
   ArrowLeft,
   ChevronDown,
   ChevronRight,
-  Copy,
   DollarSign,
   ExternalLink,
   Loader2,
   RefreshCw,
   Search,
-  ServerCog,
   ShieldCheck,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
@@ -30,12 +28,9 @@ import {
   type HybrieSnapshot,
 } from '@/lib/api/billing';
 import {
-  approveLicense,
-  createLicense,
+  enableManagedInferenceLicense,
   listLicenses,
-  rotateLicenseKey,
   type License,
-  type LicenseSecretResponse,
 } from '@/lib/api/licenses';
 import { HybrieUsagePanel } from '@/components/billing/HybrieUsagePanel';
 import { cn } from '@/lib/utils';
@@ -62,36 +57,7 @@ const DEFAULT_MANUAL_PLAN_IDS = [
 
 type BillingView = 'subscription' | 'hybrie';
 
-const HYBRIE_RELEASE_TAG = '0.1.51';
-
-const HYBRIE_RUNTIME_ROLES = [
-  {
-    label: 'Planner',
-    image: `ghcr.io/tosi-n/hybrie-planner:${HYBRIE_RELEASE_TAG}`,
-    detail: 'Routes cost, modality, tenant policy and adaptive local/cloud decisions.',
-  },
-  {
-    label: 'Server',
-    image: `ghcr.io/tosi-n/hybrie-server:${HYBRIE_RELEASE_TAG}`,
-    detail: 'Runs the tenant runtime edge for OpenAI-compatible, gRPC and P2P inference paths.',
-  },
-];
-
-const HYBRIE_MODALITY_LABELS = [
-  'text/code/tool calls',
-  'vision/images',
-  'audio/TTS/STT',
-  'embeddings',
-  'artifacts/widgets',
-  'files/video where supported',
-];
-
-const HYBRIE_OPERATOR_CHECKLIST = [
-  'Copy the agent prompt into an owned Engineering workspace or Hybrie ops runbook to produce the integration plan.',
-  'Confirm BYOK, BYOC, Hybrie native cloud and adaptive local/cloud routing assumptions.',
-  'Manually issue the license/API key from Hybrie ops/admin; do not expose signing or control-plane internals.',
-  'Hand the client only tenant credentials, runtime images, provider keys/cloud endpoints they own, and deployment notes.',
-];
+const HYBRIE_MI_PRODUCT_ID = 'hybrie-mi-metered';
 
 interface AdminBillingPageProps {
   embedded?: boolean;
@@ -230,7 +196,6 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
   const [hybrieLicenses, setHybrieLicenses] = useState<License[]>([]);
   const [loadingHybrieLicenses, setLoadingHybrieLicenses] = useState(false);
   const [hybrieActionLoading, setHybrieActionLoading] = useState(false);
-  const [issuedHybrieSecret, setIssuedHybrieSecret] = useState<LicenseSecretResponse | null>(null);
   // HybrIE inference usage snapshot (P0.6). Keyed off `selectedBusinessId` —
   // the snapshot endpoint accepts `business_profile_id`, not the Autumn
   // customer id, so we deliberately ignore `customerIdOverride` here and
@@ -287,21 +252,6 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
   const businessCustomerId = selectedBusiness?.id?.trim() || '';
   const selectedCustomerId = customerIdOverride.trim() || businessCustomerId;
   const usingOverride = Boolean(customerIdOverride.trim());
-  const hybrieAgentPrompt = useMemo(() => {
-    const name = selectedBusiness?.name || 'this client';
-    const owner = selectedBusiness?.owner_email || 'unknown owner';
-    const customerId = businessCustomerId || selectedBusiness?.id || 'unknown';
-
-    return [
-      `Plan a Hybrie integration for ${name}.`,
-      `Business/customer id: ${customerId}. Owner email: ${owner}.`,
-      'Use the Hybrie multimodal integration and Hybrie usage economics skills.',
-      'Cover text, code/tool calls, vision/images, audio/TTS/STT, embeddings, artifacts/widgets, files/video where supported, gRPC and P2P routing.',
-      'Compare BYOK, BYOC, Hybrie native cloud and adaptive local/cloud compute.',
-      'Estimate users, requests, input/output tokens, seconds/runtime, concurrency, monthly spend and margin/risk assumptions.',
-      'Do not issue a license in chat. Produce an operator-ready manual license request and deployment checklist.',
-    ].join('\n');
-  }, [businessCustomerId, selectedBusiness?.id, selectedBusiness?.name, selectedBusiness?.owner_email]);
   const manualPlanOptions = useMemo(() => {
     const merged = new Set<string>(DEFAULT_MANUAL_PLAN_IDS);
     for (const product of snapshot?.products || []) {
@@ -346,12 +296,21 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     }
     return map;
   }, [currentProducts]);
+  const hasManagedInferenceProduct = useMemo(
+    () => currentProducts.some((product) => product.id.toLowerCase() === HYBRIE_MI_PRODUCT_ID),
+    [currentProducts],
+  );
   const currentHybrieLicense = useMemo(() => {
-    return hybrieLicenses.find((license) => license.status === 'active')
+    return hybrieLicenses.find((license) => license.status === 'active' && license.inference_mode === 'hybrie_cloud')
+      || hybrieLicenses.find((license) => license.status === 'pending' && license.inference_mode === 'hybrie_cloud')
+      || hybrieLicenses.find((license) => license.status === 'active')
       || hybrieLicenses.find((license) => license.status === 'pending')
       || hybrieLicenses[0]
       || null;
   }, [hybrieLicenses]);
+  const hasManagedInferenceLicense =
+    currentHybrieLicense?.status === 'active' && currentHybrieLicense.inference_mode === 'hybrie_cloud';
+  const hasManagedInferenceKey = hasManagedInferenceLicense && Boolean(currentHybrieLicense?.api_key_hash);
   const businessTelemetry = usageTelemetry?.business ?? null;
   const memberTelemetry = usageTelemetry?.members ?? [];
   const telemetryFeatureIds = useMemo(
@@ -368,7 +327,6 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     setEventsData(null);
     setUsageTelemetry(null);
     setMembersExpanded(false);
-    setIssuedHybrieSecret(null);
     setAdminHybrieSnapshot(null);
     setAdminHybrieError(undefined);
   }, [selectedBusinessId]);
@@ -670,68 +628,30 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
     }
   };
 
-  const copyHybrieAgentPrompt = async () => {
-    if (typeof navigator === 'undefined' || !navigator.clipboard) {
-      addToast('Clipboard is not available in this environment', 'warning');
-      return;
-    }
-
-    try {
-      await navigator.clipboard.writeText(hybrieAgentPrompt);
-      addToast('Hybrie agent prompt copied', 'success');
-    } catch (error) {
-      console.error('Failed to copy Hybrie agent prompt:', error);
-      addToast('Failed to copy Hybrie prompt', 'error');
-    }
-  };
-
-  const copyIssuedHybrieSecret = async (value: string, label: string) => {
-    if (!value) return;
-    if (typeof navigator === 'undefined' || !navigator.clipboard) {
-      addToast('Clipboard is not available in this environment', 'warning');
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(value);
-      addToast(`${label} copied`, 'success');
-    } catch (error) {
-      console.error(`Failed to copy ${label}:`, error);
-      addToast(`Failed to copy ${label}`, 'error');
-    }
-  };
-
-  const createDefaultHybrieLicense = async (): Promise<License> => {
+  const buildManagedInferencePayload = () => {
     if (!selectedBusinessId) throw new Error('No business selected');
-    const license = await createLicense({
+    return {
       business_profile_id: selectedBusinessId,
-      tier: 'pro',
-      inference_mode: 'byo_keys',
+      customer_id: selectedCustomerId || selectedBusinessId,
+      customer_name: selectedBusiness?.name || null,
+      customer_email: selectedBusiness?.owner_email || null,
       duration_days: 365,
-      allowed_providers: ['openai', 'anthropic', 'gemini'],
-      features: ['llm', 'vision', 'tts', 'p2p', 'embeddings', 'artifacts'],
       max_qps: 20,
       monthly_request_quota: null,
-      billing_id: selectedCustomerId || null,
-    });
-    await loadHybrieLicenses();
-    return license;
+    };
   };
 
-  const issueHybrieApiKey = async () => {
+  const enableManagedInference = async () => {
+    if (!selectedBusinessId) return;
     try {
       setHybrieActionLoading(true);
-      setIssuedHybrieSecret(null);
-      const license = currentHybrieLicense || await createDefaultHybrieLicense();
-      const secret = license.status === 'pending'
-        ? await approveLicense(license.id)
-        : await rotateLicenseKey(license.id);
-      setIssuedHybrieSecret(secret);
-      await loadHybrieLicenses();
-      addToast('Hybrie API key issued. Copy it now; it will not be shown again.', 'success');
+      await enableManagedInferenceLicense(buildManagedInferencePayload());
+      await Promise.all([loadCustomerSnapshot(), loadHybrieLicenses(), loadAdminHybrieSnapshot()]);
+      addToast('Managed Inference license is enabled for this workspace.', 'success');
     } catch (error: any) {
-      console.error('Failed to issue Hybrie API key:', error);
-      const detail = error?.response?.data?.detail || error?.message || 'Failed to issue Hybrie API key';
-      await alert({ title: 'Hybrie Key Error', message: String(detail), confirmText: 'Close' });
+      console.error('Failed to enable Managed Inference:', error);
+      const detail = error?.response?.data?.detail || error?.message || 'Failed to enable Managed Inference';
+      await alert({ title: 'Hybrie License Error', message: String(detail), confirmText: 'Close' });
     } finally {
       setHybrieActionLoading(false);
     }
@@ -959,158 +879,80 @@ export function AdminBillingPage({ embedded = false }: AdminBillingPageProps) {
                     </>
                   ) : (
                     <div className="space-y-4">
-                      <HybrieUsagePanel
-                        snapshot={adminHybrieSnapshot}
-                        loading={adminHybrieLoading}
-                        error={adminHybrieError}
-                      />
-                      <div className="rounded-xl border border-primary/20 bg-primary/5 p-4">
+                      <div className="rounded-lg border border-border bg-card p-4">
                         <div className="flex flex-wrap items-start justify-between gap-3">
                           <div className="max-w-2xl">
                             <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
                               <ShieldCheck className="h-4 w-4 text-primary" />
-                              Manual Hybrie license workflow
+                              Managed Inference license
                             </div>
                             <p className="mt-1 text-xs text-muted-foreground">
-                              This client view prepares the agent prompt and ops checklist. Copy the prompt into an owned workspace or Hybrie ops runbook before manual license/API key issuance.
-                            </p>
-                          </div>
-                          <div className="flex flex-wrap gap-2">
-                            <button
-                              type="button"
-                              onClick={() => void copyHybrieAgentPrompt()}
-                              className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground hover:bg-secondary"
-                            >
-                              <Copy className="h-4 w-4" />
-                              Copy agent prompt
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="rounded-lg border border-border bg-card p-3">
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div>
-                            <div className="text-sm font-semibold text-foreground">Hybrie API Key</div>
-                            <p className="mt-1 text-xs text-muted-foreground">
-                              Issue or rotate the runtime orchestration key after a license exists. Plaintext is shown once.
+                              Enable Managed Inference for the selected workspace. Runtime keys are issued by the workspace user from their Business Profile adaptive inference settings.
                             </p>
                           </div>
                           <button
                             type="button"
-                            onClick={() => void issueHybrieApiKey()}
-                            disabled={hybrieActionLoading || loadingHybrieLicenses}
+                            onClick={() => void enableManagedInference()}
+                            disabled={hybrieActionLoading || loadingHybrieLicenses || !selectedBusinessId || hasManagedInferenceLicense}
                             className="inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
                           >
                             {hybrieActionLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
-                            {currentHybrieLicense ? 'Issue / rotate key' : 'Create license + issue key'}
+                            {hasManagedInferenceLicense ? 'MI enabled' : 'Enable MI license'}
                           </button>
                         </div>
-                        <div className="mt-3 grid gap-2 text-xs sm:grid-cols-3">
+
+                        <div className="mt-4 grid gap-2 text-xs sm:grid-cols-2 xl:grid-cols-5">
                           <div className="rounded-md border border-border bg-secondary/20 p-2">
-                            <div className="text-muted-foreground">License</div>
-                            <div className="mt-1 font-mono text-foreground">
+                            <div className="text-muted-foreground">MI product</div>
+                            <div className="mt-1 font-medium text-foreground">
+                              {hasManagedInferenceProduct ? 'Active' : 'Not attached'}
+                            </div>
+                          </div>
+                          <div className="rounded-md border border-border bg-secondary/20 p-2">
+                            <div className="text-muted-foreground">Mode</div>
+                            <div className="mt-1 font-medium text-foreground">
+                              {currentHybrieLicense?.inference_mode === 'hybrie_cloud'
+                                ? 'Hybrie Cloud'
+                                : 'Not selected'}
+                            </div>
+                          </div>
+                          <div className="rounded-md border border-border bg-secondary/20 p-2">
+                            <div className="text-muted-foreground">License status</div>
+                            <div className="mt-1 font-medium text-foreground">
+                              {loadingHybrieLicenses ? 'Loading...' : currentHybrieLicense?.status || 'Not issued'}
+                            </div>
+                          </div>
+                          <div className="rounded-md border border-border bg-secondary/20 p-2">
+                            <div className="text-muted-foreground">License ID</div>
+                            <div className="mt-1 truncate font-mono text-foreground" title={currentHybrieLicense?.id || undefined}>
                               {loadingHybrieLicenses ? 'Loading...' : currentHybrieLicense?.id || 'None'}
                             </div>
                           </div>
                           <div className="rounded-md border border-border bg-secondary/20 p-2">
-                            <div className="text-muted-foreground">Status</div>
-                            <div className="mt-1 font-medium text-foreground">{currentHybrieLicense?.status || 'Not issued'}</div>
-                          </div>
-                          <div className="rounded-md border border-border bg-secondary/20 p-2">
-                            <div className="text-muted-foreground">Mode</div>
-                            <div className="mt-1 font-medium text-foreground">{currentHybrieLicense?.inference_mode || 'byo_keys default'}</div>
+                            <div className="text-muted-foreground">User runtime key</div>
+                            <div className="mt-1 font-medium text-foreground">
+                              {hasManagedInferenceKey ? 'Issued' : 'Not issued'}
+                            </div>
                           </div>
                         </div>
-                        {issuedHybrieSecret ? (
-                          <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
-                            <div className="font-semibold">Copy now. This Hybrie key/JWT will not be shown again.</div>
-                            <div className="mt-2 grid gap-2">
-                              <button
-                                type="button"
-                                onClick={() => void copyIssuedHybrieSecret(issuedHybrieSecret.api_key, 'Hybrie API key')}
-                                className="rounded-md border border-amber-300 bg-white px-2 py-1.5 text-left font-mono text-[11px] text-amber-950 hover:bg-amber-100"
-                              >
-                                API key: {issuedHybrieSecret.api_key}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void copyIssuedHybrieSecret(issuedHybrieSecret.jwt, 'Hybrie license JWT')}
-                                className="rounded-md border border-amber-300 bg-white px-2 py-1.5 text-left font-mono text-[11px] text-amber-950 hover:bg-amber-100"
-                              >
-                                JWT: {issuedHybrieSecret.jwt.slice(0, 96)}...
-                              </button>
-                            </div>
+                        {currentHybrieLicense && currentHybrieLicense.inference_mode !== 'hybrie_cloud' ? (
+                          <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+                            Existing license is <span className="font-mono">{currentHybrieLicense.inference_mode}</span>. Enabling MI will move this workspace to Hybrie Cloud without issuing or rotating a runtime key.
+                          </div>
+                        ) : null}
+                        {hasManagedInferenceLicense ? (
+                          <div className="mt-3 rounded-lg border border-border bg-secondary/20 px-3 py-2 text-xs text-muted-foreground">
+                            The customer can issue or rotate their runtime key from Business Profile → Adaptive Inference → API Keys.
                           </div>
                         ) : null}
                       </div>
 
-                      <div className="grid gap-3 xl:grid-cols-2">
-                        <div className="rounded-lg border border-border bg-secondary/20 p-3">
-                          <div className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Client Context</div>
-                          <div className="space-y-2 text-sm">
-                            <div className="flex justify-between gap-3">
-                              <span className="text-muted-foreground">Business</span>
-                              <span className="font-medium text-foreground">{selectedBusiness.name}</span>
-                            </div>
-                            <div className="flex justify-between gap-3">
-                              <span className="text-muted-foreground">Owner</span>
-                              <span className="text-foreground">{selectedBusiness.owner_email || '—'}</span>
-                            </div>
-                            <div className="flex justify-between gap-3">
-                              <span className="text-muted-foreground">Customer ID</span>
-                              <span className="font-mono text-xs text-foreground">{businessCustomerId || '—'}</span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="rounded-lg border border-border bg-secondary/20 p-3">
-                          <div className="mb-2 flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                            <ServerCog className="h-3.5 w-3.5" />
-                            Runtime Edges
-                          </div>
-                          <div className="space-y-2">
-                            {HYBRIE_RUNTIME_ROLES.map((role) => (
-                              <div key={role.label} className="rounded-md border border-border bg-background p-2">
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span className="text-sm font-medium text-foreground">{role.label}</span>
-                                  <code className="rounded bg-secondary px-1.5 py-0.5 text-[11px] text-muted-foreground">{role.image}</code>
-                                </div>
-                                <p className="mt-1 text-xs text-muted-foreground">{role.detail}</p>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="grid gap-3 xl:grid-cols-2">
-                        <div className="rounded-lg border border-border bg-card p-3">
-                          <div className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Multi-Modality Scope</div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {HYBRIE_MODALITY_LABELS.map((label) => (
-                              <Badge key={label} variant="outline" className="text-[11px]">
-                                {label}
-                              </Badge>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div className="rounded-lg border border-border bg-card p-3">
-                          <div className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Operator Checklist</div>
-                          <ul className="space-y-1.5 text-xs text-muted-foreground">
-                            {HYBRIE_OPERATOR_CHECKLIST.map((item) => (
-                              <li key={item} className="flex gap-2">
-                                <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-primary/70" />
-                                <span>{item}</span>
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      </div>
-
-                      <pre className="max-h-[180px] overflow-auto rounded-lg border border-border bg-secondary/20 p-3 text-[11px] text-foreground">
-                        {hybrieAgentPrompt}
-                      </pre>
+                      <HybrieUsagePanel
+                        snapshot={adminHybrieSnapshot}
+                        loading={adminHybrieLoading}
+                        error={adminHybrieError}
+                        showDeploymentModes={false}
+                      />
                     </div>
                   )}
                 </CardContent>

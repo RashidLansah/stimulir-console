@@ -27,7 +27,6 @@ import { useBillingPortal } from '@/lib/hooks/use-billing-portal';
 import type {
   HybrieInferenceMode,
   HybrieSnapshot,
-  HybrieSnapshotAdapterCoverage,
   HybrieSnapshotByModeRow,
   HybrieSnapshotByProviderRow,
   HybrieSnapshotDailyPoint,
@@ -68,6 +67,7 @@ interface HybrieUsagePanelProps {
   loading: boolean;
   error?: string;
   className?: string;
+  showDeploymentModes?: boolean;
 }
 
 function ManageBillingButton({ businessProfileId }: { businessProfileId?: string }) {
@@ -427,7 +427,13 @@ function UsageChartCard({
   );
 }
 
-export function HybrieUsagePanel({ snapshot, loading, error, className }: HybrieUsagePanelProps) {
+export function HybrieUsagePanel({
+  snapshot,
+  loading,
+  error,
+  className,
+  showDeploymentModes = true,
+}: HybrieUsagePanelProps) {
   const mtd = snapshot?.mtd ?? null;
   const license = snapshot?.license ?? null;
   const { activeProfile } = useBusiness();
@@ -532,7 +538,7 @@ export function HybrieUsagePanel({ snapshot, loading, error, className }: Hybrie
   if (loading) {
     return (
       <div className={cn('space-y-4', className)}>
-        <DeploymentModesOverview />
+        {showDeploymentModes ? <DeploymentModesOverview /> : null}
         <div className="flex h-48 items-center justify-center rounded-xl border border-border bg-card">
           <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
         </div>
@@ -543,7 +549,7 @@ export function HybrieUsagePanel({ snapshot, loading, error, className }: Hybrie
   if (error) {
     return (
       <div className={cn('space-y-4', className)}>
-        <DeploymentModesOverview />
+        {showDeploymentModes ? <DeploymentModesOverview /> : null}
         <div className="flex items-start gap-3 rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <div>
@@ -558,7 +564,7 @@ export function HybrieUsagePanel({ snapshot, loading, error, className }: Hybrie
   if (!snapshot || !mtd) {
     return (
       <div className={cn('space-y-4', className)}>
-        <DeploymentModesOverview />
+        {showDeploymentModes ? <DeploymentModesOverview /> : null}
         <div className="rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground">
           No HybrIE inference usage available for this business profile yet.
         </div>
@@ -574,7 +580,7 @@ export function HybrieUsagePanel({ snapshot, loading, error, className }: Hybrie
 
   return (
     <div className={cn('space-y-4', className)}>
-      <DeploymentModesOverview />
+      {showDeploymentModes ? <DeploymentModesOverview /> : null}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>

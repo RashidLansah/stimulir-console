@@ -53,12 +53,14 @@ logger = logging.getLogger(__name__)
 #
 # Keys MUST be lowercase — ``_extract_active_product_ids`` lowercases on the
 # way out, so any uppercase key here will silently never match.
+HYBRIE_MANAGED_INFERENCE_PRODUCT_ID = "hybrie-mi-metered"
+
 PRODUCT_ID_TO_TIER: dict[str, tuple[str, str, int | None]] = {
     # Provisioned by scripts/autumn_provision_hybrie.py — the priced
     # ``hybrie-mi-metered`` add-on. Customers attach this to unlock
     # Managed Inference. Quota is None (metered/pay-as-you-go on
     # hybrie_cost_pence).
-    "hybrie-mi-metered": ("starter", "hybrie_cloud", None),
+    HYBRIE_MANAGED_INFERENCE_PRODUCT_ID: ("starter", "hybrie_cloud", None),
     # Future products would slot in here. Examples (commented):
     # "hybrie-mi-pro":        ("pro",        "hybrie_cloud", 1_000_000),
     # "hybrie-byok":          ("starter",    "byo_keys",     None),

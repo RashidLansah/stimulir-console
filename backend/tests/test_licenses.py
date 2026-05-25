@@ -775,6 +775,58 @@ def test_rotate_key_issues_new_credentials(admin_user, env_signer_ed25519):
     assert decoded["api_key_hash"] == hash_api_key(body["api_key"])
 
 
+def test_admin_enable_managed_inference_does_not_mint_secret(
+    admin_user,
+    monkeypatch,
+):
+    business_profile_id = uuid4()
+    license_id = uuid4()
+    row = _fake_license_row(
+        id=license_id,
+        business_profile_id=business_profile_id,
+        status="active",
+        inference_mode="byo_keys",
+        inference_config={"allowed_providers": ["openai"]},
+        features=[],
+        api_key_hash="",
+        jwt="",
+    )
+
+    ensure_customer = AsyncMock(return_value={"id": str(business_profile_id), "products": []})
+    monkeypatch.setattr(licenses_router_module, "ensure_customer_default_plan", ensure_customer)
+
+    autumn = MagicMock()
+    autumn.attach = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(licenses_router_module, "autumn_service", autumn)
+
+    reconcile = AsyncMock(
+        return_value=MagicMock(action="updated", license_id=license_id, tier="starter")
+    )
+    monkeypatch.setattr(licenses_router_module, "reconcile_license_from_products", reconcile)
+
+    fake_db = _make_fake_db()
+    fake_db.execute.return_value = _ExecuteResult(one=row)
+    app = _build_app(fake_db, admin_user)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/licenses/admin/managed-inference/enable",
+            json={
+                "business_profile_id": str(business_profile_id),
+                "customer_id": str(business_profile_id),
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["id"] == str(license_id)
+    assert body["inference_mode"] == "hybrie_cloud"
+    assert body["api_key_hash"] == ""
+    assert row.jwt == ""
+    autumn.attach.assert_awaited_once()
+    reconcile.assert_awaited_once()
+
+
 def test_each_inference_mode_round_trip_through_create(
     admin_user, env_signer_ed25519
 ):

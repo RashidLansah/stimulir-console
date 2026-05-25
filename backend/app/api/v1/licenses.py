@@ -51,10 +51,20 @@ from app.services.api_key_factory import (
     hash_api_key,
     hash_algorithm,
 )
+from app.services.autumn import AutumnError, autumn_service
+from app.services.autumn_customer_provisioning import (
+    _extract_active_product_ids,
+    _is_duplicate_attach_error,
+    ensure_customer_default_plan,
+)
 from app.services.byok_storage import (
     delete_provider_keys,
     retrieve_provider_keys,
     store_provider_keys,
+)
+from app.services.license_provisioning import (
+    HYBRIE_MANAGED_INFERENCE_PRODUCT_ID,
+    reconcile_license_from_products,
 )
 from app.services.license_signing import (
     decode_unverified_claims,
@@ -72,6 +82,16 @@ _HEARTBEAT_RATE_PREFIX = "license_heartbeat_rate:"
 _DEFAULT_HEARTBEAT_INTERVAL_S = 3600
 _DEFAULT_HEARTBEAT_GRACE_ATTEMPTS = 3
 _DEFAULT_HEARTBEAT_URL = "https://license.hybrie.io/checkin"
+_MANAGED_INFERENCE_FEATURES = [
+    "llm",
+    "vision",
+    "tts",
+    "stt",
+    "embeddings",
+    "artifacts",
+    "widgets",
+    "byok",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +174,16 @@ class LicenseSecretOut(BaseModel):
     api_key: str
     api_key_hash_algorithm: str
     jwt: str
+
+
+class ManagedInferenceIssueIn(BaseModel):
+    business_profile_id: UUID
+    customer_id: str | None = None
+    customer_name: str | None = None
+    customer_email: str | None = None
+    duration_days: int = Field(365, ge=1, le=730)
+    max_qps: int | None = Field(default=20, ge=1)
+    monthly_request_quota: int | None = Field(default=None, ge=0)
 
 
 class ByokIn(BaseModel):
@@ -339,6 +369,104 @@ def _require_superadmin(current_user: dict[str, Any]) -> None:
         )
 
 
+def _raise_autumn_error(exc: AutumnError) -> None:
+    detail = exc.details if isinstance(exc.details, dict) else {"message": exc.message}
+    raise HTTPException(status_code=exc.status_code, detail=detail) from exc
+
+
+def _managed_inference_config_for(
+    row: License,
+    payload: ManagedInferenceIssueIn,
+) -> dict[str, Any]:
+    tier = str(row.tier or "starter")
+    if tier not in {"starter", "pro", "enterprise"}:
+        tier = "starter"
+
+    config_payload = LicenseCreateIn(
+        business_profile_id=row.business_profile_id,
+        tier=tier,  # type: ignore[arg-type]
+        inference_mode="hybrie_cloud",
+        duration_days=payload.duration_days,
+        features=list(row.features or _MANAGED_INFERENCE_FEATURES),
+        max_qps=payload.max_qps,
+        billing_id=payload.customer_id,
+        monthly_request_quota=payload.monthly_request_quota,
+    )
+    return _build_inference_config(config_payload)
+
+
+async def _ensure_managed_inference_license(
+    db: AsyncSession,
+    *,
+    payload: ManagedInferenceIssueIn,
+) -> tuple[License, str]:
+    customer_id = (payload.customer_id or str(payload.business_profile_id)).strip()
+    if not customer_id:
+        raise HTTPException(status_code=400, detail="customer_id is required")
+
+    try:
+        customer = await ensure_customer_default_plan(
+            customer_id=customer_id,
+            customer_name=payload.customer_name,
+            customer_email=payload.customer_email,
+        )
+    except AutumnError as exc:
+        _raise_autumn_error(exc)
+
+    active_product_ids = set(_extract_active_product_ids(customer))
+    if HYBRIE_MANAGED_INFERENCE_PRODUCT_ID not in active_product_ids:
+        try:
+            await autumn_service.attach(
+                {
+                    "customer_id": customer_id,
+                    "product_id": HYBRIE_MANAGED_INFERENCE_PRODUCT_ID,
+                }
+            )
+        except AutumnError as exc:
+            if not _is_duplicate_attach_error(exc):
+                _raise_autumn_error(exc)
+
+    result = await reconcile_license_from_products(
+        db,
+        business_profile_id=payload.business_profile_id,
+        active_product_ids=[HYBRIE_MANAGED_INFERENCE_PRODUCT_ID],
+    )
+    if result.action == "skipped_no_owner":
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="No business owner found; add an owner before enabling Managed Inference",
+        )
+
+    license_result = await db.execute(
+        select(License)
+        .where(
+            License.business_profile_id == payload.business_profile_id,
+            License.status == LicenseStatus.ACTIVE.value,
+        )
+        .order_by(License.created_at.desc())
+        .limit(1)
+    )
+    row = license_result.scalar_one_or_none()
+    if row is None:
+        await db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Managed Inference product attached but no active license was created",
+        )
+
+    row.inference_mode = LicenseInferenceMode.HYBRIE_CLOUD.value
+    row.inference_config = _managed_inference_config_for(row, payload)
+    row.features = list(dict.fromkeys([*list(row.features or []), *_MANAGED_INFERENCE_FEATURES]))
+    row.max_qps = payload.max_qps
+    row.monthly_request_quota = payload.monthly_request_quota
+    row.customer_billing_id = customer_id
+    if row.expires_at <= _now_utc():
+        row.expires_at = _now_utc() + timedelta(days=payload.duration_days)
+
+    return row, result.action
+
+
 def _provider_key_metadata(provider_keys: dict[str, str]) -> list[ByokProviderMetadata]:
     rows: list[ByokProviderMetadata] = []
     for provider, key in sorted(provider_keys.items()):
@@ -463,6 +591,23 @@ async def list_licenses(
 
     result = await db.execute(stmt)
     return [_to_out(r) for r in result.scalars().all()]
+
+
+@router.post(
+    "/licenses/admin/managed-inference/enable",
+    response_model=LicenseOut,
+)
+async def admin_enable_managed_inference_license(
+    payload: ManagedInferenceIssueIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict[str, Any] = Depends(deps.get_current_user),
+) -> LicenseOut:
+    """Attach the MI product and reconcile a hybrie_cloud license only."""
+    _require_superadmin(current_user)
+    row, _action = await _ensure_managed_inference_license(db, payload=payload)
+    await db.commit()
+    await db.refresh(row)
+    return _to_out(row)
 
 
 @router.get("/licenses/{license_id}", response_model=LicenseOut)
