@@ -488,19 +488,22 @@ locals {
       ports         = [8080, 9090]
       desired_count = var.hybrie_desired_count
       environment = {
-        RUST_LOG                                 = "info"
-        RUST_BACKTRACE                           = "1"
-        HYBRIE_INFERENCE_API_ENABLED             = "true"
-        HYBRIE_INFERENCE_API_BIND                = "0.0.0.0:8080"
-        HYBRIE_GRPC_ENABLED                      = "false"
-        HYBRIE_LLM_ENABLED                       = "false"
-        HYBRIE_LLM_EMBEDDED_RUNTIME_ENABLED      = "false"
-        HYBRIE_LLM_D2L_ENABLED                   = "false"
-        HYBRIE_REQUIRE_BUCKET_MOUNT              = "false"
-        INFERENCE_DEFAULT_PROVIDER               = "cloud"
-        INFERENCE_ALLOWED_PROVIDERS              = "cloud"
-        INFERENCE_STRICT_PROVIDER_MODE           = "true"
-        HYBRIE_CLOUD_BASE_URL                    = "http://api.stimulir.com/api/v1/inference"
+        RUST_LOG                            = "info"
+        RUST_BACKTRACE                      = "1"
+        HYBRIE_INFERENCE_API_ENABLED        = "true"
+        HYBRIE_INFERENCE_API_BIND           = "0.0.0.0:8080"
+        HYBRIE_GRPC_ENABLED                 = "false"
+        HYBRIE_LLM_ENABLED                  = "false"
+        HYBRIE_LLM_EMBEDDED_RUNTIME_ENABLED = "false"
+        HYBRIE_LLM_D2L_ENABLED              = "false"
+        HYBRIE_REQUIRE_BUCKET_MOUNT         = "false"
+        INFERENCE_DEFAULT_PROVIDER          = "cloud"
+        INFERENCE_ALLOWED_PROVIDERS         = "cloud"
+        INFERENCE_STRICT_PROVIDER_MODE      = "true"
+        # HybrIE forwards OpenAI-compatible requests to Stimulir's MI proxy so
+        # app/runtime usage is licensed and metered. This must stay HTTPS in
+        # prod: the ALB HTTP redirect can rewrite POST to GET and produce 405s.
+        HYBRIE_CLOUD_BASE_URL                    = "https://api.stimulir.com/api/v1/inference"
         HYBRIE_CLOUD_ALLOWED_PROVIDERS           = "hybrie,openai,anthropic,gemini,runware"
         HYBRIE_CLOUD_DEFAULT_PROVIDER            = "hybrie"
         HYBRIE_CLOUD_DEFAULT_LLM_PROVIDER        = "hybrie"
